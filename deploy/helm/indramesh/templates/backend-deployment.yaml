@@ -126,6 +126,7 @@ spec:
             {{- include "indramesh.kubernetesEnv" . | nindent 12 }}
             {{- include "indramesh.loggingEnv" . | nindent 12 }}
             {{- include "indramesh.taskLogEnv" . | nindent 12 }}
+            {{- include "indramesh.consistencyEnv" . | nindent 12 }}
             - name: DB_HOST
               value: postgres
             - name: DB_PORT

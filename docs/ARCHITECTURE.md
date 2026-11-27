@@ -13,7 +13,7 @@ declares `enables_http_graphql` — the `graphql-studio` plugin), and a separate
 public API is mounted under `/public/api/v1`. The backend owns synchronous CRUD, authorization, AQL search,
 and API serialization. An ARQ worker handles asynchronous sync, import/export, indexing, and
 scheduled jobs. PostgreSQL is the source of record and runs the repository's own image (Apache AGE and
-pgvector on the unchanged `postgres:18.4-alpine` base line), Valkey supplies caching and queueing,
+pgvector on the unchanged `postgres:18.7-alpine` base line), Valkey supplies caching and queueing,
 OpenSearch supports search, and a private storage service persists object-file blobs.
 
 ## Component Diagram

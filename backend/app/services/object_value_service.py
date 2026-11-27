@@ -18,10 +18,11 @@ from app.services.cache_service import (
     get_cached,
     set_cached_with_tags,
     invalidate_entity_cache,
+    invalidate_object_write_caches,
     CACHE_TTL_LIST,
     CACHE_TTL_ENTITY,
 )
-from app.models.index_outbox import IndexOutbox
+from app.models.index_outbox import IndexOutbox, IndexOutboxStatus
 from app.services.object_service import (
     _enqueue_index_job,
     _fire_object_hook,
@@ -37,6 +38,15 @@ from app.services.value_visibility import apply_value_visibility, visible_value_
 from app.services import hook_origin
 
 ENTITY_TYPE = "object_value"
+
+# The transient marker a composite write reads to tell "the service wrote
+# nothing" apart from "the service wrote a row". The unchanged-PATCH path and a
+# valueless system-Name call are deliberately side-effect-free no-ops (D-05): a
+# caller that owns the transaction (``commit=False``) must not commit, stage an
+# outbox row, touch ``Updated`` or purge for them, and the return value is the
+# only channel that carries that fact. Never persisted, never read by the
+# non-composite path.
+VALUE_WRITE_NOOP_ATTRIBUTE = "_value_write_was_noop"
 
 # 246 D-04/D-05: which system OTAs are valueless bindings and which Object
 # column they bind to. Name -> Object.name; Key -> objects.key (both stay
@@ -613,6 +623,90 @@ def _has_supplied_change(value: ObjectValue, supplied: dict) -> bool:
     return False
 
 
+async def finalize_value_write(
+    db: AsyncSession,
+    *,
+    object_id: uuid.UUID,
+    object_type_id: uuid.UUID | None,
+    actor_id: uuid.UUID,
+    origin: hook_origin.MutationOrigin | None = None,
+    operation: str = "object.value.write",
+    touch_updated: bool = True,
+) -> None:
+    """Close ONE composite value write: the one commit, the outbox row, the purge.
+
+    The composite contract H2's fix applies (D-15): a route that suppressed the
+    service's own commit/outbox/purge with ``commit=False``,
+    ``emit_index_outbox=False`` and ``invalidate_cache=False`` calls this exactly
+    once after its last value write. It
+
+    1. touches the ``Updated`` system attribute in the SAME transaction as the
+       data (``commit=False`` turns the helper's own commit into a flush),
+    2. stages exactly one object-level ``IndexOutbox`` row pre-marked
+       ``ENQUEUED`` — inside the data transaction, so the later enqueue cannot
+       turn the write into a second commit,
+    3. commits once,
+    4. enqueues that row with ``persist_status=False`` and purges the four
+       object-write cache namespaces through ONE
+       :func:`invalidate_object_write_caches` call.
+
+    The per-value audit rows, the per-value change hook, the per-type validators,
+    ``assert_value_writable`` and the ancestor check all already ran inside the
+    service call, before its ``commit=False`` early return (Pitfall 14) — this
+    helper never re-runs or skips them. ``touch_updated=False`` is for a caller
+    whose attribute is ``Created``/``Updated`` (the service's own rule) or whose
+    object update already touched it.
+
+    Any failure rolls the transaction back and re-raises, so a rejected value
+    leaves neither a half-written Object nor a staged outbox row.
+    """
+    effective_origin = _resolve_origin(origin, operation, actor_id)
+    try:
+        if touch_updated and object_type_id is not None:
+            await _touch_system_attribute(
+                db, object_id, object_type_id, "Updated", commit=False
+            )
+        outbox_entry = _new_outbox_entry(
+            object_id, object_type_id, "index",
+            actor_id=actor_id, origin=effective_origin,
+            status=IndexOutboxStatus.ENQUEUED.value,
+        )
+        db.add(outbox_entry)
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        raise
+    await _enqueue_index_job(
+        db, object_id, "index_object_job",
+        outbox_id=outbox_entry.id, persist_status=False,
+    )
+    await invalidate_object_write_caches()
+
+
+async def load_written_values(
+    db: AsyncSession, value_ids: list[uuid.UUID]
+) -> list[ObjectValue]:
+    """Re-read written value rows with their attribute in ONE statement.
+
+    A ``commit=False`` service call returns a flushed row whose
+    ``object_type_attribute`` relationship was never loaded, and the response
+    model reads ``attribute_name`` from it — lazily loading it in an async
+    session raises ``MissingGreenlet`` instead of issuing a query. The composite
+    routes therefore load exactly the rows the request wrote (by id, so an
+    Object's other values never leak into the response) with the attribute
+    joined in, after the finalising commit.
+    """
+    if not value_ids:
+        return []
+    result = await db.execute(
+        select(ObjectValue)
+        .where(ObjectValue.id.in_(value_ids))
+        .options(selectinload(ObjectValue.object_type_attribute))
+        .order_by(ObjectValue.created_at)
+    )
+    return list(result.scalars().all())
+
+
 async def create_object_value(
     db: AsyncSession,
     value_data: ObjectValueCreate,
@@ -668,7 +762,8 @@ async def create_object_value(
     if attribute.is_system and attribute.name == "Name":
         # D-04: valueless binding — never stores an ObjectValue row (keeps
         # filter_utils "Name" special case valid); redirect to Object.name.
-        if value_data.value_simple and value_data.value_simple != obj.name:
+        label_changed = bool(value_data.value_simple) and value_data.value_simple != obj.name
+        if label_changed:
             # (b) a real label change emits exactly ONE owning-Object update
             # carrying the Name OTA id and the old/new label (review
             # correction 2026-09-27), before the first commit.
@@ -697,7 +792,12 @@ async def create_object_value(
                 await db.flush()
         # (a) a valueless call or an unchanged label is a side-effect-free
         # no-op — no hook, no outbox row, no re-index (D-05).
-        return _build_synthetic_system_value(obj, attribute, value_data.value_simple)
+        synthetic = _build_synthetic_system_value(
+            obj, attribute, value_data.value_simple
+        )
+        if not label_changed:
+            setattr(synthetic, VALUE_WRITE_NOOP_ATTRIBUTE, True)
+        return synthetic
 
     await _validate_status_value(db, attribute, value_data.value_struct)
 
@@ -991,6 +1091,7 @@ async def update_object_value(
         if getattr(value_update, field) is not None
     }
     if not _has_supplied_change(value, supplied):
+        setattr(value, VALUE_WRITE_NOOP_ATTRIBUTE, True)
         return value
 
     # 290 D-02/D-04: a real change to an externally managed value is denied

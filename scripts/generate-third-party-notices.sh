@@ -21,6 +21,10 @@
 #   * the license each package declares about itself: the installed distribution metadata of this
 #     repository's virtualenv (.venv) and <frontend>/node_modules/<package>/package.json
 #   * the `image:` references of docker-compose.yml, for the container-image table
+#   * the final stage of the Dockerfile behind each locally built Compose image
+#     (deploy/k8s-images/frontend/Dockerfile, deploy/k8s-images/nginx/Dockerfile,
+#     deploy/docker-images/docker-socket-proxy/Dockerfile), for the tables of the runtime bases
+#     those images ship
 #   * plugin mode only: plugins/<name>/plugin.toml and the committed bundles under
 #     plugins/<name>/static/
 #
@@ -28,8 +32,9 @@
 # unchanged inputs are byte-identical - which is what --check relies on. It fails closed rather
 # than guessing: a declared package that is not installed, an installed version that contradicts
 # an exact pin, a package without declared license metadata, a missing node_modules tree, a
-# Compose image without a recorded license, a bundle with notice markers but no recorded marker
-# baseline, and a bundle that dropped below its baseline all abort the run.
+# Compose image without a recorded license, a Dockerfile runtime stage without a recorded license,
+# a bundle with notice markers but no recorded marker baseline, and a bundle that dropped below its
+# baseline all abort the run.
 #
 # Scratch space: ${PUBLISH_WORK_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/indramesh-publish}/notices
 #
@@ -279,9 +284,9 @@ IMAGE_LINE_RE = re.compile(r"^[ \t]+image:[ \t]*([^ \t#]+)[ \t]*$", re.MULTILINE
 # valkey/valkey, grafana/loki, grafana/alloy, grafana/grafana - the project's LICENSE file at the
 #   tag the Compose file names; nginx - the LICENSE file at the release tag (two-clause BSD);
 # opensearchproject/opensearch - the OpenSearch project's Apache-2.0 LICENSE at the tag the Compose
-#   service's wrapper image pins (and the image's own org.opencontainers.image.licenses label);
-# ghcr.io/tecnativa/docker-socket-proxy - the image's own license label and the upstream
-#   repository's license metadata (Apache-2.0).
+#   service's wrapper image pins (and the image's own org.opencontainers.image.licenses label).
+# The socket proxy's repository is NOT recorded here any more: its service builds the wrapper, so
+# the upstream reference left the `image:` scan and its record lives in RUNTIME_STAGE_LICENSES.
 IMAGE_LICENSES = {
     "postgres": "PostgreSQL License (permissive, similar to MIT/BSD)",
     "valkey/valkey": "BSD-3-Clause",
@@ -289,7 +294,6 @@ IMAGE_LICENSES = {
     "nginx": "BSD-2-Clause",
     "grafana/loki": "AGPL-3.0",
     "grafana/alloy": "Apache-2.0",
-    "ghcr.io/tecnativa/docker-socket-proxy": "Apache-2.0",
     "grafana/grafana": "AGPL-3.0",
 }
 
@@ -304,8 +308,23 @@ IMAGE_LICENSES = {
 # being regenerated once per wrapper; the upstream components all three wrappers carry are named
 # in OWN_IMAGES_SECTION below, because once a service builds its wrapper the upstream repository
 # no longer reaches the table read from `docker-compose.yml`.
+# `indramesh-release-frontend` is the Compose `frontend` service that builds
+# `deploy/k8s-images/frontend/Dockerfile` with the repository root as its context - the same static
+# Caddy image the k3s release ships (Phase 323 D-14). First-party like the wrappers, so it does not
+# enter the third-party table; the runtime base that Dockerfile ships is named in
+# FRONTEND_RUNTIME_SECTION below, because a `build:` service hides it from the `image:` scan.
+# `indramesh-nginx` is the Compose `nginx` service since the 1.0.2 CVE round; it builds the SAME
+# `deploy/k8s-images/nginx/Dockerfile` the k3s release builds, so its upstream base is derived in
+# NGINX_RUNTIME_SECTION below for the same reason.
+# `indramesh-docker-socket-proxy` is the Compose-only `docker-socket-proxy` service since the 1.0.2
+# CVE round; it builds `deploy/docker-images/docker-socket-proxy/Dockerfile` (pinned upstream base
+# plus one `apk upgrade` layer, same shape as nginx), so its upstream base is derived in
+# SOCKET_PROXY_RUNTIME_SECTION below.
 LOCALLY_BUILT_IMAGE_REPOSITORIES = (
     "indramesh-backend",
+    "indramesh-docker-socket-proxy",
+    "indramesh-nginx",
+    "indramesh-release-frontend",
     "indramesh-stateful-postgres",
     "indramesh-stateful-opensearch",
     "indramesh-stateful-valkey",
@@ -335,6 +354,98 @@ def image_rows(compose_path):
 
 
 # --------------------------------------------------------------------------------------
+# the runtime base of a locally built image, read from its Dockerfile
+# --------------------------------------------------------------------------------------
+
+# The Dockerfile behind a first-party Compose image. The service names its built image *and*
+# declares `build:`, so `image_rows()` skips it as first-party; the base the built image runs on
+# is therefore only visible here. Three such images exist: the static frontend (Phase 323 D-14),
+# the nginx wrapper, which Compose and the k3s release share since the 1.0.2 CVE round, and the
+# Compose-only docker-socket-proxy wrapper of the same round.
+FRONTEND_DOCKERFILE = "deploy/k8s-images/frontend/Dockerfile"
+NGINX_DOCKERFILE = "deploy/k8s-images/nginx/Dockerfile"
+SOCKET_PROXY_DOCKERFILE = "deploy/docker-images/docker-socket-proxy/Dockerfile"
+
+# License of every image repository a distributed runtime stage may be built on, keyed by the
+# repository part of the image reference (no tag, no digest). Recorded when the base entered the
+# build file: caddy - the Caddy project's Apache-2.0 LICENSE at the pinned tag (the image also
+# carries the org.opencontainers.image.licenses label); nginx - the nginx LICENSE at the release
+# tag (two-clause BSD, the same record the container-image table above uses);
+# ghcr.io/tecnativa/docker-socket-proxy - the image's own license label and the upstream
+# repository's license metadata (Apache-2.0, the same record the container-image table above used
+# before the service started building the wrapper). A runtime base that is not recorded here
+# aborts the run, so a Dockerfile that changes its final `FROM` cannot reach the published tree
+# with a guessed license - the same fail-closed shape as `IMAGE_LICENSES` above.
+RUNTIME_STAGE_LICENSES = {
+    "caddy": "Apache-2.0",
+    "nginx": "BSD-2-Clause",
+    "ghcr.io/tecnativa/docker-socket-proxy": "Apache-2.0",
+}
+
+
+def dockerfile_from_bases(dockerfile_path):
+    """Return every base reference the Dockerfile's `FROM` lines name, in file order."""
+    if not dockerfile_path.is_file():
+        abort(
+            "missing %s - the runtime stage of the locally built image has no input"
+            % relative(dockerfile_path)
+        )
+    bases = []
+    for number, raw in enumerate(dockerfile_path.read_text(encoding="utf-8").splitlines(), start=1):
+        tokens = raw.split()
+        if not tokens or tokens[0].upper() != "FROM":
+            continue
+        rest = tokens[1:]
+        while rest and rest[0].startswith("--"):
+            rest = rest[1:]  # build flags such as --platform=...
+        if not rest:
+            abort("%s:%d: FROM carries no image reference" % (relative(dockerfile_path), number))
+        bases.append(rest[0])
+    if not bases:
+        abort(
+            "%s declares no FROM line - the runtime stage of the locally built image cannot be "
+            "determined" % relative(dockerfile_path)
+        )
+    return bases
+
+
+def runtime_stage_images(dockerfile_path):
+    """Return the base reference of the Dockerfile's final stage - the only one that ships.
+
+    Only the LAST `FROM` names the base the distributed image runs on. Every earlier `FROM` opens a
+    build stage whose layers are discarded, and the final stage inherits nothing from them, so a
+    build-stage base must never reach this table: the frontend Dockerfile builds on
+    `node:22-alpine` in its first stage, and none of that base is distributed with the image.
+    """
+    return dockerfile_from_bases(dockerfile_path)[-1]
+
+
+def runtime_stage_rows(dockerfile_path):
+    """Return [(component, version, reference, license)] for the shipped runtime base."""
+    reference = runtime_stage_images(dockerfile_path)
+    repository = reference.split("@", 1)[0].split(":", 1)[0]
+    label = RUNTIME_STAGE_LICENSES.get(repository)
+    if label is None:
+        abort(
+            "%s derives the runtime stage base %s and no license is recorded for the repository %r"
+            " - verify the license and add it to RUNTIME_STAGE_LICENSES before regenerating"
+            % (relative(dockerfile_path), reference, repository)
+        )
+    tag = reference.split("@", 1)[0].partition(":")[2]
+    # The tag pins the base; a variant suffix (`-alpine`) names the image flavour, not a second
+    # version, so the version cell carries the pinned tag's version part and keeps the full
+    # reference beside it.
+    version = tag.split("-", 1)[0]
+    if not version:
+        abort(
+            "%s derives the runtime stage base %s without a tag - the table cannot pin its version"
+            % (relative(dockerfile_path), reference)
+        )
+    component = repository.rsplit("/", 1)[-1].capitalize()
+    return [(component, version, reference, label)]
+
+
+# --------------------------------------------------------------------------------------
 # rendering
 # --------------------------------------------------------------------------------------
 
@@ -347,7 +458,8 @@ and with the container images, which are pulled from their own registries at dep
 
 This list covers the direct application dependencies declared in `backend/requirements.txt` and in
 the `dependencies` section of `frontend/package.json`, plus the third-party container images that
-`docker-compose.yml` references. It does not inventory transitive dependencies or operating-system
+`docker-compose.yml` references, and the runtime base image of a locally built image, which is
+named in its own section below. It does not inventory transitive dependencies or operating-system
 packages inside container images.
 
 Third-party code also travels inside committed build outputs:
@@ -407,7 +519,7 @@ from pinned upstream tags (they are not redistributed as separate packages):
 
 | Component | Version (pinned) | License |
 |---|---|---|
-| PostgreSQL server | 18.4 (`postgres:18.4-alpine` base image) | PostgreSQL License (permissive, similar to MIT/BSD) |
+| PostgreSQL server | 18.7 (`postgres:18.7-alpine` base image) | PostgreSQL License (permissive, similar to MIT/BSD) |
 | Apache AGE | 1.8.0 (official Apache source release for PostgreSQL 18; git tag `PG18/v1.8.0-rc0`) | Apache-2.0 |
 | pgvector | 0.8.7 (git tag `v0.8.7`) | PostgreSQL License |
 
@@ -417,14 +529,61 @@ image:
 
 | Component | Version (pinned) | License |
 |---|---|---|
-| OpenSearch | 3.9.0 (`opensearchproject/opensearch:3.9.0` base image) | Apache-2.0 |
+| OpenSearch | 3.10.1 (`opensearchproject/opensearch:3.10.1` base image) | Apache-2.0 |
 
 `indramesh-stateful-valkey` — the wrapper only applies the Alpine package updates and makes
 `/data` group-writable for an arbitrary-UID pod; the server itself is the upstream image:
 
 | Component | Version (pinned) | License |
 |---|---|---|
-| Valkey | 9.1.1 (`valkey/valkey:9.1.1-alpine` base image) | BSD-3-Clause |
+| Valkey | 9.1.4 (`valkey/valkey:9.1.4-alpine` base image) | BSD-3-Clause |
+"""
+
+FRONTEND_RUNTIME_SECTION = """## Own frontend image from this repository
+
+`docker-compose.yml`'s `frontend` service builds `indramesh-release-frontend` from
+`deploy/k8s-images/frontend/Dockerfile`, so the image is first-party and does not appear in the
+table above. The build uses the repository root as its context, runs `npm ci` and `vite build` in a
+builder stage and then serves the compiled assets from `/srv` on container port 8080 from the
+runtime stage named in the table below.
+
+The Dockerfile's first `FROM` opens that builder stage - it is build-only, the shipped image
+inherits nothing from it, and its base is not a distributed component, so it is not listed here.
+The base the shipped image actually runs on is:
+
+| Component | Version (pinned) | License |
+|---|---|---|
+%s
+"""
+
+NGINX_RUNTIME_SECTION = """## Own nginx front-door image from this repository
+
+`docker-compose.yml`'s `nginx` service builds `indramesh-nginx` from
+`deploy/k8s-images/nginx/Dockerfile` - the same wrapper the Kubernetes installer builds, so both
+front doors carry the same Alpine package updates. The wrapper only applies `apk upgrade
+--no-cache` on top of the pinned upstream base; the nginx configuration is mounted from the
+repository at run time and is never baked into the image.
+
+The base the shipped image actually runs on is:
+
+| Component | Version (pinned) | License |
+|---|---|---|
+%s
+"""
+
+SOCKET_PROXY_RUNTIME_SECTION = """## Own Docker socket proxy image from this repository
+
+`docker-compose.yml`'s `docker-socket-proxy` service builds `indramesh-docker-socket-proxy` from
+`deploy/docker-images/docker-socket-proxy/Dockerfile` - a Compose-only wrapper (no Kubernetes path
+runs a socket proxy). The wrapper only applies `apk upgrade --no-cache` on top of the pinned
+upstream base; the entrypoint, user, configuration and API-section grants are the upstream
+image's own.
+
+The base the shipped image actually runs on is:
+
+| Component | Version (pinned) | License |
+|---|---|---|
+%s
 """
 
 K8S_SECTION = """## Kubernetes Deployment Infrastructure
@@ -500,6 +659,38 @@ def image_table(rows):
     return "\n".join(lines) + "\n"
 
 
+def frontend_runtime_section(dockerfile_path):
+    """Render FRONTEND_RUNTIME_SECTION from the Dockerfile's shipped runtime stage.
+
+    The row is derived, never typed: a changed final `FROM` either has a recorded license in
+    RUNTIME_STAGE_LICENSES (and the table follows it) or aborts the run before any text is
+    produced.
+    """
+    rows = [
+        "| %s | %s (`%s` runtime stage) | %s |" % (component, version, reference, label)
+        for component, version, reference, label in runtime_stage_rows(dockerfile_path)
+    ]
+    return FRONTEND_RUNTIME_SECTION % "\n".join(rows)
+
+
+def nginx_runtime_section(dockerfile_path):
+    """Render NGINX_RUNTIME_SECTION from the wrapper's shipped runtime stage (same derived rule)."""
+    rows = [
+        "| %s | %s (`%s` runtime stage) | %s |" % (component, version, reference, label)
+        for component, version, reference, label in runtime_stage_rows(dockerfile_path)
+    ]
+    return NGINX_RUNTIME_SECTION % "\n".join(rows)
+
+
+def socket_proxy_runtime_section(dockerfile_path):
+    """Render SOCKET_PROXY_RUNTIME_SECTION from the Compose-only wrapper's runtime stage."""
+    rows = [
+        "| %s | %s (`%s` runtime stage) | %s |" % (component, version, reference, label)
+        for component, version, reference, label in runtime_stage_rows(dockerfile_path)
+    ]
+    return SOCKET_PROXY_RUNTIME_SECTION % "\n".join(rows)
+
+
 def render_core():
     backend = table(python_rows(REPO / "backend" / "requirements.txt"))
     frontend = table(npm_rows(REPO / "frontend" / "package.json", "npm ci --prefix frontend"))
@@ -521,6 +712,12 @@ def render_core():
             images,
             "\n",
             OWN_IMAGES_SECTION,
+            "\n",
+            frontend_runtime_section(REPO / FRONTEND_DOCKERFILE),
+            "\n",
+            nginx_runtime_section(REPO / NGINX_DOCKERFILE),
+            "\n",
+            socket_proxy_runtime_section(REPO / SOCKET_PROXY_DOCKERFILE),
             "\n",
             K8S_SECTION,
             "\n",

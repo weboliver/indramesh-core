@@ -71,7 +71,12 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 # convention exactly.
 CHECKSUMS_FILE="${INDRAMESH_CHECKSUMS_FILE:-$K8S_DIR/checksums.sha256}"
 VERSIONS_FILE="${INDRAMESH_VERSIONS_FILE:-$K8S_DIR/versions.env}"
-HELM_UPGRADE_TIMEOUT="${HELM_UPGRADE_TIMEOUT:-10m}"
+# Helm's --timeout bounds EACH individual operation, a hook Job included, so it
+# must sit above the OpenSearch demo-user cleanup hook's own 1200 s
+# activeDeadlineSeconds (deploy/helm/indramesh/values.yaml,
+# opensearch.demoUserCleanup) — otherwise Helm aborts the hook first and the
+# chart's own bound is unreachable (Phase 332.1 WR-01). Mirrors helm.sh.
+HELM_UPGRADE_TIMEOUT="${HELM_UPGRADE_TIMEOUT:-25m}"
 NGINX_VALIDATE_TIMEOUT="${INDRAMESH_NGINX_VALIDATE_TIMEOUT:-120s}"
 ROLLOUT_TIMEOUT="${INDRAMESH_REBUILD_ROLLOUT_TIMEOUT:-180s}"
 NGINX_VALIDATE_MANIFEST="${INDRAMESH_NGINX_VALIDATE_MANIFEST:-$SCRIPT_DIR/nginx-validate-pod.yaml}"
@@ -275,7 +280,7 @@ fi
 # re-assert every non-selected workload's CURRENTLY-DEPLOYED tag (read
 # fail-closed) plus nginx.enabled/tlsContentHash whenever the nginx
 # Deployment exists — otherwise a focused run would roll non-selected
-# images back to the phase-257 chart defaults and silently disable nginx.
+# images back to the `1.0.2`/`1.30.7-r1` chart defaults and silently disable nginx.
 # WR-01: --reset-values ALSO discards every NON-image operator override
 # (stateful resource profile, nginxTrustedIp, corsAllowedOrigins,
 # apps.*.resources, apps.*.wait) that the image-tags subtree does not

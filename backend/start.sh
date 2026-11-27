@@ -22,6 +22,17 @@ echo "Reconciling application database role..."
 # documented fallback and still installs the functions and the scheduler table.
 python -m app.db.roles
 
+echo "Removing OpenSearch demo users..."
+# Phase 332.1 (SEC-HARD-06): the security index lives on the opensearch_data
+# volume, so an install upgraded from an image that shipped the demo users keeps
+# them — the wrapper image only fixes a FRESH volume. The verb is idempotent and
+# repeats on every start. A cluster that is momentarily slow must not take the
+# API down: a non-zero exit names the manual command and the start continues,
+# while the verb's own report (including the reserved-kibanaserver warning with
+# the one-time reset) is printed unchanged on every boot until it is done.
+python -m app.maintenance remove-opensearch-demo-users \
+  || echo "start.sh: OpenSearch demo-user cleanup failed; run 'python -m app.maintenance remove-opensearch-demo-users' manually" >&2
+
 echo "Running plugin database migrations..."
 # Phase 287 (PLUGDB-03/D-16): a SEPARATE command after the core migration. The
 # core `alembic upgrade head` above stays fatal under `set -e`; the runner is
@@ -37,7 +48,21 @@ echo "Starting application..."
 # in every mode; the central logging layer emits exactly one structured `access`
 # record per request (RequestContextMiddleware). Keep this flag appended — the
 # deploy-wiring test reads these exact command shapes.
+#
+# Phase 331.3 (D-10): optional Uvicorn application processes. Read once, bounded
+# to 1..4; anything else is one warning on stderr and the single-process default.
+# Every process opens its own DB pool, so a value above 1 is only safe with the
+# pool and max_connections that optimization.sh proposes for
+# backend_workers + worker_count processes.
+backend_workers="${BACKEND_WORKERS:-1}"
+case "$backend_workers" in
+  1|2|3|4) ;;
+  *)
+    echo "start.sh: the configured backend process count '${backend_workers}' is not an integer in 1..4; using 1" >&2
+    backend_workers=1
+    ;;
+esac
 if [ "${ENVIRONMENT:-}" = "production" ]; then
-  exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --no-access-log
+  exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers "$backend_workers" --no-access-log
 fi
 exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --no-access-log

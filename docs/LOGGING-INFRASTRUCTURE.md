@@ -59,7 +59,7 @@ socket proxy; the `log-explorer` plugin queries Loki over the dedicated
 | `loki` | `logging`, `observability` | Bundled log store (monolithic, TSDB v13, 14-day retention). |
 | `alloy` | `logging`, `observability` | Collector: Docker discovery → parse → bundled Loki and/or external OTLP. |
 | `docker-socket-proxy` | `logging`, `observability` | Read-only Docker API (`CONTAINERS=1 NETWORKS=1 PING=1 POST=0`, all other sections `0`). Alloy never mounts the raw socket. |
-| `grafana` | `observability` | Log UI on `127.0.0.1:3000` with a provisioned Loki datasource. |
+| `grafana` | `observability` | Log UI on `127.0.0.1:3000` with a provisioned Loki datasource. Requires `GRAFANA_ADMIN_PASSWORD`; the container refuses to start without it. |
 
 The three log services (`loki`, `alloy`, `docker-socket-proxy`) are **not** part
 of the **default service set**: a plain `docker compose up -d` starts only the
@@ -81,8 +81,38 @@ can set `COMPOSE_PROFILES=logging` to activate the profile for every Compose
 command — the develop checkout does this so its stack keeps feeding the
 `log-explorer` plugin.
 
+`GRAFANA_ADMIN_PASSWORD` is required for that profile (SEC-HARD-11/D-13): the
+installer generates the value and appends the key to a fresh and to an existing
+`.env`, and Compose passes it to the container as `GF_SECURITY_ADMIN_PASSWORD`.
+An empty or absent value makes the Grafana container exit 1 with a message naming
+the variable, so an image-default login can no longer reach the UI. The value is
+honoured only while the `admin` account is still the image default — changing it
+later does not re-password an already-initialised `grafana_data` volume (change
+the password in the UI, or reset the volume deliberately).
+
 There is no nginx route to Grafana or Loki in Compose (a static upstream would
 502 whenever the profile is off). The k8s deployment keeps its own ingress.
+
+`alloy` runs as the image's own `alloy` user (uid 473) with a dropped capability
+set (SEC-HARD-09), which is also whose ownership the image gives
+`/var/lib/alloy`. A volume written by an earlier release — where Alloy ran as
+root — holds two root-owned derived-state directories that the unprivileged
+process cannot write: `remotecfg` and `loki.source.docker.containers`. Remove
+exactly those once before the first start of the hardened stack; they carry only
+the collector's cursor and remote-configuration state, so the next start
+re-reads the current container logs (a duplicate line per stream, nothing lost):
+
+```bash
+# stop alloy first, then repair its derived state as root outside the service
+# (the service itself runs unprivileged and cannot touch the root-owned entries)
+docker compose stop alloy
+docker run --rm -v indramesh_alloy_data:/v alpine:3 \
+  rm -rf /v/remotecfg /v/loki.source.docker.containers
+docker compose up -d alloy
+```
+
+The volume name is `<compose-project>_alloy_data` — `indramesh_alloy_data` for
+the default project, `indramesh-test_alloy_data` for the disposable one.
 
 ## Environment model
 

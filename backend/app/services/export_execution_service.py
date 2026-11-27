@@ -1,16 +1,19 @@
 """CSV export execution orchestration.
 
-Queries all required data from the DB (ExportDefinition, Target, Objects, ObjectValues,
-ObjectRefs, attribute metadata), bundles it into plain dicts, and delegates formatting
-to the pure CsvExportConnector. Keeps the ARQ worker thin and the connector pure.
+Resolves the ExportDefinition, Target and the principal's visible scope, then
+streams the ObjectType to the CSV file one keyset page at a time: per page it
+queries the page's Objects, ObjectValues and ObjectRefs, and hands the page to
+the pure CsvExportConnector. Keeps the ARQ worker thin, the connector pure, and
+worker memory bounded by a page instead of by the ObjectType's size.
 """
 
+import logging
 import os
 import re
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -23,7 +26,7 @@ from app.models.object_type_attribute import ObjectTypeAttribute
 from app.models.status import Status
 from app.models.task import Task
 from app.models.user import User
-from app.services.connectors.csv_connector import CsvExportConnector, CsvExportResult
+from app.services.connectors.csv_connector import CsvExportConnector, CsvExportResult, CsvPage
 from app.services.export_service import update_export
 from app.services.object_ref_service import (
     denied_ref_attribute_clause,
@@ -39,6 +42,8 @@ from app.services.value_visibility import (
 )
 from app.schemas.crud import ExportUpdate
 from app.services import task_service
+
+logger = logging.getLogger(__name__)
 
 # WR-04: Target.config["file_path"] is a client-settable string (gated only by
 # require_permission("targets", "create")) with no path-sanitizing validator. Mirrors
@@ -66,6 +71,13 @@ def _sanitize_filename(name: str) -> str:
 # reference *targets*, whose ids come from already-loaded rows and therefore
 # cannot become a subquery.
 MAX_BIND_IDS = 5_000
+
+
+# PERF-FIX-03: the export streams one page at a time, so the worker's peak is
+# this many Object rows plus their values/refs — never the ObjectType's size.
+# 1 000 keeps a page's bind list far below MAX_BIND_IDS and one page's rows well
+# inside the worker's memory budget. Read at call time so a test can narrow it.
+EXPORT_PAGE_SIZE = 1_000
 
 
 async def _load_by_id_chunks(
@@ -219,6 +231,194 @@ async def _resolve_export_visibility(
     return user.is_superuser, role_ids
 
 
+# ─── keyset paging: one page of objects, values and refs at a time ────
+
+
+def _object_page_statement(object_scope, last_id: uuid.UUID | None):
+    """One keyset page of the exported ObjectType, ordered by ``objects.id``.
+
+    Keyset, not ``OFFSET``: the predicate is ``objects.id > :last_id`` from the
+    second page on, so page *k* costs the same as page 1 and a row inserted
+    mid-run can neither shift nor duplicate a row. The scope stays the
+    principal's subquery (EXT-03-H5) — no object-id list is ever bound.
+    """
+    statement = select(Object).where(Object.id.in_(object_scope))
+    if last_id is not None:
+        statement = statement.where(Object.id > last_id)
+    return statement.order_by(Object.id).limit(EXPORT_PAGE_SIZE)
+
+
+async def _object_page(db: AsyncSession, object_scope, last_id: uuid.UUID | None = None) -> list[Object]:
+    """Load the next page of Objects (empty list = no more pages)."""
+    result = await db.execute(_object_page_statement(object_scope, last_id))
+    return list(result.scalars().all())
+
+
+async def _count_objects(db: AsyncSession, object_scope) -> int:
+    """The export's honest total: the selected Object count, without loading rows."""
+    result = await db.execute(select(func.count()).select_from(object_scope.subquery()))
+    return int(result.scalar_one())
+
+
+async def _page_values(
+    db: AsyncSession,
+    object_type_id: uuid.UUID,
+    object_scope,
+    principal_id: uuid.UUID,
+    is_superuser: bool,
+    role_ids: list[uuid.UUID] | None,
+    page_ids: list[uuid.UUID],
+):
+    """One page's ObjectValues: the principal-filtered selection, page-bounded.
+
+    The attribute-type DENY / ``is_hidden`` predicate comes from
+    :func:`_value_selection_for_principal` exactly as before — the page's id
+    list only narrows an already-scoped selection, it never widens it.
+    """
+    statement = await _value_selection_for_principal(
+        db, object_type_id, object_scope, principal_id, is_superuser, role_ids,
+    )
+    result = await db.execute(statement.where(ObjectValue.object_id.in_(page_ids)))
+    return list(result.scalars().all())
+
+
+async def _page_refs(
+    db: AsyncSession,
+    object_type_id: uuid.UUID,
+    *,
+    object_scope,
+    target_scope,
+    page_ids: list[uuid.UUID],
+    extra_conditions: tuple = (),
+):
+    """One page's ObjectRefs, with the hidden/denied attribute clauses applied."""
+    statement = _ref_selection_statement(
+        object_type_id, object_scope=object_scope, target_scope=target_scope
+    )
+    for condition in extra_conditions:
+        statement = statement.where(condition)
+    result = await db.execute(statement.where(ObjectRef.from_object_id.in_(page_ids)))
+    return list(result.scalars().all())
+
+
+async def _fill_status_cache(
+    db: AsyncSession,
+    values: list[ObjectValue],
+    type_cache: dict[uuid.UUID, str],
+    status_cache: dict[uuid.UUID, str],
+) -> None:
+    """Add this page's previously unseen Status names to the run-wide cache.
+
+    The cache itself is bounded by the number of Statuses; only the lookup is
+    per page, so no whole-type value load is needed to prefill it.
+    """
+    for value in values:
+        if type_cache.get(value.object_type_attribute_id) != "status":
+            continue
+        if not value.value_simple:
+            continue
+        try:
+            status_uuid = uuid.UUID(value.value_simple)
+        except (ValueError, AttributeError):
+            continue
+        if status_uuid in status_cache:
+            continue
+        result = await db.execute(select(Status).where(Status.id == status_uuid))
+        status_obj = result.scalar_one_or_none()
+        if status_obj:
+            status_cache[status_uuid] = status_obj.name
+
+
+async def _page_target_names(
+    db: AsyncSession,
+    refs: list[ObjectRef],
+    visible_objects,
+) -> dict[uuid.UUID, str]:
+    """Names of this page's reference targets — never the type's whole target set.
+
+    The visible-object predicate applies here as well: the ref selection already
+    dropped hidden targets, and this keeps the name cache itself from ever
+    carrying a denied name.
+    """
+    target_ids = {ref.to_object_id for ref in refs}
+    if not target_ids:
+        return {}
+    # EXT-03-H5: these ids come from already-loaded ref rows, so they cannot
+    # become a subquery — chunk them under the driver's bind ceiling instead.
+    names: dict[uuid.UUID, str] = {}
+    for obj in await _load_by_id_chunks(
+        db, Object, Object.id, target_ids,
+        extra_conditions=(Object.id.in_(visible_objects),),
+    ):
+        names[obj.id] = obj.name
+    return names
+
+
+async def _csv_pages(
+    db: AsyncSession,
+    *,
+    object_scope,
+    visible_objects,
+    object_type_id: uuid.UUID,
+    principal_id: uuid.UUID,
+    is_superuser: bool,
+    role_ids: list[uuid.UUID] | None,
+    type_cache: dict[uuid.UUID, str],
+    status_cache: dict[uuid.UUID, str],
+    ref_conditions: tuple,
+    task_id: uuid.UUID | None,
+):
+    """Yield one :class:`CsvPage` per keyset page until the type is exhausted.
+
+    Every page boundary is an ``await``, so a cancellation requested mid-export
+    stops at the next page instead of after the whole type; the caller's open
+    sink then closes with the partially written file removed.
+    """
+    last_id: uuid.UUID | None = None
+    processed = 0
+    while True:
+        objects = await _object_page(db, object_scope, last_id)
+        if not objects:
+            return
+        if processed and task_id is not None:
+            await task_service.update_task_progress(
+                db, task_id, processed_objects=processed
+            )
+
+        page_ids = [obj.id for obj in objects]
+        page_values = await _page_values(
+            db, object_type_id, object_scope, principal_id, is_superuser,
+            role_ids, page_ids,
+        )
+        await _fill_status_cache(db, page_values, type_cache, status_cache)
+        page_refs = await _page_refs(
+            db, object_type_id,
+            object_scope=object_scope,
+            target_scope=visible_objects,
+            page_ids=page_ids,
+            extra_conditions=ref_conditions,
+        )
+
+        values_by_object: dict[uuid.UUID, list[ObjectValue]] = {}
+        for value in page_values:
+            values_by_object.setdefault(value.object_id, []).append(value)
+        refs_by_object: dict[uuid.UUID, list[ObjectRef]] = {}
+        for ref in page_refs:
+            refs_by_object.setdefault(ref.from_object_id, []).append(ref)
+
+        yield CsvPage(
+            objects=objects,
+            values_by_object=values_by_object,
+            refs_by_object=refs_by_object,
+            obj_name_cache=await _page_target_names(db, page_refs, visible_objects),
+        )
+
+        processed += len(objects)
+        last_id = objects[-1].id
+        if len(objects) < EXPORT_PAGE_SIZE:
+            return
+
+
 async def execute_csv_export(
     db: AsyncSession,
     export_definition_id: uuid.UUID,
@@ -230,17 +430,18 @@ async def execute_csv_export(
 
     1. Resolve the acting principal (fail closed when none resolves)
     2. Load ExportDefinition + Target config
-    3. Query Objects visible to that principal for the definition's object_type_id
-    4. Query ObjectValues and ObjectRefs for those objects (attribute-filtered)
+    3. Count the Objects visible to that principal for the definition's object_type_id
+    4. Page through them by key (``ORDER BY objects.id``), and for each page query
+       that page's ObjectValues and ObjectRefs (attribute-filtered)
     5. Preload attribute metadata and lookup caches
-    6. Delegate to CsvExportConnector for formatting
-    7. Write CSV file to Target's configured file_path directory
-    8. Update Export.object_key with resolved file path
+    6. Stream the pages through CsvExportConnector into ``<file>.partial``, then
+       rename it to the Target's configured file_path directory
+    7. Update Export.object_key with the resolved file path
 
     `task_id` (Phase 247, D-12/D-13) is optional: when supplied, the real
-    selected-Object total and the completed row count are published onto
-    the Task via `task_service.update_task_progress` — the caller's own
-    Export counters are unaffected either way.
+    selected-Object total is published onto the Task before the walk and the
+    completed row count is booked as the reconciled terminal pair by the task
+    service — the caller's own Export counters are unaffected either way.
 
     `principal_id` (317-08, SEC313-17) is the user the row selection is keyed
     on. Without it the principal is `Task.creator_id` for the supplied
@@ -307,41 +508,20 @@ async def execute_csv_export(
         Object.object_type_id == definition.object_type_id
     )
 
-    result = await db.execute(select(Object).where(Object.id.in_(object_scope)))
-    objects = result.scalars().all()
-
     # Phase 247 (D-12): the real selected-Object count is the honest CSV
-    # export total — publish it as soon as it is known, before formatting.
+    # export total — published before a single row is read, and read without
+    # loading one row.
+    total_objects = await _count_objects(db, object_scope)
     if task_id is not None:
-        await task_service.update_task_progress(db, task_id, total_objects=len(objects))
+        await task_service.update_task_progress(db, task_id, total_objects=total_objects)
 
-    # Load ObjectValues for all objects. EXT-03-H5: the scope is the object
-    # subquery, never an id list — an IN (SELECT ...) binds no parameter per
-    # object, so an ObjectType of any size stays below the driver ceiling.
-    result = await db.execute(
-        await _value_selection_for_principal(
-            db, definition.object_type_id, object_scope, principal_id,
-            is_superuser, role_ids,
-        )
-    )
-    all_values = result.scalars().all()
-
-    # Group values by object_id
-    values_by_object: dict[uuid.UUID, list[ObjectValue]] = {}
-    for v in all_values:
-        values_by_object.setdefault(v.object_id, []).append(v)
-
-    # Load ObjectRefs for all objects (same subquery scope as the values).
-    # The hidden reference-attribute decision is metadata, not principal-scoped
-    # (SEC313-97), so it applies to every caller.
-    ref_statement = _ref_selection_statement(
-        definition.object_type_id,
-        object_scope=object_scope,
-        target_scope=visible_objects,
-    )
+    # The two reference-attribute clauses are metadata decisions (SEC313-97 /
+    # AUTHZ-08), not per-page facts — resolve them once and hand them to every
+    # page's reference statement.
+    ref_conditions: list = []
     hidden_reference_clause = await hidden_ref_clause(db)
     if hidden_reference_clause is not None:
-        ref_statement = ref_statement.where(hidden_reference_clause)
+        ref_conditions.append(hidden_reference_clause)
     # AUTHZ-08 / D-08: unlike the hidden clause above, this one *is*
     # principal-scoped, so it is handed the principal's is_superuser — without
     # it the clause's own superuser branch never runs and an administrator's
@@ -355,21 +535,14 @@ async def execute_csv_export(
         is_superuser=is_superuser,
     )
     if denied_reference_clause is not None:
-        ref_statement = ref_statement.where(denied_reference_clause)
-    result = await db.execute(ref_statement)
-    all_refs = result.scalars().all()
+        ref_conditions.append(denied_reference_clause)
 
-    # Group refs by from_object_id
-    refs_by_object: dict[uuid.UUID, list[ObjectRef]] = {}
-    for r in all_refs:
-        refs_by_object.setdefault(r.from_object_id, []).append(r)
-
-    # Preload attribute cache + type_cache
-    # type_cache is pre-extracted in async context to avoid MissingGreenletError
-    # when the synchronous CsvExportConnector accesses data_type later
+    # Preload attribute cache + type_cache. Only the mapped attributes matter —
+    # the connector formats nothing else — and taking them from the mappings
+    # rather than from every value of the type is what lets the values be paged
+    # instead of loaded whole. type_cache is pre-extracted in async context to
+    # avoid MissingGreenletError when the synchronous connector reads data_type.
     attr_ids = set()
-    for v in all_values:
-        attr_ids.add(v.object_type_attribute_id)
     for mapping in definition.field_mappings:
         if isinstance(mapping["attr_id"], str):
             attr_ids.add(uuid.UUID(mapping["attr_id"]))
@@ -392,22 +565,9 @@ async def execute_csv_export(
                 # so .value raised AttributeError on every row.
                 type_cache[attr.id] = attr.attribute_type.data_type
 
-    # Preload status name cache
+    # The status name cache is run-wide (bounded by the number of Statuses) but
+    # filled per page in ``_csv_pages`` — never from a whole-type value load.
     status_cache: dict[uuid.UUID, str] = {}
-    for v in all_values:
-        data_type = type_cache.get(v.object_type_attribute_id)
-        if data_type == "status" and v.value_simple:
-            try:
-                status_uuid = uuid.UUID(v.value_simple)
-                if status_uuid not in status_cache:
-                    s_result = await db.execute(
-                        select(Status).where(Status.id == status_uuid)
-                    )
-                    status_obj = s_result.scalar_one_or_none()
-                    if status_obj:
-                        status_cache[status_uuid] = status_obj.name
-            except (ValueError, AttributeError):
-                pass
 
     # Preload user/group name caches (D-15: str(uuid) -> username/name), only
     # when the exported ObjectType's attributes actually include USER/GROUP
@@ -435,68 +595,108 @@ async def execute_csv_export(
             if option_map:
                 select_cache[attr_id] = option_map
 
-    # Preload object name cache (for reference display)
-    obj_name_cache: dict[uuid.UUID, str] = {}
-    ref_target_ids = set()
-    for ref_list in refs_by_object.values():
-        for ref in ref_list:
-            ref_target_ids.add(ref.to_object_id)
-    if ref_target_ids:
-        # EXT-03-H5: the target ids come from already-loaded ref rows, so this
-        # list cannot become a subquery — bound it per statement instead. The
-        # visible-object predicate is applied here as well: the ref selection
-        # already dropped hidden targets, and this keeps the name cache itself
-        # from ever carrying a denied name.
-        for obj in await _load_by_id_chunks(
-            db, Object, Object.id, ref_target_ids,
-            extra_conditions=(Object.id.in_(visible_objects),),
-        ):
-            obj_name_cache[obj.id] = obj.name
-
-    # Build CSV
     connector = CsvExportConnector(delimiter=delimiter, encoding=encoding)
-    csv_result = connector.build_csv(
-        objects=objects,
-        values_by_object=values_by_object,
-        refs_by_object=refs_by_object,
-        field_mappings=definition.field_mappings,
-        attr_cache=attr_cache,
-        type_cache=type_cache,
-        status_cache=status_cache,
-        select_cache=select_cache,
-        obj_name_cache=obj_name_cache,
-        user_cache=user_cache,
-        group_cache=group_cache,
-    )
 
-    # CR-03: build_csv returns row_count=0/columns=[] whenever every field mapping
-    # failed to resolve (empty field_mappings, or every attr_id stale/deleted — see
-    # the `skipped` branch in CsvExportConnector.build_csv). Previously file_path was
-    # set unconditionally even when no file was written, so the caller in worker.py
-    # would mark the task SUCCESS / export COMPLETED pointing at a path that was
-    # never created. Raise instead so worker.py's except-clause marks it FAILED with
-    # a useful error_message.
-    if not csv_result.columns:
+    # CR-03: whenever every field mapping failed to resolve (empty
+    # field_mappings, or every attr_id stale/deleted) there is no header to
+    # write. Raise before the file is opened — a file with no header, and in
+    # particular a stray ``.partial``, must never appear — so the caller in
+    # worker.py marks the task FAILED with a useful error_message instead of
+    # pointing at a path that was never created.
+    headers, valid_mappings, skipped = connector._prepare_columns(
+        definition.field_mappings, attr_cache, type_cache
+    )
+    if not valid_mappings:
         raise ValueError(
             f"No valid field mappings resolved for export definition "
-            f"{export_definition_id} — {len(csv_result.columns_skipped)} skipped"
+            f"{export_definition_id} — {len(skipped)} skipped"
         )
 
-    with open(file_path, "w", newline="", encoding=encoding) as f:
-        f.write(csv_result.csv_content)
+    # PERF-FIX-03: one page at a time into the open sink — no whole-type load,
+    # no whole-file string. A page that fails (or a cancellation, which lands at
+    # the next page's await) must not leave a truncated CSV that looks like a
+    # finished export, so the bytes go to ``<file>.partial`` and the published
+    # name appears only after the last page. The connector is synchronous by
+    # contract (no async/ORM concerns), so this loop drives its shared
+    # ``write_rows`` with the page ``_csv_pages`` produced.
+    partial_path = f"{file_path}.partial"
+    row_count = 0
+    try:
+        with open(partial_path, "w", newline="", encoding=encoding) as sink:
+            writer = connector._make_writer(sink)
+            connector.write_header(writer, headers)
+            async for page in _csv_pages(
+                db,
+                object_scope=object_scope,
+                visible_objects=visible_objects,
+                object_type_id=definition.object_type_id,
+                principal_id=principal_id,
+                is_superuser=is_superuser,
+                role_ids=role_ids,
+                type_cache=type_cache,
+                status_cache=status_cache,
+                ref_conditions=tuple(ref_conditions),
+                task_id=task_id,
+            ):
+                row_count += connector.write_rows(
+                    writer,
+                    page.objects,
+                    page.values_by_object,
+                    page.refs_by_object,
+                    valid_mappings,
+                    attr_cache,
+                    type_cache,
+                    status_cache,
+                    page.obj_name_cache,
+                    select_cache,
+                    user_cache,
+                    group_cache,
+                )
+        os.replace(partial_path, file_path)
+    except BaseException:
+        try:
+            if os.path.exists(partial_path):
+                os.remove(partial_path)
+        except OSError:  # a leftover is logged, never allowed to mask the cause
+            logger.warning("could not remove partial export file %s", partial_path, exc_info=True)
+        raise
 
-    csv_result.file_path = file_path
+    csv_result = CsvExportResult(
+        csv_content="",
+        row_count=row_count,
+        columns=headers,
+        columns_skipped=skipped,
+        file_path=file_path,
+    )
 
     # Update Export.object_key with resolved path. System-authored: this is the
     # CSV executor's own write, never a caller-supplied value (no request schema
-    # carries object_key).
+    # carries object_key). Only set after the rename, so the row never names a
+    # file that is still being written.
     await update_export(db, export_id, ExportUpdate(), object_key=file_path)
 
-    # Phase 247 (D-12/D-13): force the exact final row-count pair onto the
-    # Task before the caller's own terminal Task status update.
+    # D-05: the start total is a live count and the walk pages a live set, so a
+    # delete between two pages can leave fewer written rows than the count
+    # published before the walk. The file is the truth — it is already renamed
+    # into place above — so the terminal booking reconciles both counters to
+    # the rows actually written (the one legitimate shrink) and logs the
+    # difference instead of raising. update_task_progress's monotonic guard is
+    # deliberately untouched for every other caller.
     if task_id is not None:
-        await task_service.update_task_progress(
-            db, task_id, processed_objects=csv_result.row_count, total_objects=csv_result.row_count, force=True
+        if total_objects != csv_result.row_count:
+            logger.warning(
+                "Export task %s: start count %d, written rows %d "
+                "(difference %+d); completing because the file is written",
+                task_id,
+                total_objects,
+                csv_result.row_count,
+                csv_result.row_count - total_objects,
+            )
+        await task_service.reconcile_task_progress(
+            db,
+            task_id,
+            processed_objects=csv_result.row_count,
+            total_objects=csv_result.row_count,
         )
 
     return csv_result

@@ -239,6 +239,7 @@ if [ "$(plugin_manifest_value "$DEST" requires_log_store)" = "true" ] && [ "$LOG
   echo "        Enable it in the root .env with COMPOSE_PROFILES=logging (Loki + Alloy),"
   echo "        or point LOKI_QUERY_URL at an external Loki, then run:"
   echo "          docker compose -p \${COMPOSE_PROJECT_NAME:-indramesh} up -d"
+  echo "        (On a tuned stack keep its COMPOSE_FILE line in .env so this up -d keeps the overlay.)"
   echo "        Until then the plugin stays installed but reports 'not configured'."
 fi
 # Phase 318 (host-B no-LLM finding): an AI plugin hides its actions while the
@@ -256,5 +257,6 @@ if [ "$(plugin_manifest_value "$DEST" requires_llm)" = "true" ] && [ "$LLM_KEY_S
   echo "        Set LLM_API_KEY and LLM_MODEL (see the LLM block in .env.example) in"
   echo "        the root .env, then run:"
   echo "          docker compose -p \${COMPOSE_PROJECT_NAME:-indramesh} up -d backend worker"
+  echo "        (On a tuned stack keep its COMPOSE_FILE line in .env so this up -d keeps the overlay.)"
   echo "        Until then the plugin stays installed but shows no AI actions."
 fi

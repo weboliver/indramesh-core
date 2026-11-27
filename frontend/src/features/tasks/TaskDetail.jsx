@@ -66,6 +66,7 @@ function taskTypeLabel(t, taskType) {
     case 'IMPORT': return t('tasks.type.import', 'IMPORT')
     case 'EXPORT': return t('tasks.type.export', 'EXPORT')
     case 'REINDEX': return t('tasks.type.reindex', 'REINDEX')
+    case 'DELETE': return t('tasks.type.delete', 'DELETE')
     default: return taskType
   }
 }

@@ -7,7 +7,8 @@ and with the container images, which are pulled from their own registries at dep
 
 This list covers the direct application dependencies declared in `backend/requirements.txt` and in
 the `dependencies` section of `frontend/package.json`, plus the third-party container images that
-`docker-compose.yml` references. It does not inventory transitive dependencies or operating-system
+`docker-compose.yml` references, and the runtime base image of a locally built image, which is
+named in its own section below. It does not inventory transitive dependencies or operating-system
 packages inside container images.
 
 Third-party code also travels inside committed build outputs:
@@ -52,7 +53,7 @@ version can move without a change to the declared set.
 | httpx | 0.28.1 | BSD-3-Clause |
 | instructor | 1.15.4 | MIT |
 | jsonschema | 4.26.0 | MIT |
-| lark | 1.3.1 (declared: >=1.2.0) | MIT |
+| lark | 1.3.1 | MIT |
 | openai | 2.54.0 | Apache-2.0 |
 | opensearch-py | 3.2.0 | Apache-2.0 |
 | prometheus-fastapi-instrumentator | 8.1.0 | ISC |
@@ -109,11 +110,9 @@ Compose image cannot reach the published tree with a guessed license.
 
 | Image | License |
 |---|---|
-| nginx:1.30.6-alpine | BSD-2-Clause |
-| grafana/loki:3.7.9 | AGPL-3.0 |
+| grafana/loki:3.7.10 | AGPL-3.0 |
 | grafana/alloy:v1.21.3 | Apache-2.0 |
-| ghcr.io/tecnativa/docker-socket-proxy:v0.5.0 | Apache-2.0 |
-| grafana/grafana:13.2.5 | AGPL-3.0 |
+| grafana/grafana:13.2.6 | AGPL-3.0 |
 
 ## Own stateful images from this repository
 
@@ -128,7 +127,7 @@ from pinned upstream tags (they are not redistributed as separate packages):
 
 | Component | Version (pinned) | License |
 |---|---|---|
-| PostgreSQL server | 18.4 (`postgres:18.4-alpine` base image) | PostgreSQL License (permissive, similar to MIT/BSD) |
+| PostgreSQL server | 18.7 (`postgres:18.7-alpine` base image) | PostgreSQL License (permissive, similar to MIT/BSD) |
 | Apache AGE | 1.8.0 (official Apache source release for PostgreSQL 18; git tag `PG18/v1.8.0-rc0`) | Apache-2.0 |
 | pgvector | 0.8.7 (git tag `v0.8.7`) | PostgreSQL License |
 
@@ -138,14 +137,58 @@ image:
 
 | Component | Version (pinned) | License |
 |---|---|---|
-| OpenSearch | 3.9.0 (`opensearchproject/opensearch:3.9.0` base image) | Apache-2.0 |
+| OpenSearch | 3.10.1 (`opensearchproject/opensearch:3.10.1` base image) | Apache-2.0 |
 
 `indramesh-stateful-valkey` — the wrapper only applies the Alpine package updates and makes
 `/data` group-writable for an arbitrary-UID pod; the server itself is the upstream image:
 
 | Component | Version (pinned) | License |
 |---|---|---|
-| Valkey | 9.1.1 (`valkey/valkey:9.1.1-alpine` base image) | BSD-3-Clause |
+| Valkey | 9.1.4 (`valkey/valkey:9.1.4-alpine` base image) | BSD-3-Clause |
+
+## Own frontend image from this repository
+
+`docker-compose.yml`'s `frontend` service builds `indramesh-release-frontend` from
+`deploy/k8s-images/frontend/Dockerfile`, so the image is first-party and does not appear in the
+table above. The build uses the repository root as its context, runs `npm ci` and `vite build` in a
+builder stage and then serves the compiled assets from `/srv` on container port 8080 from the
+runtime stage named in the table below.
+
+The Dockerfile's first `FROM` opens that builder stage - it is build-only, the shipped image
+inherits nothing from it, and its base is not a distributed component, so it is not listed here.
+The base the shipped image actually runs on is:
+
+| Component | Version (pinned) | License |
+|---|---|---|
+| Caddy | 2.11.9 (`caddy:2.11.9-alpine` runtime stage) | Apache-2.0 |
+
+## Own nginx front-door image from this repository
+
+`docker-compose.yml`'s `nginx` service builds `indramesh-nginx` from
+`deploy/k8s-images/nginx/Dockerfile` - the same wrapper the Kubernetes installer builds, so both
+front doors carry the same Alpine package updates. The wrapper only applies `apk upgrade
+--no-cache` on top of the pinned upstream base; the nginx configuration is mounted from the
+repository at run time and is never baked into the image.
+
+The base the shipped image actually runs on is:
+
+| Component | Version (pinned) | License |
+|---|---|---|
+| Nginx | 1.30.7 (`nginx:1.30.7-alpine` runtime stage) | BSD-2-Clause |
+
+## Own Docker socket proxy image from this repository
+
+`docker-compose.yml`'s `docker-socket-proxy` service builds `indramesh-docker-socket-proxy` from
+`deploy/docker-images/docker-socket-proxy/Dockerfile` - a Compose-only wrapper (no Kubernetes path
+runs a socket proxy). The wrapper only applies `apk upgrade --no-cache` on top of the pinned
+upstream base; the entrypoint, user, configuration and API-section grants are the upstream
+image's own.
+
+The base the shipped image actually runs on is:
+
+| Component | Version (pinned) | License |
+|---|---|---|
+| Docker-socket-proxy | v0.5.0 (`ghcr.io/tecnativa/docker-socket-proxy:v0.5.0` runtime stage) | Apache-2.0 |
 
 ## Kubernetes Deployment Infrastructure
 

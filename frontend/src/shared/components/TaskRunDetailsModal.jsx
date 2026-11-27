@@ -2,26 +2,9 @@ import { useImportRecord, useExportRecord } from '../hooks/use-other-resources'
 import { useFormatDate } from '../hooks/use-format-date'
 import { Button } from './Button'
 import TaskProgress from './TaskProgress'
+import ImportReportPanel from './ImportReportPanel'
 import { useTranslation } from 'react-i18next'
-import { interpolateDefault } from '../lib/i18n-defaults'
-import { selectPluralKey } from '../lib/i18n'
-
-// Task.error_message only ever reflects a whole-run exception (see worker.py
-// process_import/process_export) — per-row CSV import failures live on the
-// related Import record's error_message as a JSON array of {row_number, reason}
-// (import_execution_service.execute_csv_import). This tries to parse that;
-// plain-text error_message (export failures, whole-import exceptions) falls
-// through to being rendered as-is.
-function parseRowErrors(errorMessage) {
-  if (!errorMessage) return null
-  try {
-    const parsed = JSON.parse(errorMessage)
-    if (Array.isArray(parsed)) return parsed
-  } catch {
-    return null
-  }
-  return null
-}
+import { parseImportReport } from '../lib/import-report'
 
 export default function TaskRunDetailsModal({ task, kind, onClose }) {
   const { t } = useTranslation()
@@ -32,7 +15,11 @@ export default function TaskRunDetailsModal({ task, kind, onClose }) {
 
   if (!task) return null
 
-  const rowErrors = parseRowErrors(record?.error_message)
+  // `Import.error_message` holds the run report object, the pre-report bare
+  // array or a plain-text message; the shared reader understands all three, so
+  // this modal and the import list render the same thing. Export records keep
+  // their plain-text error_message, which lands in `raw`.
+  const report = parseImportReport(record?.error_message)
 
   // Phase 247 (D-12): prefer the durable Task projection (present on every
   // Task response since Plan 247-01) and fall back to the linked CSV
@@ -82,36 +69,19 @@ export default function TaskRunDetailsModal({ task, kind, onClose }) {
            <p className="text-sm text-muted-foreground">{t('tasks.loading_run_details', 'Loading run details…')}</p>
         )}
 
-        {rowErrors ? (
-          <div>
-            <h3 className="text-sm font-medium mb-1">{interpolateDefault(
-              selectPluralKey('tasks.row_errors', rowErrors.length) === 'tasks.row_errors_one'
-                ? t('tasks.row_errors_one', 'Row Errors ({{count}})')
-                : t('tasks.row_errors_other', 'Row Errors ({{count}})'),
-              { count: rowErrors.length }
-            )}</h3>
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="border-b">
-                   <th className="text-left py-1 pr-2">{t('common.row', 'Row')}</th>
-                   <th className="text-left py-1 pr-2">{t('common.reason', 'Reason')}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {rowErrors.map((e, i) => (
-                  <tr key={i} className="border-b last:border-0">
-                    <td className="py-1 pr-2 text-muted-foreground">{e.row_number ?? '-'}</td>
-                    <td className="py-1 pr-2 text-destructive">{e.reason}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : record?.error_message ? (
+        {report.raw ? (
           <div>
              <h3 className="text-sm font-medium mb-1">{t('common.error', 'Error')}</h3>
-            <p className="text-sm text-destructive whitespace-pre-wrap break-words">{record.error_message}</p>
+            <p className="text-sm text-destructive whitespace-pre-wrap break-words">{report.raw}</p>
           </div>
+        ) : record?.error_message ? (
+          <ImportReportPanel
+            counts={report.counts}
+            errors={report.errors}
+            legacy={report.legacy}
+            importId={record?.id}
+            testIdPrefix="task-run-report"
+          />
         ) : (
           !isLoading && !task.error_message && (
              <p className="text-sm text-muted-foreground">{t('tasks.no_errors_recorded', 'No errors recorded for this run.')}</p>

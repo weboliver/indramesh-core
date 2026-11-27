@@ -4,12 +4,20 @@ from fastapi import APIRouter, Depends, HTTPException, status, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_db
-from app.schemas.crud import SourceCreate, SourceUpdate, SourceResponse
+from app.schemas.crud import (
+    SourceCreate, SourceUpdate, SourceResponse, ContainerDeleteResponse,
+)
 from app.schemas.auth import UserResponse
 from app.services.auth_service import get_current_user, require_permission, require_record_permission
 from app.api.pagination import REFERENCE_DEFAULT_LIMIT, MAX_LIMIT
 from app.services.source_service import (
-    create_source, list_sources, get_source, update_source, delete_source
+    create_source, list_sources, get_source, update_source, load_deletable_source
+)
+from app.services.container_delete_service import (
+    TARGET_SOURCE,
+    admit_container_delete,
+    assert_source_descendants_not_under_deletion,
+    delete_task_watchable,
 )
 from app.services.value_lock_service import ValueLockConflict
 
@@ -80,19 +88,52 @@ async def update_source_route(
     return source
 
 
-@router.delete("/{source_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/{source_id}",
+    response_model=ContainerDeleteResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
 async def delete_source_route(
     source_id: uuid.UUID,
+    response: Response = None,
     db: AsyncSession = Depends(get_db),
     current_user: UserResponse = Depends(require_record_permission("sources", "delete", "source", "source_id"))
 ):
-    # 290 D-15 (WR-05): a locked descendant ObjectType answers the same 409
-    # contract as DELETE /schemas/{id} — the source-level cascade must not
-    # silently destroy externally managed types.
+    """Admit the delete as a worker task and answer 202 (331.2-13, PERF-FIX-08).
+
+    404/403/409 keep their codes; the delete itself runs in the worker so the
+    request never waits on the source's cascade. 290 D-15 (WR-05): a locked
+    descendant ObjectType still answers the same 409 contract as
+    ``DELETE /schemas/{id}`` — the source-level cascade must not silently
+    destroy externally managed types. 331.2-16 (WR-06): a schema or object type
+    of this source whose own delete is active answers 409 as well.
+    """
     try:
-        deleted = await delete_source(db, source_id, current_user.id)
+        loaded = await load_deletable_source(db, source_id)
     except ValueLockConflict as e:
         raise HTTPException(status_code=409, detail=str(e))
-    if not deleted:
+    if loaded is None:
         raise HTTPException(status_code=404, detail="Source not found")
-    return None
+    source, _object_type_rows = loaded
+
+    # 331.2-16 (WR-06): a schema or object type of this source being deleted
+    # would meet this cascade on the same rows. The source's own active delete
+    # is not part of the check, so a repeated DELETE stays idempotent.
+    await assert_source_descendants_not_under_deletion(db, source_id)
+
+    task = await admit_container_delete(
+        db,
+        entity_type=TARGET_SOURCE,
+        entity_id=source_id,
+        display_name=source.name,
+        actor_id=current_user.id,
+    )
+    response.headers["Location"] = f"/api/v1/tasks/{task.id}"
+    return ContainerDeleteResponse(
+        task_id=task.id,
+        watchable=delete_task_watchable(
+            task,
+            actor_id=current_user.id,
+            is_superuser=current_user.is_superuser,
+        ),
+    )

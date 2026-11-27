@@ -23,7 +23,7 @@ import uuid
 from datetime import datetime
 from typing import Annotated, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.schemas.object_comment import sanitize_comment_body
 from app.validators import EscapedStr, PlainStr
@@ -447,6 +447,121 @@ class ObjectRefUpdate(BaseModel):
     object_type_id: Optional[uuid.UUID] = None
     source_id: Optional[uuid.UUID] = None
     from_attribute_name: Optional[EscapedStr] = Field(default=None, max_length=255)
+
+
+class ObjectValueOp(BaseModel):
+    """One explicit ObjectValue operation of an ``apply_object_changes`` request.
+
+    Explicit, never a desired-set replace (D-02): the caller states exactly the
+    create/update/delete the merge already decided, and Core applies it without
+    re-deciding ``keep_local``/``no-op``/``conflict``. The *from* object is
+    deliberately absent — the composite fills it from the resolved or created
+    Object, so a pull can build its operations before a new Object has an id.
+    """
+
+    model_config = _STRICT
+
+    op: Literal["create", "update", "delete"]
+    object_value_id: Optional[uuid.UUID] = None
+    object_type_attribute_id: Optional[uuid.UUID] = None
+    value_float: Optional[float] = None
+    value_integer: Optional[int] = None
+    value_boolean: Optional[bool] = None
+    value_simple: Optional[PlainStr] = Field(default=None, max_length=64000)
+    value_datetime: Optional[datetime] = None
+    value_struct: Optional[dict] = None
+
+    @model_validator(mode="after")
+    def _require_op_identity(self):
+        """An op is never half-specified: create names its attribute, update/delete their row."""
+        if self.op == "create":
+            if self.object_type_attribute_id is None:
+                raise ValueError("A create op requires object_type_attribute_id")
+            if self.object_value_id is not None:
+                raise ValueError("A create op does not accept object_value_id")
+        elif self.object_value_id is None:
+            raise ValueError(f"An {self.op} op requires object_value_id")
+        return self
+
+
+class ObjectRefOp(BaseModel):
+    """One explicit ObjectRef operation of an ``apply_object_changes`` request.
+
+    A create carries the target and the binding's type/source; the composite
+    fills the *from* object. A delete names only the row. Like
+    :class:`ObjectValueOp` it is one explicit element operation (D-02), never a
+    desired set.
+    """
+
+    model_config = _STRICT
+
+    op: Literal["create", "delete"]
+    object_ref_id: Optional[uuid.UUID] = None
+    to_object_id: Optional[uuid.UUID] = None
+    object_type_id: Optional[uuid.UUID] = None
+    source_id: Optional[uuid.UUID] = None
+    from_attribute_name: Optional[EscapedStr] = Field(default=None, max_length=255)
+
+    @model_validator(mode="after")
+    def _require_op_identity(self):
+        """A create names its full binding, a delete names its row."""
+        if self.op == "create":
+            if (
+                self.to_object_id is None
+                or self.object_type_id is None
+                or self.source_id is None
+            ):
+                raise ValueError(
+                    "A create op requires to_object_id, object_type_id and source_id"
+                )
+        elif self.object_ref_id is None:
+            raise ValueError("A delete op requires object_ref_id")
+        return self
+
+
+# D-08 (332.2): the per-field bound on one ``ObjectChangesApply``. It bounds ONE
+# ``values`` list and ONE ``refs`` list — the Jira pull issues one call per kind,
+# so this is a per-object bound, not a combined values+refs budget (a combined
+# budget is deliberately not implemented). The REST cap
+# ``VALUES_PER_REQUEST_LIMIT = 200`` is a separate, unchanged route bound.
+OBJECT_CHANGES_OPERATION_LIMIT = 5000
+
+
+class ObjectChangesApply(BaseModel):
+    """SDK input for ``apply_object_changes`` — one Object and its content.
+
+    The request is either a create (``create``, optionally on a task-bound
+    ``idempotency_key``) or an update of an existing Object (``object_id``,
+    optionally ``name``), plus explicit value and reference operations. Both
+    halves in one request are impossible, and a keyed replay of an already
+    committed create applies no element operation (see the adapter's docstring).
+    """
+
+    model_config = _STRICT
+
+    object_id: Optional[uuid.UUID] = None
+    create: Optional[ObjectCreate] = None
+    idempotency_key: Optional[str] = Field(default=None, max_length=500)
+    name: Optional[EscapedStr] = Field(default=None, max_length=500)
+    values: list[ObjectValueOp] = Field(
+        default_factory=list, max_length=OBJECT_CHANGES_OPERATION_LIMIT
+    )
+    refs: list[ObjectRefOp] = Field(
+        default_factory=list, max_length=OBJECT_CHANGES_OPERATION_LIMIT
+    )
+
+    @model_validator(mode="after")
+    def _require_object_identity(self):
+        """Exactly one object identity; a key and a name belong to the shapes that accept them."""
+        if self.create is not None and self.object_id is not None:
+            raise ValueError("A request carries either create or object_id, never both")
+        if self.create is None and self.object_id is None:
+            raise ValueError("A request requires either create or object_id")
+        if self.idempotency_key is not None and self.create is None:
+            raise ValueError("idempotency_key is only available together with create")
+        if self.name is not None and self.create is not None:
+            raise ValueError("A create carries its own name; name is not accepted with create")
+        return self
 
 
 class ObjectCommentCreate(BaseModel):

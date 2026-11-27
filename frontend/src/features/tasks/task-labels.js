@@ -7,7 +7,7 @@
 // diagnostic text — never a guessed label. `stepLabel` returns a plain object
 // so callers decide the markup (mono for plugin/unknown values).
 
-export const CORE_TASK_TYPES = new Set(['IMPORT', 'EXPORT', 'REINDEX'])
+export const CORE_TASK_TYPES = new Set(['IMPORT', 'EXPORT', 'REINDEX', 'DELETE'])
 
 // Core-emitted steps without a dedicated translated key (STATUSES, set by
 // sync_service) keep their plain presentation instead of being mistaken for an

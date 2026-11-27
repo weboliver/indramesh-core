@@ -25,20 +25,32 @@ RUN chmod +x start.sh docker-entrypoint.sh
 # self-consistently owned by one UID, never a runtime mismatch
 # (235-PLAN-REVIEW.md Finding 1: no compose-level `user:` override).
 #
-# Phase 235 (CR-01 code review fix) — the frontend/locales bind mount keeps the
-# host's ownership regardless of APP_UID/APP_GID (bind mounts are never chown'd
-# by Docker, unlike the named volumes below), so on a host whose UID doesn't
-# happen to match the built image, the export feature would still fail with a
-# permission error. docker-entrypoint.sh (invoked only by the backend service —
-# see docker-compose.yml) runs as root long enough to reconcile that one path's
-# ownership, then drops to appuser via setpriv before exec'ing the real command.
-# Only the backend service overrides `entrypoint`/`user` in docker-compose.yml
-# to use it; every other consumer of this image (worker, a plain `docker run`)
-# is unaffected and keeps running directly as appuser below.
+# Phase 235 / SEC-HARD-10 (D-12) — the frontend/locales bind mount keeps the
+# host's ownership regardless of APP_UID/APP_GID (bind mounts are never taken
+# over by Docker, unlike the named volumes below). Its write access does not come
+# from the entrypoint: docker-entrypoint.sh (invoked only by the backend service —
+# see docker-compose.yml) drops to appuser via setpriv and changes no permission.
+# The directory is prepared once by scripts/docker/install.sh (group-write on,
+# world-write off) and its group must equal the gid this image builds appuser
+# with — the APP_GID arg below, ${LOCAL_GID:-1001} in Compose — so the process's
+# primary gid carries the write. The APP_UID/APP_GID args keep their meaning for
+# the named volumes. Only the backend service overrides `entrypoint`/`user` in
+# docker-compose.yml to use it; every other consumer of this image (worker, a
+# plain `docker run`) is unaffected and keeps running directly as appuser below.
 ARG APP_UID=1001
 ARG APP_GID=1001
-RUN groupadd -g ${APP_GID} appuser \
- && useradd -m -u ${APP_UID} -g appuser appuser
+# D-12 (332.2): a host gid may already exist in the base image (root 0,
+# `dialout` 20, an LDAP gid); `groupadd` refuses it and the build would die
+# before any application code runs. Reuse the existing group by name — it is a
+# valid primary group for the build user — and create `appuser` only when the
+# gid is free.
+RUN if getent group "${APP_GID}" >/dev/null 2>&1; then \
+        group_name="$(getent group "${APP_GID}" | cut -d: -f1)"; \
+    else \
+        groupadd -g "${APP_GID}" appuser; \
+        group_name=appuser; \
+    fi \
+ && useradd -m -u "${APP_UID}" -g "${group_name}" appuser
 
 # /tmp/exports, /tmp/imports, /data/imports and /data/storage are named volumes
 # (docker-compose.yml) shared between backend/worker and the storage service —

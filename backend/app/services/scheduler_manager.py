@@ -1,12 +1,13 @@
 """SchedulerManager — APScheduler integration singleton.
 
-Runs inside the worker container alongside ARQ (per D-12).
+Runs inside the one worker process that holds the scheduler leadership lock
+(TUNE-01, ``scheduler_leader``); every other worker process runs ARQ only.
 Uses AsyncIOScheduler with SQLAlchemyJobStore pointing to PostgreSQL (per D-13).
 """
 
 import uuid
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Callable
 from zoneinfo import ZoneInfo
 
@@ -32,6 +33,28 @@ task_logger = logging.getLogger("task.scheduler")
 # D-06: All existing ARQ job functions available for scheduling
 JOB_REGISTRY: dict[str, Callable] = {}
 
+CONSISTENCY_SWEEP_JOB_ID = "system_consistency_sweep"
+"""Fixed id of the daily consistency sweep (CONS-02, D-11).
+
+Fixed plus ``replace_existing=True`` means a restarted leader rewrites the same
+persisted job row instead of registering a second one. TUNE-01 (Phase 331.3):
+the scheduler leader is the only process that registers the sweep, so exactly
+one process runs it however many workers a deployment starts — no "once per
+replica" caveat any more.
+"""
+
+OUTBOX_PURGE_JOB_ID = "system_outbox_purge"
+"""Fixed id of the hourly outbox retention purge (PERF-FIX-01, D-06).
+
+Fixed plus ``replace_existing=True`` for the same reason as the sweeper: a
+restart rewrites one persisted job row, and the first run is one full interval
+out so a restart storm cannot run several purges back to back.
+"""
+
+OUTBOX_PURGE_INTERVAL_HOURS = 1
+"""How often finished outbox rows are purged. Read at registration, so a changed
+interval needs a worker restart; the retention window itself is read per run."""
+
 
 def init_job_registry():
     """Lazy import and populate JOB_REGISTRY to avoid circular imports."""
@@ -54,9 +77,26 @@ class SchedulerManager:
 
     def __init__(self):
         self._scheduler: AsyncIOScheduler | None = None
+        # The sync job-store engine belongs to the instance so shutdown() can
+        # dispose it. A fresh engine per start() would leak one pool of up to 15
+        # connections on every change of scheduler leadership (TUNE-01).
+        self._sync_engine = None
+
+    @property
+    def started(self) -> bool:
+        """True while this manager owns a running scheduler."""
+        return self._scheduler is not None and self._scheduler.running
 
     async def start(self):
-        """Initialize AsyncIOScheduler with SQLAlchemyJobStore and load enabled schedules."""
+        """Initialize AsyncIOScheduler with SQLAlchemyJobStore and load enabled schedules.
+
+        Idempotent by contract (TUNE-01): the scheduler leader calls this on
+        every not-started → leader transition, and a second call must never
+        build a second scheduler or a second sync engine.
+        """
+        if self.started:
+            return
+
         from apscheduler.schedulers.asyncio import AsyncIOScheduler
         from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
         from app.db import engine
@@ -67,9 +107,9 @@ class SchedulerManager:
         from sqlalchemy import create_engine
         sync_url = engine.url.render_as_string(hide_password=False).replace("+asyncpg", "")
         # D-19: bound parameters must never appear in StatementError text.
-        sync_engine = create_engine(sync_url, hide_parameters=True)
+        self._sync_engine = create_engine(sync_url, hide_parameters=True)
 
-        jobstore = SQLAlchemyJobStore(engine=sync_engine)
+        jobstore = SQLAlchemyJobStore(engine=self._sync_engine)
         self._scheduler = AsyncIOScheduler(
             jobstores={"default": jobstore},
             timezone="UTC",  # D-03
@@ -103,6 +143,19 @@ class SchedulerManager:
         # the Task row.
         self._register_task_log_purge()
 
+        # PERF-FIX-01 (D-06): delete DONE outbox rows past their retention
+        # window hourly. The job deletes in bounded batches and reads the
+        # retention setting per run; the first run is one interval out, never at
+        # startup.
+        self._scheduler.add_job(**outbox_purge_job_spec())
+
+        # Phase 330 (CONS-02, D-11/D-12/D-13): the daily consistency sweep.
+        # First run one full interval after registration — never at startup —
+        # and it applies blobs and indices only, through the same brake as
+        # `--apply`. Every category is still inventoried so the job log carries
+        # the complete health picture.
+        self._register_consistency_sweep()
+
         # Load enabled schedules from DB
         schedules = await self._load_enabled_schedules()
         logger.info("SchedulerManager started with %d enabled schedule(s)", len(schedules))
@@ -118,10 +171,15 @@ class SchedulerManager:
         )
 
     async def shutdown(self):
-        """Gracefully shut down APScheduler."""
+        """Gracefully shut down APScheduler and release the job-store pool."""
         if self._scheduler and self._scheduler.running:
             self._scheduler.shutdown(wait=False)
             logger.info("SchedulerManager shut down")
+        # TUNE-01: the job-store engine is per-instance now; a leadership loss
+        # that disposes nothing would leave its pool open in this process.
+        if self._sync_engine is not None:
+            self._sync_engine.dispose()
+            self._sync_engine = None
 
     def _register_task_log_purge(self) -> None:
         """Register the hourly task-log retention job (runs once at start)."""
@@ -134,6 +192,14 @@ class SchedulerManager:
             name="Task Log Retention Purge",
             next_run_time=datetime.now(timezone.utc),
         )
+
+    def _register_consistency_sweep(self) -> None:
+        """Register the daily consistency sweep (first run one interval out).
+
+        Adds the job through :func:`consistency_sweep_job_spec` so the
+        "never at startup" offset is defined in one testable place.
+        """
+        self._scheduler.add_job(**consistency_sweep_job_spec())
 
     async def _load_enabled_schedules(self):
         """D-15: Load all enabled schedules from DB and register with APScheduler.
@@ -679,6 +745,126 @@ async def _run_outbox_sweeper() -> None:
     from app.worker import outbox_sweeper_job
 
     await outbox_sweeper_job({})
+
+
+def outbox_purge_job_spec(now: datetime | None = None) -> dict:
+    """The complete ``add_job`` mapping of the hourly retention purge.
+
+    The explicit ``next_run_time`` is the "never at startup" guarantee: the
+    first run happens one full interval after registration. An interval trigger
+    without it would also start one interval out, but the explicit form is
+    testable without a running scheduler, exactly like
+    :func:`consistency_sweep_job_spec`.
+    """
+    return {
+        "func": _run_outbox_purge,
+        "trigger": "interval",
+        "hours": OUTBOX_PURGE_INTERVAL_HOURS,
+        "id": OUTBOX_PURGE_JOB_ID,
+        "replace_existing": True,
+        "name": "Index Outbox Retention Purge",
+        "next_run_time": (now or datetime.now(timezone.utc))
+        + timedelta(hours=OUTBOX_PURGE_INTERVAL_HOURS),
+    }
+
+
+@with_scheduler_log_context
+async def _run_outbox_purge() -> None:
+    """APScheduler entry for the outbox retention purge (PERF-FIX-01, D-06).
+
+    A failure is logged as one fixed message and swallowed: an unattended hourly
+    job must not fill the worker log with a traceback that may carry SQL, and
+    the next run retries the same predicate. Already-committed batches stay
+    deleted, which is the resumable state.
+    """
+    from app.worker import outbox_purge_job
+
+    try:
+        await outbox_purge_job({})
+    except Exception:
+        logger.error("outbox purge failed; the next hourly run retries")
+
+
+def consistency_sweep_job_spec(now: datetime | None = None) -> dict:
+    """The complete ``add_job`` mapping of the daily consistency sweep.
+
+    The explicit ``next_run_time`` is the CONS-02 guarantee: the first run is one
+    full interval after registration, **never** at startup. An interval trigger
+    without ``next_run_time`` would also start one interval out, but the explicit
+    form is testable without a running scheduler — and copying
+    ``_register_task_log_purge``'s ``next_run_time=datetime.now(...)`` here would
+    apply the sweep at every worker start (Research Pitfall 8).
+
+    The interval is read at registration, so a changed
+    ``CONSISTENCY_SWEEP_INTERVAL_HOURS`` needs a worker restart. A bad value logs
+    one warning and falls back to the default: a typo in the interval must not
+    disable the whole scheduler at worker start (the brake values stay
+    fail-closed and are read per run).
+    """
+    from app.maintenance import consistency
+
+    try:
+        interval = consistency.sweep_interval_hours()
+    except ValueError:
+        logger.warning(
+            "CONSISTENCY_SWEEP_INTERVAL_HOURS is not a valid hour count; "
+            "using the default of %s hours",
+            consistency.DEFAULT_SWEEP_INTERVAL_HOURS,
+        )
+        interval = consistency.DEFAULT_SWEEP_INTERVAL_HOURS
+
+    return {
+        "func": _run_consistency_sweep,
+        "trigger": "interval",
+        "hours": interval,
+        "id": CONSISTENCY_SWEEP_JOB_ID,
+        "replace_existing": True,
+        "name": "Consistency Sweep",
+        "next_run_time": (now or datetime.now(timezone.utc))
+        + timedelta(hours=interval),
+    }
+
+
+@with_scheduler_log_context
+async def _run_consistency_sweep() -> None:
+    """APScheduler entry for the consistency sweep (CONS-02, D-12/D-13).
+
+    D-12: blobs and indices only — the two kinds with a grace period, so an
+    unattended job can never delete something an operator meant to keep.
+    Permissions, sequences and translations stay a deliberate operator action;
+    every category is still inventoried so its count reaches the log.
+
+    D-13: the same brake as ``--apply`` — ``run_consistency`` reads the three
+    ``CONSISTENCY_*`` values per run, and category isolation (a refusal or an
+    unreadable category never stops the others) happens inside that call.
+
+    The lazy import avoids the module cycle (``app.worker`` imports this module);
+    the registered reference stays picklable because the module-level name is
+    preserved by ``functools.wraps``.
+    """
+    from app.maintenance import consistency
+
+    try:
+        report = await consistency.run_consistency(
+            async_session_maker,
+            apply=True,
+            apply_only={
+                consistency.CATEGORY_STORED_FILES,
+                consistency.CATEGORY_SEARCH_INDICES,
+            },
+        )
+    except Exception:
+        # One fixed message, no exception text: the job log must never carry
+        # SQL, credentials or a traceback fragment (T-330-12).
+        logger.error("consistency sweep failed; the next retries")
+        return
+    logger.info(
+        "consistency sweep report",
+        extra={
+            "command": "consistency-sweep",
+            "report_text": consistency.format_report(report),
+        },
+    )
 
 
 @with_scheduler_log_context

@@ -48,6 +48,14 @@ Usage rules for the Core-data write surface (CORESEAM-10, D-01..D-14)
    the connector media upserts derive their id from
    ``{source}:{object}:{external_id}`` and short-circuit a replay. The per-call
    commit boundary still applies to every call, keyed or not.
+
+   ``apply_object_changes`` is the ONE deliberate exception to that boundary:
+   it opens one session for an optional keyed Object create plus explicit value
+   and reference operations and commits once. It is the only wrapper allowed to
+   span more than one Core service call; every other export keeps the per-call
+   boundary untouched. A plugin that needs replay safety inside the composite
+   passes the same task-bound ``idempotency_key`` it would pass to
+   ``create_object`` — a replay then applies no element operation.
 3. **Hooks must not write.** Every hook context is reported as ``hook``
    (``ctx.context_kind``), whether it borrows the caller's transaction or — like
    the post-commit ``on_language_deleted`` — opens its own, so the SDK refuses
@@ -132,11 +140,13 @@ from app.plugin_system.capabilities import (
 from app.plugin_system.connector_registry import ConnectorTypeDeclaration
 from app.plugin_system.context import ALLOWED_SUCCESS_OUTCOMES
 from app.plugin_system.core_data import (
+    AppliedObjectChanges,
     CoreDataConflict,
     CoreDataError,
     CoreDataInvalid,
     CoreDataNotFound,
     CoreWriteResult,
+    apply_object_changes,
     check_record_permission,
     create_object,
     create_object_comment,
@@ -187,12 +197,15 @@ from app.plugin_system.core_data import (
     write_ui_translations,
 )
 from app.plugin_system.core_data_schemas import (
+    OBJECT_CHANGES_OPERATION_LIMIT,
     ConnectorCommentCreate,
     ConnectorFileCreate,
+    ObjectChangesApply,
     ObjectCommentCreate,
     ObjectCreate,
     ObjectFileCreate,
     ObjectRefCreate,
+    ObjectRefOp,
     ObjectRefUpdate,
     ObjectTypeAttributeCreate,
     ObjectTypeAttributeUpdate,
@@ -200,6 +213,7 @@ from app.plugin_system.core_data_schemas import (
     ObjectTypeUpdate,
     ObjectUpdate,
     ObjectValueCreate,
+    ObjectValueOp,
     ObjectValueUpdate,
     ReferenceTypeCreate,
     ReferenceTypeUpdate,
@@ -374,6 +388,18 @@ __all__ = [
     "create_object_ref",
     "update_object_ref",
     "delete_object_ref",
+    # Object content — one-transaction block write (D-01/D-05/D-10): the one
+    # composite seam. An optional keyed Object create plus explicit value and
+    # reference operations ride a single Core transaction and a single commit;
+    # it is the only export allowed to span more than one Core service call.
+    # The bound is exported so a connector names the same limit the DTO enforces
+    # in its own skip reason (332.2 D-08).
+    "OBJECT_CHANGES_OPERATION_LIMIT",
+    "ObjectChangesApply",
+    "ObjectValueOp",
+    "ObjectRefOp",
+    "AppliedObjectChanges",
+    "apply_object_changes",
     # Object content — comments (D-12/D-13): author derives from the resolved
     # actor and the Core service keeps its managed-row/dual-ID delete guard; no
     # update surface is published because no Core update operation exists.

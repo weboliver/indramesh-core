@@ -12,9 +12,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Object, Schema, ObjectType, ObjectValue, ObjectTypeAttribute, AttributeType, AttributeTypeDataType
 from app.models.index_outbox import IndexOutbox, IndexOutboxStatus
-from app.config import storage_settings
-from app.services.storage_client import get_storage_client
-from app.services.filter_utils import build_filter_clause, _get_value_column, resolve_user_group_literal
+from app.services.object_file_service import delete_blobs_best_effort
+from app.services.filter_utils import build_filter_clause, _get_value_column, resolve_user_group_literal, value_simple_equals
 from app.services.select_option_service import (
     build_option_map, resolve_display_value, resolve_select_literal,
 )
@@ -41,7 +40,8 @@ from app.services.cache_service import (
     CACHE_TTL_LIST,
     CACHE_TTL_ENTITY,
 )
-from app.services.record_permission_service import build_record_permission_filter, _batch_check_has_deny_record_permission, _batch_check_has_record_permission, delete_dependent_record_permissions
+from app.services.record_permission_service import build_record_permission_filter, resolve_object_deny_set, _resolve_user_role_ids, _batch_check_has_deny_record_permission, _batch_check_has_record_permission, delete_dependent_record_permissions
+from app.services.sort_utils import SYSTEM_SORT_COLUMNS, SortKey, build_sort_expressions
 from app.services.object_type_service import resolve_ancestor_ota_by_name
 from app.services.value_lock_service import (
     assert_types_deletable,
@@ -100,6 +100,7 @@ def _new_outbox_entry(
     *,
     actor_id: uuid.UUID | None = None,
     origin: hook_origin.MutationOrigin | None = None,
+    status: str | None = None,
 ) -> IndexOutbox:
     """Build an outbox row with an explicit id so it can be referenced before flush.
 
@@ -109,8 +110,13 @@ def _new_outbox_entry(
     stores all four columns NULL — the worker normalizes such a (legacy or
     genuinely actorless) row to the explicit system shape, so this helper never
     fabricates a user/plugin identity.
+
+    ``status`` is the composite-writer mode: a writer that stages the row with
+    ``ENQUEUED`` inside its own data transaction does not need the enqueue helper's
+    later status UPDATE. ``None`` keeps the model default (``PENDING``), so every
+    existing caller is unchanged.
     """
-    return IndexOutbox(
+    entry = IndexOutbox(
         id=uuid.uuid4(),
         object_id=object_id,
         object_type_id=object_type_id,
@@ -121,6 +127,9 @@ def _new_outbox_entry(
         origin_name=origin.name if origin is not None else None,
         origin_task_id=origin.task_id if origin is not None else None,
     )
+    if status is not None:
+        entry.status = status
+    return entry
 
 
 def _resolve_select_display_loaded(obj: Object) -> Object:
@@ -219,7 +228,7 @@ async def _resolve_names_in_place_lang(
 
 
 async def _enqueue_index_job(
-    db: AsyncSession, object_id: uuid.UUID, job_name: str = "index_object",
+    db: AsyncSession, object_id: uuid.UUID, job_name: str = "index_object_job",
     outbox_id: uuid.UUID | None = None, *, persist_status: bool = True,
     **extra_kwargs: str
 ) -> None:
@@ -240,17 +249,14 @@ async def _enqueue_index_job(
     once the two-minute cooldown has passed, so a failed enqueue on this path
     is retried exactly like a failed one on the default path.
 
-    The ARQ _job_id includes outbox_id, not just object_id. ARQ's enqueue_job
-    treats an existing *result* key as a duplicate too, not only a queued/
-    in-progress one — and WorkerSettings.keep_result=86400 keeps that result
-    key alive for 24h. A job_id scoped to object_id alone therefore silently
-    dropped every later index request for the same object within 24h of the
-    first (enqueue_job returns None, mistaken below for "another in-flight
-    job already covers this"), even though that earlier job had long since
-    completed against stale data. outbox_id is fresh per call/outbox row, so
-    every real mutation gets its own job; only a genuine re-enqueue of the
-    *same* outbox row still collapses — and that collapse no longer claims
-    DONE, because only the job's own result may (EXT-06-T1).
+    The ARQ _job_id includes outbox_id, not just object_id. ARQ dedups on the
+    ``arq:job:`` hash of a queued or in-progress job; a completed job leaves no
+    result key behind (WorkerSettings.keep_result = 0), so an id scoped to
+    object_id alone would still collapse against a job that is merely still
+    waiting in the queue. outbox_id is fresh per call/outbox row, so every real
+    mutation gets its own job; only a genuine re-enqueue of the *same* outbox
+    row while it is queued or in flight still collapses — and that collapse no
+    longer claims DONE, because only the job's own result may (EXT-06-T1).
     """
     try:
         arq_pool = await get_arq_pool()
@@ -582,101 +588,85 @@ async def create_object(
 # sort_by → Object column. "name" stays the default for any unknown/omitted
 # value — matches the pre-existing behavior from before "created"/"updated"
 # were added, so old callers passing sort_by=None keep sorting by name.
-_SORT_COLUMNS = {
-    "name": Object.name,
-    "created": Object.created_at,
-    "updated": Object.updated_at,
-}
+# The mapping itself lives in sort_utils (one source for the sort layer); this
+# name stays as the legacy path's view of the same three columns, and attribute
+# sort keys never come from here.
+_SORT_COLUMNS = SYSTEM_SORT_COLUMNS
 
 
-async def list_objects(
-    db: AsyncSession, skip: int = 0, limit: int = 100,
+
+async def _build_object_scope_clauses(
+    db: AsyncSession,
+    *,
     object_type_id: uuid.UUID | None = None,
-    object_type_ids: list[uuid.UUID] | None = None,  # AQL-09: objectType IN (...)
+    object_type_ids: list[uuid.UUID] | None = None,
     schema_id: uuid.UUID | None = None,
     q: str | None = None,
-    attr_filters: dict[str, str] | None = None,
     filter_tree: dict | None = None,
-    pk_filter: list[uuid.UUID] | None = None,   # NEW — per D-03 (AQL hybrid ES→SQL handoff)
-    sort_by: str | None = None,
-    sort_order: str | None = None,
-    user_role: str | None = None,  # NEW per D-11
+    attr_filters: dict[str, str] | None = None,
+    pk_filter: list[uuid.UUID] | None = None,
     user_id: str | None = None,
     is_superuser: bool = False,
-    lang: str | None = None,  # V-06 name resolution (224-04)
-) -> tuple[List[Object], int]:
-    # The list cache is keyed by the call's arguments only, so the key is built
-    # and read before any database work: a hit costs no statement at all (no
-    # descendant probe, no filter pre-fetch, no role lookup, no record filter).
-    filter_tree_json = json.dumps(filter_tree, sort_keys=True) if filter_tree else None
-    pk_filter_hash = None
-    if pk_filter is not None:
-        pk_filter_hash = hashlib.md5(
-            str(sorted([str(pid) for pid in pk_filter])).encode()
-        ).hexdigest()
-    object_type_ids_key = (
-        ",".join(sorted(str(t) for t in object_type_ids)) if object_type_ids else None
-    )
-    cache_key = build_list_cache_key(
-        "object", skip=skip, limit=limit,
-        object_type_id=object_type_id, object_type_ids=object_type_ids_key,
-        schema_id=schema_id, q=q,
-        attr_filters=json.dumps(attr_filters, sort_keys=True) if attr_filters and not filter_tree else None,
-        filter_tree=filter_tree_json,
-        pk_filter=pk_filter_hash,  # NEW — separates ES-narrowed from unnarrowed cache keys
-        sort_by=sort_by,
-        sort_order=sort_order,
-        user_role=user_role,  # NEW per D-11
-        user_id=user_id,
-        lang=lang,  # 224-04: lang partitions the list cache per language (MULTI-06 pattern)
-    )
-    cached = await get_cached(cache_key)
-    if cached is not None:
-        cached_items = cached.get("items") if isinstance(cached, dict) else None
-        if isinstance(cached_items, list) and all(
-            isinstance(item, dict) and isinstance(item.get("classification_labels"), list)
-            for item in cached_items
-        ):
-            return cached["items"], cached["total"]
+    role_ids: list[uuid.UUID] | None = None,
+) -> list:
+    """The list's ``WHERE``, built once and composed by every aggregation caller.
 
-    query = select(Object)
-    count_query = select(func.count()).select_from(Object)
+    ``list_objects()`` and ``group_objects()`` must ask the same question of the
+    same rows: a group's ``total`` and its bucket counts are the list's filter,
+    never a second copy of it. This helper is that one definition.
+
+    The clause order is the order the list has always applied: the schema scope,
+    the exact type / type list, ``q``, the filter tree *or* ``attr_filters`` (the
+    tree wins — ``attr_filters`` is only evaluated when no tree is given), the
+    AQL PK set, and the record-permission clause. A builder that answers
+    ``None`` (an empty tree, a superuser's record filter) contributes no clause.
+
+    ``role_ids`` lets a caller that already resolved the principal's roles
+    (``group_objects()``, the measurement harness that injects a DENY role)
+    reuse them: every clause builder that takes roles receives the same list, so
+    one request resolves them once. ``list_objects()`` passes ``None`` and keeps
+    its behaviour byte-for-byte.
+
+    PERF-FIX-06: the object-level record DENY set is resolved **once per call**
+    by ``resolve_object_deny_set`` and bounded to one of these container scopes
+    (the exact type, the type list, or the schema). The group route builds this
+    helper once per request and composes the returned clauses into its count,
+    bucket and metric statements, so those statements reuse one evaluation
+    instead of re-running the object-level decided set three times.
+    """
+    clauses: list = []
     if schema_id:
-        # D-182-P-07 Option 1: filter Objects whose ObjectType belongs to the
-        # given Schema via a subquery. Combined with object_type_id it
-        # intersects both filters (narrower scope).
-        query = query.where(
-            Object.object_type_id.in_(
-                select(ObjectType.id).where(ObjectType.schema_id == schema_id)
-            )
-        )
-        count_query = count_query.where(
-            Object.object_type_id.in_(
-                select(ObjectType.id).where(ObjectType.schema_id == schema_id)
-            )
-        )
+        # PERF-FIX-11: the Object's own ``schema_id``, not a subquery over
+        # ``object_types``. Every write path keeps the two equal — ``create_object``
+        # and ``update_object`` reject a type whose schema differs from the
+        # Object's, the import derives the schema from the type
+        # (``import_execution_service``: ``schema_id = object_type.schema_id``),
+        # the Jira pull creates through ``create_object``, and a populated
+        # ObjectType cannot be moved to another schema — and the invariant is
+        # pinned by parity tests in this module and in ``test_object_groups.py``.
+        # The subquery cost the planner a hash join with a Seq Scan of every
+        # Object once the table was large: the schema-wide list page ran 140.9 ms
+        # against 28.3 ms on ``idx_objects_schema_id`` at 1 110 000 objects.
+        clauses.append(Object.schema_id == schema_id)
     if object_type_ids:
         # AQL-09: objectType IN (...) — exact-types-only, no descendant-type
         # expansion (an explicit multi-type list already states the intent;
         # mixing it with hierarchy expansion would be ambiguous).
-        query = query.where(Object.object_type_id.in_(object_type_ids))
-        count_query = count_query.where(Object.object_type_id.in_(object_type_ids))
+        clauses.append(Object.object_type_id.in_(object_type_ids))
     elif object_type_id:
         # D-01: exact-type-only scoping — the equality already excludes every
         # descendant type id, so no separate descendant lookup is needed.
-        query = query.where(Object.object_type_id == object_type_id)
-        count_query = count_query.where(Object.object_type_id == object_type_id)
+        clauses.append(Object.object_type_id == object_type_id)
     if q:
-        query = query.where(Object.name.ilike(f"%{q}%"))
-        count_query = count_query.where(Object.name.ilike(f"%{q}%"))
+        clauses.append(Object.name.ilike(f"%{q}%"))
     if filter_tree:
         from app.services.filter_utils import evaluate_filter_tree
         tree_clause = await evaluate_filter_tree(
-            filter_tree, db, user_id=user_id, is_superuser=is_superuser
+            filter_tree, db, user_id=user_id, is_superuser=is_superuser,
+            role_ids=role_ids,
         )
         if tree_clause is not None:
-            query = query.where(tree_clause)
-            count_query = count_query.where(tree_clause)
+            clauses.append(tree_clause)
     elif attr_filters:
         # Pre-fetch phase: collect all unique attr_ids and batch-load OTAs with AttributeTypes
         # This eliminates the N+1 pattern that previously ran per attr_id in the loop below
@@ -712,7 +702,9 @@ async def list_objects(
                     AttributeType,
                     ObjectTypeAttribute.attribute_type_id == AttributeType.id,
                 ).where(
-                    *await visible_attribute_conditions(db, user_id, False)
+                    *await visible_attribute_conditions(
+                        db, user_id, False, role_ids=role_ids
+                    )
                 )
             result = await db.execute(ota_statement)
             for attr in result.scalars():
@@ -806,28 +798,147 @@ async def list_objects(
                     select(ObjectValue.object_id)
                     .where(
                         ObjectValue.object_type_attribute_id == attr_id,
-                        value_col == coerced_val,
+                        value_simple_equals(value_col, coerced_val),
                     )
                 )
-            query = query.where(Object.id.in_(subq))
-            count_query = count_query.where(Object.id.in_(subq))
+            clauses.append(Object.id.in_(subq))
     # pk_filter: ES-derived PK constraint (AQL hybrid path, per D-03)
     # Applied as bound array parameter, NOT literal IN list.
     if pk_filter is not None:
-        query = query.where(Object.id.in_(pk_filter))
-        count_query = count_query.where(Object.id.in_(pk_filter))
+        clauses.append(Object.id.in_(pk_filter))
     if user_id is not None:
+        # PERF-FIX-06: the object-level DENY set is resolved ONCE per call and
+        # bounded to the container scope this helper already knows — the exact
+        # type, the type list, or the schema-wide request. A request with no
+        # container bound passes nothing and keeps today's unbounded clause
+        # (safe direction: a scope is never invented). A superuser never
+        # resolves: the builder answers None for one.
+        deny_scope: dict = {}
+        if object_type_ids:
+            deny_scope["object_type_ids"] = list(object_type_ids)
+        elif object_type_id:
+            deny_scope["object_type_ids"] = [object_type_id]
+        elif schema_id:
+            deny_scope["schema_id"] = schema_id
+        denied_object_ids = None
+        if deny_scope and not is_superuser:
+            if role_ids is None:
+                # Resolve the principal's roles here so the resolver and the
+                # builder share one UNION statement (the builder would resolve
+                # them again otherwise).
+                role_ids = await _resolve_user_role_ids(db, user_id)
+            denied_object_ids = await resolve_object_deny_set(
+                db, user_id, role_ids=role_ids, **deny_scope
+            )
         filter_clause = await build_record_permission_filter(
-            db, user_id, "object", is_superuser=is_superuser
+            db,
+            user_id,
+            "object",
+            is_superuser=is_superuser,
+            role_ids=role_ids,
+            denied_object_ids=denied_object_ids,
         )
         if filter_clause is not None:
-            query = query.where(filter_clause)
-            count_query = count_query.where(filter_clause)
-    sort_column = _SORT_COLUMNS.get(sort_by, Object.name)
-    if sort_order == "desc":
-        query = query.order_by(sort_column.desc())
+            clauses.append(filter_clause)
+    return clauses
+
+
+async def list_objects(
+    db: AsyncSession, skip: int = 0, limit: int = 100,
+    object_type_id: uuid.UUID | None = None,
+    object_type_ids: list[uuid.UUID] | None = None,  # AQL-09: objectType IN (...)
+    schema_id: uuid.UUID | None = None,
+    q: str | None = None,
+    attr_filters: dict[str, str] | None = None,
+    filter_tree: dict | None = None,
+    pk_filter: list[uuid.UUID] | None = None,   # NEW — per D-03 (AQL hybrid ES→SQL handoff)
+    sort_by: str | None = None,
+    sort_order: str | None = None,
+    user_role: str | None = None,  # NEW per D-11
+    user_id: str | None = None,
+    is_superuser: bool = False,
+    lang: str | None = None,  # V-06 name resolution (224-04)
+    sort: list[SortKey] | None = None,  # resolved sort keys (Phase 328 QRY-01)
+) -> tuple[List[Object], int]:
+    # The list cache is keyed by the call's arguments only, so the key is built
+    # and read before any database work: a hit costs no statement at all (no
+    # descendant probe, no filter pre-fetch, no role lookup, no record filter).
+    filter_tree_json = json.dumps(filter_tree, sort_keys=True) if filter_tree else None
+    pk_filter_hash = None
+    if pk_filter is not None:
+        pk_filter_hash = hashlib.md5(
+            str(sorted([str(pid) for pid in pk_filter])).encode()
+        ).hexdigest()
+    object_type_ids_key = (
+        ",".join(sorted(str(t) for t in object_type_ids)) if object_type_ids else None
+    )
+    # A resolved key vector carries the canonical field spelling, so
+    # attr:<name> and attr:<uuid> for the same attribute share one slot; the
+    # raw sort_by/sort_order go in as None in that case, or the two spellings
+    # would produce two keys for one ordering.
+    sort_key_component = json.dumps([key.cache_repr() for key in sort]) if sort else None
+    cache_key_kwargs = dict(
+        skip=skip, limit=limit,
+        object_type_id=object_type_id, object_type_ids=object_type_ids_key,
+        schema_id=schema_id, q=q,
+        attr_filters=json.dumps(attr_filters, sort_keys=True) if attr_filters and not filter_tree else None,
+        filter_tree=filter_tree_json,
+        pk_filter=pk_filter_hash,  # NEW — separates ES-narrowed from unnarrowed cache keys
+        sort_by=sort_by if sort_key_component is None else None,
+        sort_order=sort_order if sort_key_component is None else None,
+        user_role=user_role,  # NEW per D-11
+        user_id=user_id,
+        lang=lang,  # 224-04: lang partitions the list cache per language (MULTI-06 pattern)
+    )
+    if sort_key_component is not None:
+        cache_key_kwargs["sort"] = sort_key_component
+    cache_key = build_list_cache_key("object", **cache_key_kwargs)
+    cached = await get_cached(cache_key)
+    if cached is not None:
+        cached_items = cached.get("items") if isinstance(cached, dict) else None
+        if isinstance(cached_items, list) and all(
+            isinstance(item, dict) and isinstance(item.get("classification_labels"), list)
+            for item in cached_items
+        ):
+            return cached["items"], cached["total"]
+
+    query = select(Object)
+    count_query = select(func.count()).select_from(Object)
+    scope_clauses = await _build_object_scope_clauses(
+        db,
+        object_type_id=object_type_id,
+        object_type_ids=object_type_ids,
+        schema_id=schema_id,
+        q=q,
+        filter_tree=filter_tree,
+        attr_filters=attr_filters,
+        pk_filter=pk_filter,
+        user_id=user_id,
+        is_superuser=is_superuser,
+    )
+    # One definition, both statements: the page query and the count query ask
+    # the same WHERE, so a page and its X-Total-Count can never disagree.
+    for clause in scope_clauses:
+        query = query.where(clause)
+        count_query = count_query.where(clause)
+    if sort:
+        # A resolved key vector replaces the system-field path entirely; an empty
+        # list means "no sort" and keeps the default name ordering, so a request
+        # without a sort parameter is never silently re-ordered by Object.id.
+        query, order_expressions = await build_sort_expressions(
+            db, query, sort,
+            user_id=user_id, is_superuser=is_superuser,
+        )
+        query = query.order_by(*order_expressions)
     else:
-        query = query.order_by(sort_column.asc())
+        sort_column = _SORT_COLUMNS.get(sort_by, Object.name)
+        sort_expression = (
+            sort_column.desc() if sort_order == "desc" else sort_column.asc()
+        )
+        # NULLS LAST explicitly (DESC defaults to NULLS FIRST) and Object.id ASC
+        # as the tie-breaker: the order is total, so paging neither skips nor
+        # repeats an Object.
+        query = query.order_by(sort_expression.nulls_last(), Object.id.asc())
     count_result = await db.execute(count_query)
     total = count_result.scalar()
     result = await db.execute(query.offset(skip).limit(limit))
@@ -1033,6 +1144,30 @@ async def _purge_object_public_cache(obj: Object) -> None:
     )
 
 
+def _is_label_only_update(object_update: ObjectUpdate) -> bool:
+    """Does the PATCH carry classification values and nothing else (D-19)?
+
+    True when at least one classification field is in ``model_fields_set`` and
+    every other set field is unset — ``None``, or an empty ``values`` array,
+    which is no value write at all. ``values`` is named explicitly: an empty
+    ``export_control`` list is a meaningful clear, and a list field added later
+    must not be reinterpreted silently. A non-empty ``values`` array keeps the
+    full record path, whose single ``Updated`` touch the composite branch relies
+    on.
+    """
+    fields_set = set(object_update.model_fields_set)
+    if not fields_set & set(CLASSIFICATION_INPUT_FIELDS):
+        return False
+    for field in fields_set - CLASSIFICATION_INPUT_FIELDS:
+        if field == "values":
+            if object_update.values:
+                return False
+            continue
+        if getattr(object_update, field) is not None:
+            return False
+    return True
+
+
 async def update_object(
     db: AsyncSession,
     object_id: uuid.UUID,
@@ -1056,14 +1191,12 @@ async def update_object(
     # index outbox row, no ``on_object_updated`` hook, no ``_touch_system_attribute``
     # and therefore no ``updated_at`` bump. "Label-only" means at least one
     # classification field is in ``model_fields_set`` and every other set field
-    # is null (an explicit ``name: null`` already means "unchanged" today).
+    # is null (an explicit ``name: null`` already means "unchanged" today) or an
+    # empty ``values`` array.
     classification_fields_set = CLASSIFICATION_INPUT_FIELDS & set(
         object_update.model_fields_set
     )
-    label_only = bool(classification_fields_set) and all(
-        getattr(object_update, field) is None
-        for field in set(object_update.model_fields_set) - CLASSIFICATION_INPUT_FIELDS
-    )
+    label_only = _is_label_only_update(object_update)
     if label_only:
         # A ValueError (unknown / wrong-family label id) propagates before any
         # assignment row is written; the route answers 400.
@@ -1272,6 +1405,13 @@ async def update_object(
         db, obj.id, obj.object_type_id, "Updated", commit=commit
     )
     if not commit:
+        # The composite route answers from this instance, so the label families
+        # it just persisted must be readable on it before the early return; the
+        # flush above already wrote the assignment rows. Without this the same
+        # PATCH would answer `classification_labels: []` whenever its body also
+        # carried `values`.
+        if classification_fields_set:
+            await attach_classifications(db, "object", [obj])
         return obj
     if outbox_entry is not None:
         await _enqueue_index_job(db, obj.id, "index_object_job", outbox_id=outbox_entry.id)
@@ -1353,11 +1493,7 @@ async def delete_object(
     # (single transaction, committed) before any blob-delete attempt. Best-effort
     # (D-16): a failed blob delete never raises out of delete_object() or rolls
     # back the commit — it only leaves a logged orphan blob on disk.
-    for key in storage_keys:
-        try:
-            await get_storage_client().delete(storage_settings.storage_bucket, key)
-        except Exception:
-            logger.error("orphan blob after failed delete: %s/%s", storage_settings.storage_bucket, key)
+    await delete_blobs_best_effort(storage_keys)
     await _enqueue_index_job(
         db,
         object_id,

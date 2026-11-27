@@ -2,15 +2,16 @@ import asyncio
 import logging
 import re
 import uuid
+from datetime import datetime, timedelta, timezone
 
 from opensearchpy import NotFoundError, RequestError
 from sqlalchemy import and_, bindparam, func, or_, select, text
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db import async_session_maker
+from app.db import async_session_maker, release_request_connection
 from app.db.opensearch import get_opensearch
-from app.db.redis import get_redis
+from app.db.redis import get_arq_pool, get_redis
 from app.config import settings
 from app.models import (
     Object, ObjectType, ObjectTypeAttribute, ObjectValue, AttributeType,
@@ -220,6 +221,93 @@ def _build_document_from_attr_map(
     return doc
 
 
+INDEX_RUN_FIELD = "index_run"
+"""Field every reindex-written document carries with that run's identifier.
+
+The name cannot collide with an ``attr_<object_type_id>_<name>`` property, and
+it is not a metadata field a client may query by.
+"""
+
+INDEX_RUN_AT_FIELD = "index_run_at"
+"""UTC timestamp of the write that stamped `INDEX_RUN_FIELD`.
+
+Only the live-write branch of the stale cleanup reads it: it separates a live
+document written *during* this run (kept) from a live orphan written before it
+(removed like any other stale document).
+"""
+
+LIVE_INDEX_RUN = "live"
+"""The marker value `index_object()` stamps — the writer, never a run generation."""
+
+INDEX_RUN_KEYWORD_FIELD = f"{INDEX_RUN_FIELD}.keyword"
+"""`INDEX_RUN_FIELD`'s keyword sub-field on an index mapped as text.
+
+The stale cleanup matches both paths: on a keyword-mapped index the sub-field
+clause is a harmless no-op, and on an index an intermediate build mapped
+dynamically it is the clause that keeps the run's own documents alive.
+"""
+
+LIVE_WRITE_GUARD_SECONDS = 60
+"""How far before a run's start a live write may sit and still be protected.
+
+Clocks on the worker, the backend and OpenSearch can differ by a few seconds;
+without the guard a live write that landed a moment before the run's first page
+read its object could be deleted as stale. A document older than the guard is a
+live orphan (its Object no longer exists) and is removed like any other stale
+document — otherwise a reindex could never repair that type again.
+"""
+
+REINDEX_PAGE_SIZE = 100
+"""Rows per reindex page. Memory is bounded by this, not by the type's size."""
+
+REINDEX_LOCK_TTL_SECONDS = 6 * 60 * 60
+"""Per-ObjectType reindex lock lifetime (6 h).
+
+Generous on purpose: the measured 1M-object run of 1.0.1 took 873 s. The lock
+exists so a crashed worker cannot block a type past the TTL.
+"""
+
+REINDEX_LOCK_KEY_PREFIX = "search:reindex:lock:"
+"""Valkey key family naming the ObjectType a reindex is running for."""
+
+_RUN_MARKER_MAPPINGS_VERIFIED: set[str] = set()
+"""Index names whose `INDEX_RUN_FIELD` mapping this process has proven usable.
+
+Process-local and write-once per index: `ensure_index`'s create branch adds an
+index (its inline mappings carry the field), its existing-index branch proves
+the field through `_ensure_run_marker_mapping` before adding it, and
+`delete_index` discards the name so a recreated index proves itself again.
+"""
+
+_ACQUIRED_REINDEX_LOCKS: dict[str, object] = {}
+"""ObjectType id -> the `redis.asyncio.Lock` instance holding that type's lock.
+
+`redis.asyncio` keeps the lock token on the Lock *instance* it was acquired
+through, so `owned()`/`release()` only answer for that instance. Keeping it
+here lets `_release_reindex_lock()` take the same two arguments as
+`_acquire_reindex_lock()` without handing a client object to the caller.
+"""
+
+
+class ReindexLockedError(RuntimeError):
+    """Another reindex of the same ObjectType holds the per-ObjectType lock.
+
+    Its message is built only from Core-owned values (the ObjectType id and the
+    holding task id read back from the lock key) so the worker may store it
+    verbatim — `safe_error_text()` would reduce it to the exception type name
+    and the refusal would never say *which* task is running.
+    """
+
+
+class ReindexIncompleteError(RuntimeError):
+    """The rebuilt index does not hold exactly the type's Object rows.
+
+    Carries the Postgres count, the OpenSearch count and their difference — all
+    Core-owned integers — so the Task can end `FAILED` with a message a human
+    can act on. No document content, no exception text from the search client.
+    """
+
+
 def _build_mapping_properties(attrs) -> dict:
     """Base metadata properties plus `attr_<object_type_id>_<name>` mappings.
 
@@ -238,6 +326,14 @@ def _build_mapping_properties(attrs) -> dict:
         "source_id": {"type": "keyword"},
         "created_at": {"type": "date"},
         "updated_at": {"type": "date"},
+        # The reindex run marker and the live-write stamp. Part of the base
+        # block so `build_index_mappings()` and the schema-wide mappings carry
+        # them by construction; a document never meets a dynamically mapped
+        # field. `index_run_at` dates the live write so the stale cleanup can
+        # protect live documents written during a run and still remove a live
+        # orphan from before it.
+        INDEX_RUN_FIELD: {"type": "keyword"},
+        INDEX_RUN_AT_FIELD: {"type": "date"},
     }
 
     # Add attribute field mappings
@@ -334,6 +430,82 @@ async def build_schema_index_mappings(db: AsyncSession, schema_id: uuid.UUID) ->
     return {"properties": _build_mapping_properties(attrs)}
 
 
+async def _ensure_run_marker_mapping(es, index_name: str) -> None:
+    """Prove `INDEX_RUN_FIELD` is usable on an existing index before any write.
+
+    Called from `ensure_index`'s existing-index branch. `index_object()` and
+    `bulk_reindex()` both write only after `ensure_index` returns, so this one
+    seam runs ahead of every document that carries the marker — including the
+    bundle index job, which writes through `index_object`.
+
+    The preflight is deliberately **not** `refresh_index_mapping()`: that
+    function stays best-effort by design for the attribute mappings (it catches
+    its own exception and reports `False`), and the marker's guarantee must not
+    inherit that. Here a failure propagates:
+
+    * an index created before the marker existed gains ``index_run: keyword``
+      (and ``index_run_at: date``) on its first post-upgrade write, ahead of
+      the document that needs it — never as a dynamic guess;
+    * an index an intermediate build already mapped as ``text`` + a ``keyword``
+      sub-field is accepted with one warning, because the stale cleanup matches
+      the sub-field path too;
+    * an ``index_run`` that is neither raises, so the caller's write never
+      happens: the outbox row ends `FAILED` with the mapping error in
+      `last_error`, and a reindex ends the Task `FAILED` with the index
+      untouched — no write and no delete to mistake for stale later.
+
+    The index's own mapping is read once per index per process
+    (`_RUN_MARKER_MAPPINGS_VERIFIED`). A 404 between `exists` and this read
+    returns without memoizing: whichever writer recreates the index goes
+    through `ensure_index`'s create branch, whose inline mappings carry the
+    field.
+    """
+    if index_name in _RUN_MARKER_MAPPINGS_VERIFIED:
+        return
+    try:
+        response = await es.indices.get_mapping(index=index_name)
+    except NotFoundError:
+        return
+
+    properties: dict = {}
+    for entry in response.values():
+        properties = ((entry or {}).get("mappings") or {}).get("properties") or {}
+        break
+
+    run_mapping = properties.get(INDEX_RUN_FIELD)
+    needs_stamp_mapping = INDEX_RUN_AT_FIELD not in properties
+
+    if run_mapping is None:
+        body = {INDEX_RUN_FIELD: {"type": "keyword"}}
+        if needs_stamp_mapping:
+            body[INDEX_RUN_AT_FIELD] = {"type": "date"}
+        await es.indices.put_mapping(index=index_name, body={"properties": body})
+        _RUN_MARKER_MAPPINGS_VERIFIED.add(index_name)
+        return
+
+    run_type = (run_mapping or {}).get("type")
+    has_keyword_subfield = "keyword" in ((run_mapping or {}).get("fields") or {})
+    if not (run_type == "keyword" or (run_type == "text" and has_keyword_subfield)):
+        raise RuntimeError(
+            f"Index {index_name} maps {INDEX_RUN_FIELD} as {run_type!r} without a "
+            "keyword sub-field; the reindex run marker needs a keyword field"
+        )
+    if run_type == "text":
+        logger.warning(
+            "index %s maps %s as text with a keyword sub-field; the reindex "
+            "stale cleanup matches %s",
+            index_name,
+            INDEX_RUN_FIELD,
+            INDEX_RUN_KEYWORD_FIELD,
+        )
+    if needs_stamp_mapping:
+        await es.indices.put_mapping(
+            index=index_name,
+            body={"properties": {INDEX_RUN_AT_FIELD: {"type": "date"}}},
+        )
+    _RUN_MARKER_MAPPINGS_VERIFIED.add(index_name)
+
+
 async def ensure_index(
     db: AsyncSession, schema_id: uuid.UUID, object_type_id: uuid.UUID
 ) -> bool:
@@ -341,10 +513,16 @@ async def ensure_index(
 
     Mappings are passed **inline on creation only**, and they cover the whole
     Schema (:func:`build_schema_index_mappings`) — not just the ObjectType whose
-    document happened to create the index. An already existing index is left
-    alone: the per-document index path never writes a mapping. A mapping change
-    belongs to a schema change and goes through :func:`refresh_index_mapping`,
-    the single ``put_mapping`` call site.
+    document happened to create the index. An already existing index keeps its
+    attribute mappings: the per-document index path never writes one. A mapping
+    change belongs to a schema change and goes through
+    :func:`refresh_index_mapping`, the single ``put_mapping`` site.
+
+    The one exception is the reindex run marker: an existing index runs
+    :func:`_ensure_run_marker_mapping` before this function returns, so every
+    caller that writes a document after it finds ``index_run`` keyword-mapped —
+    on a new index through the inline mappings, on a pre-upgrade one through
+    that preflight.
 
     ``object_type_id`` is kept for call-site clarity (callers name the record's
     type) and for the bulk-reindex attribution comment; it does not shape the
@@ -354,6 +532,7 @@ async def ensure_index(
     index_name = f"objects_{schema_id}"
     exists = await es.indices.exists(index=index_name)
     if exists:
+        await _ensure_run_marker_mapping(es, index_name)
         return False
     mappings = await build_schema_index_mappings(db, schema_id)
     try:
@@ -368,10 +547,12 @@ async def ensure_index(
         # Concurrent index_object_job calls can race here; the other caller
         # already created it — with the same schema-wide inline mappings. The
         # loser writes nothing: D-16 keeps the document path free of mapping
-        # writes.
+        # writes. The winner's inline mappings carry the run marker, so the
+        # loser's document needs no further preflight.
         if e.error != "resource_already_exists_exception":
             raise
         return False
+    _RUN_MARKER_MAPPINGS_VERIFIED.add(index_name)
     return True
 
 
@@ -418,16 +599,21 @@ async def refresh_index_mapping(object_type_id: uuid.UUID) -> bool:
 
 async def delete_index(schema_id: uuid.UUID) -> bool:
     es = await get_opensearch()
-    await es.indices.delete(index=f"objects_{schema_id}", ignore=[404], ignore_unavailable=True)
+    index_name = f"objects_{schema_id}"
+    await es.indices.delete(index=index_name, ignore=[404], ignore_unavailable=True)
+    # The next index under this name is a new index: its run marker must be
+    # proven again rather than inherited from the memo.
+    _RUN_MARKER_MAPPINGS_VERIFIED.discard(index_name)
     return True
 
 
-async def delete_orphaned_schema_indices(session: AsyncSession) -> int:
-    """Delete every ``objects_<uuid>`` index without a schema; returns the count.
+async def list_orphaned_schema_indices(session: AsyncSession) -> list[uuid.UUID]:
+    """List ``objects_<uuid>`` indices without a schema; delete nothing.
 
     The listing comes before the schema read: an index exists only after its
     schema, so a schema created meanwhile is either absent from the listing or
-    present in the later read.
+    present in the later read. Read-only; the sweep reports these ids and the
+    deploy step (``delete_orphaned_schema_indices``) consumes the same function.
     """
     es = await get_opensearch()
     listed = await es.cat.indices(index="objects_*", format="json")
@@ -437,9 +623,14 @@ async def delete_orphaned_schema_indices(session: AsyncSession) -> int:
         if match:
             candidates.add(uuid.UUID(match.group(1)))
     if not candidates:
-        return 0
+        return []
     live_schema_ids = set((await session.execute(select(Schema.id))).scalars().all())
-    orphaned = candidates - live_schema_ids
+    return sorted(candidates - live_schema_ids)
+
+
+async def delete_orphaned_schema_indices(session: AsyncSession) -> int:
+    """Delete every ``objects_<uuid>`` index without a schema; returns the count."""
+    orphaned = await list_orphaned_schema_indices(session)
     for schema_id in orphaned:
         await delete_index(schema_id)
     return len(orphaned)
@@ -509,6 +700,15 @@ async def index_object(
             "before_index", db, object_id=object_id, schema_id=obj.schema_id,
             document=doc, actor_id=actor_id, origin=origin_payload,
         )
+        # D-01/D-03: the live writer's marker, set after the hook so the
+        # plugin-visible document keeps its own shape. A document the index path
+        # wrote from the database is newer than anything a running reindex could
+        # write for that object, so the reindex's stale cleanup protects a
+        # "live" document written during its own run. `index_run_at` dates the
+        # write: a live orphan from *before* a run keeps its old stamp and is
+        # removed like any other stale document.
+        doc[INDEX_RUN_FIELD] = LIVE_INDEX_RUN
+        doc[INDEX_RUN_AT_FIELD] = datetime.now(timezone.utc).isoformat()
         await es.index(index=f"objects_{obj.schema_id}", id=str(obj.id), body=doc)
         await _fire_index_hook(
             "after_index", db, object_id=object_id, schema_id=obj.schema_id,
@@ -946,7 +1146,9 @@ def _object_search_query(
     - several schemas (an unscoped search) -> ``bool.should`` with one clause
       per schema that has allowed fields, each carrying a ``schema_id`` term
       filter, so a clause names no more fields than the wildcard expands to on
-      that schema's index today;
+      that schema's index today. OpenSearch counts the clauses of the whole
+      query tree against ``maxClauseCount`` (1024), so beyond 400 schemas the
+      arms collapse into one clause over the union of allowed fields.
     - all schemas without allowed fields share **one** clause (a ``terms``
       filter), so the clause count grows with attribute-carrying schemas, not
       with every schema;
@@ -980,6 +1182,18 @@ def _object_search_query(
     without_fields = [
         str(sid) for sid, fields in fields_by_schema.items() if not fields
     ]
+    # OpenSearch counts the clauses of the WHOLE query tree against
+    # `maxClauseCount` (1024), not per BooleanQuery: nesting the arms does not
+    # help (measured 2026-11-24 — 400 arms parse, 2 002 fail, groups of 50 fail
+    # identically). One arm per schema is therefore only safe while the database
+    # carries few enough schemas. Above the bound, one clause over the union of
+    # allowed fields replaces them: every field name embeds its ObjectType id,
+    # so a hit can only match its own schema's fields, and the name arm is
+    # global either way (the without-fields clause carries `name^3` too). The
+    # object record restriction is applied separately by the caller.
+    max_schema_arms = 400
+    if len(with_fields) + (1 if without_fields else 0) > max_schema_arms:
+        return _clause([field for _sid, fields in with_fields for field in fields])
     should = [
         {
             "bool": {
@@ -1172,6 +1386,15 @@ async def search_objects(
         search_query = {"bool": bool_query}
 
     try:
+        # 331.4 (PERF-POOL-01, D-06): hand this request's pooled connection back
+        # BEFORE the external call. The diagnostic round measured ~28 of 28 pool
+        # slots idle in a transaction whose last statement was get_db's
+        # SET LOCAL lock_timeout, parked here on the OpenSearch call. The
+        # session stays usable and checks a connection out again for the
+        # post-call attribute sanitisation below. Read-only path only: no
+        # row-lock wait can follow, so ending the transaction (and the SET LOCAL
+        # bound with it) is safe — see release_request_connection's docstring.
+        await release_request_connection(db)
         # Per-call bound (GQLC-04): `request_timeout` bounds this one read, and
         # the shared client is built with `max_retries=0` (app.db.opensearch) —
         # the transport retry count is a client-level setting in opensearch-py,
@@ -1380,14 +1603,24 @@ async def search_cross_entity(
 
     try:
         resp = await es.msearch(body=searches, request_timeout=_search_request_timeout())
-    except Exception:
+    except Exception as exc:
         # ES error — empty results (graceful — Pitfall 4). See _degraded note above.
+        logger.warning("cross-entity msearch failed: %s", exc)
         return {
             "objects": {"count": 0, "results": []},
             "object_types": {"count": 0, "results": []},
             "schemas": {"count": 0, "results": []},
             "_degraded": True,
         }
+
+    # An `_msearch` answers 200 even when one leg failed; that leg's body carries
+    # `error` instead of `hits`. Without this line such a failure reads as "zero
+    # matches" in every count (observed 2026-11-24 with >1 000 schemas).
+    for _leg_index, _leg in enumerate(resp.get("responses", [])):
+        if isinstance(_leg, dict) and _leg.get("error"):
+            logger.warning(
+                "cross-entity msearch leg %d failed: %s", _leg_index, _leg["error"]
+            )
 
     responses = resp.get("responses", [])
 
@@ -1543,7 +1776,250 @@ async def _load_reindex_attribution(
     )
 
 
+def _run_marker_terms(value: str) -> list[dict]:
+    """One marker value matched on the keyword field and on its `text` sub-field."""
+    return [
+        {"terms": {INDEX_RUN_FIELD: [value]}},
+        {"terms": {INDEX_RUN_KEYWORD_FIELD: [value]}},
+    ]
+
+
+def _reindex_stale_protection(run_id: str, run_started_at: datetime) -> dict:
+    """The clause naming every document this run must NOT treat as stale.
+
+    Two cases survive the cleanup: a document this run wrote (marker ==
+    ``run_id``), and a document the live index path wrote *during* this run
+    (marker == ``LIVE_INDEX_RUN`` with an ``INDEX_RUN_AT_FIELD`` stamp at most
+    ``LIVE_WRITE_GUARD_SECONDS`` older than the run's start). A live document is
+    never stale by origin: the live path read its Object from the database, so
+    it is newer than anything this run could have written for that object.
+
+    A live document from *before* the run is deliberately not protected. For an
+    Object that still exists the run overwrites it anyway; for an Object that no
+    longer exists it is an orphan, and only a reindex can remove it — protecting
+    it forever would make the completeness check fail that type on every future
+    run with no repair path.
+
+    Both marker values are matched on the keyword field and on its ``.keyword``
+    sub-field: on a keyword-mapped index the sub-field clause matches what the
+    first already matches, and on an index an intermediate build mapped as
+    ``text`` it is the clause that keeps the run's own documents alive.
+    """
+    live_cutoff = (
+        run_started_at - timedelta(seconds=LIVE_WRITE_GUARD_SECONDS)
+    ).isoformat()
+    return {
+        "bool": {
+            "minimum_should_match": 1,
+            "should": [
+                *_run_marker_terms(run_id),
+                {
+                    "bool": {
+                        "filter": [
+                            {
+                                "bool": {
+                                    "minimum_should_match": 1,
+                                    "should": _run_marker_terms(LIVE_INDEX_RUN),
+                                }
+                            },
+                            {"range": {INDEX_RUN_AT_FIELD: {"gte": live_cutoff}}},
+                        ]
+                    }
+                },
+            ],
+        }
+    }
+
+
+def _log_page_bulk_errors(
+    index_name: str, object_type_id: uuid.UUID, rejected: list
+) -> None:
+    """Log one line per rejected document: id, status and error type only.
+
+    The rejected action's body is never logged — it carries the object's
+    attribute values.
+    """
+    for entry in rejected or []:
+        detail = {}
+        if isinstance(entry, dict) and entry:
+            _, detail = next(iter(entry.items()))
+            if not isinstance(detail, dict):
+                detail = {}
+        error = detail.get("error")
+        error_type = error.get("type") if isinstance(error, dict) else None
+        logger.warning(
+            "reindex bulk rejected a document (index=%s object_type_id=%s "
+            "id=%s status=%s error_type=%s)",
+            index_name,
+            object_type_id,
+            detail.get("_id"),
+            detail.get("status"),
+            error_type,
+        )
+
+
+async def _acquire_reindex_lock(object_type_id: uuid.UUID, task_id: uuid.UUID):
+    """Take the per-ObjectType reindex lock; refuse with the holder's id.
+
+    The client is the ARQ pool's Redis connection — the one Valkey client
+    present in the backend process and in the worker alike. ``redis.asyncio``'s
+    ``Lock`` owns the token-checked release, so no hand-written
+    compare-and-delete exists anywhere in this path.
+
+    The lock carries the task id as its token (``acquire(token=...)``), so
+    reading the key back names the run that holds it. The value is decoded here
+    because the ARQ pool is not created with ``decode_responses``.
+    """
+    pool = await get_arq_pool()
+    key = f"{REINDEX_LOCK_KEY_PREFIX}{object_type_id}"
+    lock = pool.lock(key, timeout=REINDEX_LOCK_TTL_SECONDS, blocking=False)
+    if await lock.acquire(token=str(task_id)):
+        _ACQUIRED_REINDEX_LOCKS[str(object_type_id)] = lock
+        return lock
+    holder = await pool.get(key)
+    if isinstance(holder, (bytes, bytearray)):
+        holder = holder.decode()
+    raise ReindexLockedError(
+        f"ObjectType {object_type_id} is already being reindexed by task "
+        f"{holder or 'unknown'}."
+    )
+
+
+async def _release_reindex_lock(object_type_id: uuid.UUID, task_id: uuid.UUID) -> None:
+    """Release this process's lock for the ObjectType, if it still owns it.
+
+    ``owned()``/``release()`` are coroutines on ``redis.asyncio``'s Lock and
+    answer only for the instance the acquire ran through, which is why the
+    instance is kept in `_ACQUIRED_REINDEX_LOCKS` rather than rebuilt here. A
+    release failure is logged, never raised: the TTL covers it.
+    """
+    lock = _ACQUIRED_REINDEX_LOCKS.pop(str(object_type_id), None)
+    if lock is None:
+        return
+    try:
+        if await lock.owned():
+            await lock.release()
+    except Exception:
+        logger.warning(
+            "releasing the reindex lock for ObjectType %s (task %s) failed",
+            object_type_id,
+            task_id,
+            exc_info=True,
+        )
+
+
+async def _index_reindex_page(
+    es,
+    db: AsyncSession,
+    page,
+    *,
+    index_name: str,
+    object_type_id: uuid.UUID,
+    run_id: str,
+    snapshot: _ReindexSnapshot,
+    hook_registry,
+    before_index_subs,
+    after_index_subs,
+    after_index_objects: list,
+    actor_id,
+    origin_payload,
+) -> tuple[int, list]:
+    """Build and write ONE reindex page; return (indexed, rejected).
+
+    One bulk request per page, sized by the page. A request whose action count
+    scales with the ObjectType is what produced the 1M-object
+    ``400 Too many headers received`` failure; nothing is accumulated across
+    pages, so the run's memory is bounded by `REINDEX_PAGE_SIZE`.
+
+    ``stats_only=False`` is deliberate: the per-document error list is what
+    makes a rejected document attributable. The caller keeps only the list's
+    length in its result (an int, so ``reindex_schema`` can sum it) and
+    :func:`_log_page_bulk_errors` writes id, status and error type to the log.
+    """
+    from opensearchpy.helpers import async_bulk
+
+    written_at = datetime.now(timezone.utc).isoformat()
+    actions = []
+    for obj in page:
+        doc = _build_document_from_attr_map(
+            obj, snapshot.source_id, snapshot.attr_map, snapshot.name_map
+        )
+        if before_index_subs:
+            await plugin_hooks.dispatch_hook(
+                hook_registry,
+                "before_index",
+                before_index_subs,
+                active_session=db,
+                object_id=obj.id,
+                schema_id=snapshot.schema_id,
+                document=doc,
+                actor_id=actor_id,
+                origin=origin_payload,
+            )
+        # The run marker goes on after the hook, so a subscriber sees the same
+        # document shape it saw before the paging rewrite.
+        doc[INDEX_RUN_FIELD] = run_id
+        doc[INDEX_RUN_AT_FIELD] = written_at
+        actions.append({"_index": index_name, "_id": str(obj.id), "_source": doc})
+        if after_index_subs:
+            after_index_objects.append((obj.id, snapshot.schema_id))
+    if not actions:
+        return 0, []
+    indexed, rejected = await async_bulk(
+        es,
+        actions,
+        chunk_size=REINDEX_PAGE_SIZE,
+        raise_on_error=False,
+        stats_only=False,
+    )
+    if rejected:
+        _log_page_bulk_errors(index_name, object_type_id, rejected)
+    return indexed, rejected
+
+
 async def bulk_reindex(db: AsyncSession, object_type_id: uuid.UUID, task_id: uuid.UUID) -> dict:
+    """Rebuild one ObjectType's documents in place (D-01, D-02, D-03).
+
+    **Paging.** Pages are read ordered by ``objects.id`` and each page after the
+    first continues at ``objects.id > last_id``. A page boundary therefore
+    cannot return a row twice or skip one — the OFFSET paging this replaces lost
+    1.2–1.3 % of a 1M-object type while reporting success. Each page is sent as
+    its own bulk request and nothing is held across pages, so the run's memory
+    is bounded by `REINDEX_PAGE_SIZE`, not by the type's size.
+
+    **No empty window.** Documents are upserted first (same ``_id``) and the
+    stale cleanup runs after the last page, so the queryable index never has a
+    moment without this type's documents.
+
+    **The run marker.** Every document this run writes carries
+    `INDEX_RUN_FIELD` set to this run's identifier. The cleanup removes only
+    documents of this type that carry neither this run's identifier nor a live
+    write that landed during the run (see :func:`_reindex_stale_protection`).
+    Documents from an aborted run and documents written before the marker
+    existed match neither case and are removed by the next successful run —
+    that is the whole recovery story (D-03). A live write is never a "stale
+    document": the marker names the writer, not a run generation.
+
+    **One run per ObjectType.** The per-type lock is taken before the first
+    mapping or document write, so a second run is refused with a message naming
+    the holding task instead of interleaving with this one and deleting its
+    documents.
+
+    **Completeness.** After the stale cleanup the type's Object rows are counted
+    in Postgres again and compared with the index's document count for the type
+    — the same comparison the verification scripts use. A mismatch raises
+    `ReindexIncompleteError` carrying both numbers, which reaches the job's
+    except path so the Task ends `FAILED`. Concurrent writes to the same type
+    during a run can still produce a mismatch (an Object created during the run
+    whose index job has not landed yet); that is a visible `FAILED` with both
+    numbers, never a silent success, and nothing is retried inside the run.
+
+    **Idempotent.** A second run over the same type is an upsert with a new
+    marker followed by a cleanup that removes the previous run's leftovers.
+
+    The returned ``indexed`` and ``errors`` are ints on purpose:
+    ``reindex_schema`` sums them across ObjectTypes.
+    """
     # Execution-local metadata snapshot (D-11): schema source identity plus
     # eager-loaded OTA/AttributeType/structure, loaded once per ObjectType
     # rebuild and serving BOTH the fresh mappings and every `_source` document
@@ -1572,113 +2048,147 @@ async def bulk_reindex(db: AsyncSession, object_type_id: uuid.UUID, task_id: uui
     es = await get_opensearch()
     index_name = f"objects_{snapshot.schema_id}"
 
-    # Create the schema index, or extend an existing one — two distinct halves:
-    #  * the index does not exist yet: `ensure_index` creates it with the
-    #    schema-wide mapping inline (REV-01), so there is nothing left to map;
-    #  * the index already exists: it may predate this ObjectType, so its
-    #    mapping is extended for this type's properties through the single
-    #    `put_mapping` site. Best-effort — `refresh_index_mapping` swallows its
-    #    own errors so a mapping failure never fails the reindex.
-    # Then replace only this ObjectType's documents; other ObjectTypes share
-    # this index and must remain intact.
-    created = await ensure_index(db, snapshot.schema_id, object_type_id)
-    if not created:
-        await refresh_index_mapping(object_type_id)
-    await es.delete_by_query(
-        index=index_name,
-        body={"query": {"term": {"object_type_id": str(object_type_id)}}},
-        refresh=True,
-        conflicts="proceed",
-        ignore=[404],
-    )
+    # D-03: one run per ObjectType, taken before the mapping work below so a
+    # refused second run touches neither the mapping nor a document.
+    await _acquire_reindex_lock(object_type_id, task_id)
+    try:
+        # Create the schema index, or extend an existing one — two distinct
+        # halves:
+        #  * the index does not exist yet: `ensure_index` creates it with the
+        #    schema-wide mapping inline (REV-01), run marker included;
+        #  * the index already exists: `ensure_index` first proves the run
+        #    marker is keyword-mapped (the upgrade path for an index created
+        #    before the marker existed) and this type's attribute mapping is
+        #    then extended through `refresh_index_mapping`, best-effort as
+        #    before.
+        # Other ObjectTypes share this index and must remain intact.
+        created = await ensure_index(db, snapshot.schema_id, object_type_id)
+        if not created:
+            await refresh_index_mapping(object_type_id)
 
-    # Count total objects
-    count_result = await db.execute(
-        select(func.count()).select_from(Object).where(Object.object_type_id == object_type_id)
-    )
-    total = count_result.scalar()
-
-    # Stream objects in pages
-    from opensearchpy.helpers import async_bulk
-
-    # PLUGCORE-07: resolve the index-hook subscribers ONCE before the paging
-    # loop. When nothing subscribes the loop body below is untouched — bulk
-    # reindex performance for the no-plugin case does not change.
-    hook_registry = _hook_registry()
-    before_index_subs = (
-        plugin_hooks.plugins_subscribed_to(hook_registry, "before_index")
-        if hook_registry is not None
-        else []
-    )
-    after_index_subs = (
-        plugin_hooks.plugins_subscribed_to(hook_registry, "after_index")
-        if hook_registry is not None
-        else []
-    )
-    after_index_objects: list[tuple[uuid.UUID, uuid.UUID]] = []
-
-    actions = []
-    offset = 0
-    page_size = 100
-    while True:
-        result = await db.execute(
-            select(Object)
-            .options(
-                selectinload(Object.values),
-            )
-            .where(Object.object_type_id == object_type_id)
-            .offset(offset).limit(page_size)
+        # PLUGCORE-07: resolve the index-hook subscribers ONCE before the paging
+        # loop. When nothing subscribes the loop body is untouched — the
+        # no-plugin path accumulates nothing, which is this plan's memory fix.
+        hook_registry = _hook_registry()
+        before_index_subs = (
+            plugin_hooks.plugins_subscribed_to(hook_registry, "before_index")
+            if hook_registry is not None
+            else []
         )
-        objects = result.unique().scalars().all()
-        if not objects:
-            break
-        for obj in objects:
-            doc = _build_document_from_attr_map(
-                obj, snapshot.source_id, snapshot.attr_map, snapshot.name_map
+        after_index_subs = (
+            plugin_hooks.plugins_subscribed_to(hook_registry, "after_index")
+            if hook_registry is not None
+            else []
+        )
+        after_index_objects: list[tuple[uuid.UUID, uuid.UUID]] = []
+
+        run_id = uuid.uuid4().hex
+        run_started_at = datetime.now(timezone.utc)
+        indexed_count = 0
+        error_count = 0
+        last_id = None
+        while True:
+            stmt = (
+                select(Object)
+                .options(
+                    selectinload(Object.values),
+                )
+                .where(Object.object_type_id == object_type_id)
+                .order_by(Object.id)
+                .limit(REINDEX_PAGE_SIZE)
             )
-            actions.append({"_index": index_name, "_id": str(obj.id), "_source": doc})
-            if before_index_subs:
+            if last_id is not None:
+                stmt = stmt.where(Object.id > last_id)
+            page = (await db.execute(stmt)).unique().scalars().all()
+            if not page:
+                break
+            last_id = page[-1].id
+            page_indexed, page_errors = await _index_reindex_page(
+                es,
+                db,
+                page,
+                index_name=index_name,
+                object_type_id=object_type_id,
+                run_id=run_id,
+                snapshot=snapshot,
+                hook_registry=hook_registry,
+                before_index_subs=before_index_subs,
+                after_index_subs=after_index_subs,
+                after_index_objects=after_index_objects,
+                actor_id=actor_id,
+                origin_payload=origin_payload,
+            )
+            indexed_count += page_indexed
+            error_count += len(page_errors)
+
+        # The cleanup runs AFTER the upserts: a document of this type is stale
+        # only if this run did not write it and the live path did not write it
+        # during the run. Ordering this first would empty the type while the
+        # run is reading it.
+        await es.delete_by_query(
+            index=index_name,
+            body={
+                "query": {
+                    "bool": {
+                        "must": [{"term": {"object_type_id": str(object_type_id)}}],
+                        "must_not": [
+                            _reindex_stale_protection(run_id, run_started_at)
+                        ],
+                    }
+                }
+            },
+            refresh=True,
+            conflicts="proceed",
+            ignore=[404],
+        )
+
+        # D-02: the index must hold exactly this type's rows. The documents are
+        # made searchable explicitly — the cleanup's own refresh is not a
+        # guarantee when it matched nothing — so the count measures what a query
+        # would return now.
+        await es.indices.refresh(index=index_name)
+        count_result = await db.execute(
+            select(func.count())
+            .select_from(Object)
+            .where(Object.object_type_id == object_type_id)
+        )
+        total = count_result.scalar() or 0
+        indexed_documents = await es.count(
+            index=index_name,
+            body={"query": {"term": {"object_type_id": str(object_type_id)}}},
+        )
+        document_total = int((indexed_documents or {}).get("count", 0))
+        if document_total != total:
+            raise ReindexIncompleteError(
+                f"Reindex of ObjectType {object_type_id} left {document_total} "
+                f"document(s) in {index_name} for {total} Object row(s) "
+                f"(difference {total - document_total})."
+            )
+
+        # after_index keeps today's run-level all-or-nothing shape: every object
+        # of a clean run, none of a run with a failed document — a paging
+        # rewrite must not change how many hook calls a run produces.
+        if error_count == 0 and after_index_subs:
+            for obj_id, schema_id in after_index_objects:
                 await plugin_hooks.dispatch_hook(
                     hook_registry,
-                    "before_index",
-                    before_index_subs,
+                    "after_index",
+                    after_index_subs,
                     active_session=db,
-                    object_id=obj.id,
-                    schema_id=snapshot.schema_id,
-                    document=doc,
+                    object_id=obj_id,
+                    schema_id=schema_id,
                     actor_id=actor_id,
                     origin=origin_payload,
                 )
-            if after_index_subs:
-                after_index_objects.append((obj.id, snapshot.schema_id))
-        offset += page_size
-
-    success_count, error_count = 0, 0
-    if actions:
-        # stats_only=True — without it async_bulk returns a *list* of error dicts as the
-        # second value instead of a count, breaking reindex_schema's `total_errors += ...`.
-        success_count, error_count = await async_bulk(es, actions, chunk_size=500, stats_only=True)
-
-    # after_index only once the write actually succeeded (error_count == 0).
-    if error_count == 0 and after_index_subs:
-        for obj_id, schema_id in after_index_objects:
-            await plugin_hooks.dispatch_hook(
-                hook_registry,
-                "after_index",
-                after_index_subs,
-                active_session=db,
-                object_id=obj_id,
-                schema_id=schema_id,
-                actor_id=actor_id,
-                origin=origin_payload,
-            )
-    return {
-        "success": error_count == 0,
-        "object_type_id": str(object_type_id),
-        "total": total,
-        "indexed": success_count,
-        "errors": error_count,
-    }
+        return {
+            "success": error_count == 0,
+            "object_type_id": str(object_type_id),
+            "total": total,
+            "indexed": indexed_count,
+            "errors": error_count,
+        }
+    finally:
+        await _release_reindex_lock(object_type_id, task_id)
 
 
 async def reindex_schema(db: AsyncSession, schema_id: uuid.UUID, task_id: uuid.UUID) -> dict:
@@ -1699,7 +2209,7 @@ async def reindex_schema(db: AsyncSession, schema_id: uuid.UUID, task_id: uuid.U
 
     # Carry-03: a safe, generic Core message for a reindex failure. The raw
     # per-type error string or exception text is never stored or logged.
-    from app.services.task_service import safe_error_text
+    from app.services.task_service import bound_error_message, safe_error_text
 
     reindex_generic = "The reindex failed. See server logs for details."
 
@@ -1754,8 +2264,14 @@ async def reindex_schema(db: AsyncSession, schema_id: uuid.UUID, task_id: uuid.U
                 errors_list.append(error_msg)
         except Exception as e:
             # Project the exception to its type plus the generic message BEFORE
-            # any string formatting, so no raw exception text can leak.
-            error_msg = safe_error_text(e, reindex_generic)
+            # any string formatting, so no raw exception text can leak. The two
+            # reindex exceptions are the exception: their message is built only
+            # from Core-owned values (ObjectType id, task id, the two counts),
+            # and a reindex must say *why* it failed to be actionable.
+            if isinstance(e, (ReindexIncompleteError, ReindexLockedError)):
+                error_msg = bound_error_message(str(e))
+            else:
+                error_msg = safe_error_text(e, reindex_generic)
             logger.error("%s", error_msg)
             errors_list.append(error_msg)
             total_errors += 1

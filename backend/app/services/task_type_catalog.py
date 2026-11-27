@@ -31,6 +31,11 @@ class CoreTaskTypeDescriptor:
     schedulable: bool
     scope_requirements: tuple[str, ...] = ()
     parameter_schema: dict = field(default_factory=dict)
+    # SEAM-05/Carry-03: display metadata for the generic Create Task dialog. A
+    # false entry stays listed in the task list and its type filter, but is never
+    # offered as a creatable type. 331.2-13: the container delete is admitted
+    # only by the DELETE routes, so it must not be creatable here.
+    catalog_visible: bool = True
 
 
 # The Core task types in catalog order. Labels are Core-authored display names
@@ -55,6 +60,16 @@ CORE_TASK_TYPE_DESCRIPTORS: tuple[CoreTaskTypeDescriptor, ...] = (
         schedulable=True,
         # schema_id is optional — unset means "reindex all schemas".
         scope_requirements=(),
+    ),
+    # 331.2-13 (PERF-FIX-08): the container delete. Not schedulable and not
+    # creatable (catalog_visible=False) — only DELETE /object-types|schemas|
+    # sources admits one, after that route's own record-permission gate.
+    CoreTaskTypeDescriptor(
+        name=TaskType.DELETE.value,
+        label="Delete",
+        schedulable=False,
+        scope_requirements=(),
+        catalog_visible=False,
     ),
 )
 
@@ -117,7 +132,7 @@ async def build_task_type_catalog(db, current_user) -> list:
             parameter_schema=dict(descriptor.parameter_schema),
             dispatchable=True,
             unavailable_reason=None,
-            catalog_visible=True,
+            catalog_visible=descriptor.catalog_visible,
         )
         for descriptor in CORE_TASK_TYPE_DESCRIPTORS
     ]

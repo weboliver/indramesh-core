@@ -1,7 +1,6 @@
 import json
 import logging
 import os
-import re
 from contextlib import asynccontextmanager
 
 from app.logging import configure_logging
@@ -13,7 +12,6 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
-from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from slowapi.errors import RateLimitExceeded
@@ -53,6 +51,7 @@ from app.middleware.exception_handler import ExceptionHandlerMiddleware
 from secure.middleware import SecureASGIMiddleware
 from app.middleware.security_headers import get_secure_headers
 from app.middleware.cache_control import CacheControlMiddleware
+from app.middleware.body_limit import MaximumBodySizeMiddleware
 from app.middleware.request_context import RequestContextMiddleware
 from app.db.opensearch import init_opensearch, close_opensearch
 from app.db.redis import init_redis, close_redis, close_arq_pool
@@ -183,55 +182,6 @@ async def lifespan(app: FastAPI):
     await close_redis()
 
 
-MAX_CONTENT_LENGTH = 1_048_576  # 1 MB
-
-# Phase 279 (R-01): the object-file upload POST is exempt from the generic 1 MiB
-# ceiling — its bounded chunk counter in object_file_service is the authoritative
-# per-file limit (D-09, T-279-01). Nginx's matching location-level
-# `client_max_body_size 0` is this middleware's gateway twin (nginx/nginx.conf).
-_OBJECT_FILE_UPLOAD_PATH = re.compile(r"^/api/v1/objects/[^/]+/files/upload$")
-
-# Phase 317 (CR314-24): the two CSV import uploads are exempt for the same
-# reason, one layer down — both stream into the handler, whose own
-# `IMPORT_MAX_FILE_SIZE` check (default 50 MiB, `imports.py` / the folder-upload
-# route) is the authoritative limit. Without this, every import between 1 MiB
-# and the documented 50 MiB was refused here before the route ran.
-# Everything else keeps the global guard: this tuple is exact, anchored,
-# POST-only paths — never a prefix and never method-agnostic, because a prefix
-# would exempt GET/PATCH/DELETE on /api/v1/imports/* as well and the guard is
-# the only body ceiling most routes have.
-_IMPORT_CSV_UPLOAD_PATH = re.compile(r"^/api/v1/imports/csv/upload$")
-_IMPORT_FOLDER_UPLOAD_PATH = re.compile(r"^/api/v1/import-definitions/[^/]+/folder-files$")
-
-_BODY_LIMIT_EXEMPT_POST_PATHS = (
-    _OBJECT_FILE_UPLOAD_PATH,
-    _IMPORT_CSV_UPLOAD_PATH,
-    _IMPORT_FOLDER_UPLOAD_PATH,
-)
-
-
-class MaximumContentLengthMiddleware(BaseHTTPMiddleware):
-    """Reject request bodies exceeding 1 MB with HTTP 413.
-
-    Only inspects Content-Length; chunked/absent-header requests are not
-    caught here — Nginx's client_max_body_size is the backstop for that.
-    """
-
-    async def dispatch(self, request: Request, call_next):
-        content_length = request.headers.get("content-length")
-        if content_length is not None and int(content_length) > MAX_CONTENT_LENGTH:
-            exempt = request.method == "POST" and any(
-                pattern.match(request.url.path)
-                for pattern in _BODY_LIMIT_EXEMPT_POST_PATHS
-            )
-            if not exempt:
-                return JSONResponse(
-                    status_code=413,
-                    content={"detail": "Request body too large"},
-                )
-        return await call_next(request)
-
-
 app = FastAPI(title="API", version=__version__, lifespan=lifespan)
 
 
@@ -324,10 +274,11 @@ app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=[_trusted_proxy])
 
 # Outer middleware pair, innermost of the two first (registered last =
 # outermost, per Starlette's add_middleware/build_middleware_stack ordering):
-# MaximumContentLengthMiddleware rejects oversized request bodies before any
+# MaximumBodySizeMiddleware rejects oversized request bodies — counted in
+# received bytes, so a chunked or header-less body is bounded too — before any
 # other middleware or route handler runs. RequestContextMiddleware is registered
 # last at the bottom of this module and is the true outermost layer.
-app.add_middleware(MaximumContentLengthMiddleware)
+app.add_middleware(MaximumBodySizeMiddleware)
 
 app.state.limiter = limiter
 
@@ -338,11 +289,20 @@ async def _dispatch_rate_limit_exceeded_handler(request: Request, exc: RateLimit
     headers on login_limiter's 429s whenever the global limiter is disabled
     (RATE_LIMIT_ENABLED=false) — Limiter._inject_headers gates on the calling
     limiter's own .enabled flag, not the one that actually raised the exception.
+
+    SEC-HARD-02 (D-01): a dependency that enforces its own always-on bucket
+    names its limiter on request.state.rate_limit_enforcer. That takes
+    precedence over the path heuristic below, because public_ip_limiter stays
+    enabled while the global limiter is off — without this dispatch its 429
+    would lose the X-RateLimit-* headers exactly where D-01 requires the limit
+    to work.
     """
     response = JSONResponse(
         {"error": f"Rate limit exceeded: {exc.detail}"}, status_code=429
     )
-    target = login_limiter if request.url.path == "/api/v1/auth/login" else limiter
+    target = getattr(request.state, "rate_limit_enforcer", None)
+    if target is None:
+        target = login_limiter if request.url.path == "/api/v1/auth/login" else limiter
     return target._inject_headers(response, request.state.view_rate_limit)
 
 app.add_exception_handler(RateLimitExceeded, _dispatch_rate_limit_exceeded_handler)

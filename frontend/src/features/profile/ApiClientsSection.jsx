@@ -11,9 +11,13 @@ import Check from 'lucide-react/dist/esm/icons/check'
 import { useTranslation } from 'react-i18next'
 import { interpolateDefault } from '../../shared/lib/i18n-defaults'
 import { confirmDialog } from '../../shared/components/ConfirmDialog'
+import { resolveDateLocale } from '../../shared/hooks/use-date-locale'
 
-function formatExpiresAt(expiresAt, neverLabel) {
-  return expiresAt ? new Date(expiresAt).toLocaleString() : neverLabel
+// Phase 333 (D-11): the expiry date follows the interface language, like every
+// other date in the UI. The locale is passed in so this helper keeps no browser
+// fallback of its own.
+function formatExpiresAt(expiresAt, neverLabel, locale) {
+  return expiresAt ? new Date(expiresAt).toLocaleString(locale) : neverLabel
 }
 
 function TokenRevealPanel({ token, onDone }) {
@@ -49,7 +53,10 @@ function TokenRevealPanel({ token, onDone }) {
 }
 
 export default function ApiClientsSection() {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  // One locale source for both sites below; `resolveDateLocale` guarantees a
+  // usable tag, so neither call can fall back to the browser locale.
+  const locale = resolveDateLocale(i18n.resolvedLanguage || i18n.language)
   const { data: clients = [] } = useApiClients(0, 100)
   const createClient = useCreateApiClient()
   const revokeClient = useRevokeApiClient()
@@ -151,7 +158,7 @@ export default function ApiClientsSection() {
                 />
                 {computedExpiresAt && (
                   <p className="text-xs text-muted-foreground mt-1">
-                     {interpolateDefault(t('profile.api_tokens.expires_on', 'The token will expire on {{date}}.'), { date: computedExpiresAt.toLocaleDateString() })}
+                     {interpolateDefault(t('profile.api_tokens.expires_on', 'The token will expire on {{date}}.'), { date: computedExpiresAt.toLocaleDateString(locale) })}
                   </p>
                 )}
               </div>
@@ -200,7 +207,7 @@ export default function ApiClientsSection() {
                   <div className="min-w-0">
                     <div className="text-sm font-medium truncate">{client.name}</div>
                     <div className="text-xs text-muted-foreground font-mono">
-                       {interpolateDefault(t('profile.api_tokens.expires_with_prefix', '{{prefix}}… · expires {{date}}'), { prefix: client.token_prefix, date: formatExpiresAt(client.expires_at, t('common.never', 'Never')) })}
+                       {interpolateDefault(t('profile.api_tokens.expires_with_prefix', '{{prefix}}… · expires {{date}}'), { prefix: client.token_prefix, date: formatExpiresAt(client.expires_at, t('common.never', 'Never'), locale) })}
                     </div>
                   </div>
                 </div>

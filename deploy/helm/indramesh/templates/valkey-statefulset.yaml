@@ -53,7 +53,7 @@ spec:
         - name: valkey
           image: "{{ .Values.valkey.image.repository }}:{{ .Values.valkey.image.tag }}"
           imagePullPolicy: {{ .Values.valkey.image.pullPolicy }}
-          command: ["valkey-server", "--requirepass", "$(VALKEY_PASSWORD)"]
+          command: ["valkey-server", "--requirepass", "$(VALKEY_PASSWORD)", "--save", "900", "1", "--save", "300", "100"]
           ports:
             - name: valkey
               containerPort: 6379

@@ -1,17 +1,21 @@
 #!/bin/sh
 set -e
 
-# Phase 235 (CR-01 fix): the ./frontend/locales bind mount keeps the host's UID/GID,
-# which almost never matches the image's appuser (default 1001) — the export feature
-# would get a permission error on essentially any dev host. Running as root here lets
-# us open up write access before dropping to appuser for the actual process, so the
-# export works regardless of host UID/GID with no manual LOCAL_UID/LOCAL_GID step.
-# chmod, not chown: chown would flip the bind-mounted directory to appuser-owned on
-# the HOST side too (same inode), locking the host user out of editing these files
-# directly without sudo — a worse trade than the permission error it fixes.
+# SEC-HARD-10 (D-12) — group contract for the ./frontend/locales bind mount: the
+# directory is prepared once by scripts/docker/install.sh, its group must be the
+# gid this process runs with — appuser's PRIMARY gid, i.e. the image's APP_GID
+# build arg (${LOCAL_GID:-1001} in Compose) — and it must be group-writable.
+# A recursive permission widening here would loosen the HOST directory, and
+# taking ownership of it would lock the host user out of editing these files.
+# Both are rejected on purpose; whether the mount is usable is reported below,
+# never repaired.
 if [ "$(id -u)" = "0" ]; then
-  if [ -d /workspace/frontend-locales ]; then
-    chmod -R a+rwX /workspace/frontend-locales 2>/dev/null || true
+  # One non-mutating diagnostic in place of the silent repair this file used to
+  # perform: an operator who learns that the export will fail is better off than
+  # one who meets a bare permission error later. The call sits in a condition, so
+  # `set -e` is never tripped by a non-writable mount.
+  if [ -d /workspace/frontend-locales ] && ! setpriv --reuid=appuser --regid=appuser --init-groups test -w /workspace/frontend-locales; then
+    echo "WARNING: /workspace/frontend-locales is not writable for the backend user; UI translation export will fail. See docs/DEVELOPMENT.md (frontend/locales group contract)." >&2
   fi
   # setpriv drops uid/gid but does not touch HOME — left at /root it makes
   # libraries that probe $HOME (e.g. asyncpg's default SSL key lookup at

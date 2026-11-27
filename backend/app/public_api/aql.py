@@ -133,6 +133,10 @@ def order_way_from_tree(tree) -> str:
     exactly ONCE per request and reuses the same tree here and in
     ``execute_aql(..., tree=tree)`` (Task 0). ``_extract_order_by`` returns
     "ASC"/"DESC"/None (None when the query has no ORDER BY).
+
+    A multi-key ``ORDER BY a DESC, b`` reports the direction of the FIRST key
+    only — the envelope carries one ``orderWay`` value and does not aggregate
+    the per-key directions.
     """
     _, direction = _extract_order_by(tree)
     return "descending" if direction == "DESC" else "ascending"
@@ -144,6 +148,9 @@ def aql_order_way(aql_string: str) -> str:
     NOT used by the route body — the route derives orderWay from the tree it
     already parsed (``order_way_from_tree``) to keep the single-parse
     contract (Task 0/Task 3).
+
+    Like ``order_way_from_tree``, a multi-key query reports the primary (first)
+    key's direction rather than an aggregate.
     """
     return order_way_from_tree(parse(aql_string))
 

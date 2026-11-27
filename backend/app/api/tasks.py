@@ -57,6 +57,16 @@ async def _task_is_visible(
     """
     if current_user.is_superuser:
         return True
+    if task.tasktype == TaskType.DELETE.value:
+        # 331.2-13 (T-331.2-13-06): a delete task names a container other task
+        # readers may be DENY'd from. Visible to its creator only — the EXPORT
+        # precedent, applied to the container name instead of the export row.
+        # 331.2-16: the same rule answers the delete routes' ``watchable``.
+        from app.services.container_delete_service import delete_task_watchable
+
+        return delete_task_watchable(
+            task, actor_id=current_user.id, is_superuser=False
+        )
     if task.tasktype != TaskType.EXPORT.value or task.is_permanent:
         return True
     if task.export_id is None:
@@ -121,6 +131,14 @@ async def create_task_route(
     db: AsyncSession = Depends(get_db),
     current_user: UserResponse = Depends(require_permission("tasks", "create"))
 ):
+    # 331.2-13 (T-331.2-13-01): the container delete has exactly one producer —
+    # the three DELETE routes, behind the container's `delete` record
+    # permission. `tasks:create` must never be a way around that gate.
+    if task_data.tasktype == TaskType.DELETE.value:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="A container delete is started through its DELETE route",
+        )
     try:
         # CSV export path (D-01/D-02): auto-create Export + Task + enqueue
         if task_data.tasktype == "EXPORT" and task_data.export_definition_id:
@@ -288,6 +306,14 @@ async def list_tasks_route(
     created_by_me: bool | None = Query(
         None, description="Only tasks whose server-authored creator is the caller"
     ),
+    # 331.2-13 (PERF-FIX-08): "is this container being deleted?" after a reload —
+    # combined with task_type=DELETE and current_status=PENDING/RUNNING.
+    target_entity_type: str | None = Query(
+        None, max_length=50, description="Filter by delete target kind (object_type, schema, source)"
+    ),
+    target_entity_id: uuid.UUID | None = Query(
+        None, description="Filter by delete target id"
+    ),
     response: Response = None,
 ):
     # Phase 247 (T-247-07/T-247-08): an invalid status is rejected by
@@ -306,6 +332,11 @@ async def list_tasks_route(
             current_user.id, current_user.is_superuser
         ),
         permanent_owner_id=current_user.id,
+        target_entity_type=target_entity_type,
+        target_entity_id=target_entity_id,
+        visible_delete_owner_id=(
+            None if current_user.is_superuser else current_user.id
+        ),
     )
     response.headers["X-Total-Count"] = str(total)
     return items
@@ -400,8 +431,21 @@ async def update_task_route(
     # terminal and then delete its export past the active-task 409 rule.
     # Internal task_service.update_task callers are unaffected.
     existing = await get_task_svc(db, task_id)
-    if existing is None:
+    if existing is None or not await _task_is_visible(db, existing, current_user):
         raise HTTPException(status_code=404, detail="Task not found")
+    # 331.2-16 (WR-07): a container delete's status is written by its worker
+    # alone. PATCH used to accept any current_status, so a task's creator or a
+    # superuser could move a terminal delete row back to PENDING — an active
+    # delete with no job behind it, which then blocks every later DELETE of its
+    # container for good.
+    if (
+        existing.tasktype == TaskType.DELETE.value
+        and task_update.current_status is not None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="A container delete task's status is owned by the worker",
+        )
     if existing.current_status not in TERMINAL_TASK_STATUSES:
         writes_terminal = (
             task_update.current_status is not None
@@ -435,7 +479,7 @@ async def delete_task_route(
 ):
     result = await db.execute(select(Task).where(Task.id == task_id))
     task = result.scalar_one_or_none()
-    if not task:
+    if not task or not await _task_is_visible(db, task, current_user):
         raise HTTPException(status_code=404, detail="Task not found")
 
     if task.is_permanent:
@@ -471,7 +515,9 @@ async def retry_task_route(
         # import capability as well — `tasks:create` alone is not enough. The
         # type is read from the stored task; a missing task keeps retry's 404.
         existing = await get_task_svc(db, task_id)
-        if existing and existing.tasktype == TaskType.IMPORT.value:
+        if existing is None or not await _task_is_visible(db, existing, current_user):
+            raise HTTPException(status_code=404, detail="Task not found")
+        if existing.tasktype == TaskType.IMPORT.value:
             await _require_import_create(current_user)
         # D-07: retry reauthorizes the CURRENT user — the original Task's prior
         # admission never authorizes this new start.
@@ -495,6 +541,9 @@ async def cancel_task_route(
     db: AsyncSession = Depends(get_db),
     current_user: UserResponse = Depends(require_permission("tasks", "create"))
 ):
+    existing = await get_task_svc(db, task_id)
+    if existing is None or not await _task_is_visible(db, existing, current_user):
+        raise HTTPException(status_code=404, detail="Task not found")
     try:
         task = await cancel_task(db, task_id, actor_id=current_user.id)
         if not task:

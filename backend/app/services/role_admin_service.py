@@ -170,10 +170,24 @@ async def assign_permission_to_role(
     perm_result = await db.execute(
         select(Permission).where(Permission.id == assign.permission_id)
     )
-    if not perm_result.scalar_one_or_none():
+    permission = perm_result.scalar_one_or_none()
+    if not permission:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Permission not found",
+        )
+
+    # SESS-06: a grant (also a DENY flipped to a grant) is refused before any
+    # write when the actor does not hold the permission. Writing a DENY grants
+    # nothing and stays ungated. ``actor_id=None`` is the internal caller.
+    if actor_id is not None and not assign.is_deny:
+        from app.services.user_admin_service import assert_actor_holds_permissions
+
+        await assert_actor_holds_permissions(
+            db,
+            [permission.name],
+            actor_id,
+            detail="Not authorized. Cannot grant a permission you do not hold.",
         )
 
     # Upsert: the permission matrix's 3-state toggle (unassigned -> granted ->
@@ -234,6 +248,24 @@ async def remove_permission_from_role(
     assignment = result.scalar_one_or_none()
     if not assignment:
         return False
+
+    # SESS-06: removing a DENY hands the permission back to every holder of
+    # the role, so it is a grant and meets the same ceiling.
+    if actor_id is not None and assignment.is_deny:
+        from app.services.user_admin_service import assert_actor_holds_permissions
+
+        permission_name = (
+            await db.execute(
+                select(Permission.name).where(Permission.id == permission_id)
+            )
+        ).scalar_one_or_none()
+        if permission_name is not None:
+            await assert_actor_holds_permissions(
+                db,
+                [permission_name],
+                actor_id,
+                detail="Not authorized. Cannot lift a denial of a permission you do not hold.",
+            )
 
     old_values = model_to_dict(assignment)
     await audit_log(db, "permissions", assignment.id, "DELETE", actor_id,

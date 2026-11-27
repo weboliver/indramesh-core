@@ -230,7 +230,7 @@ reconcile_secret_group() {  # reconcile_secret_group <secret> <namespace> <env_f
     # resolved value BEFORE the group is reconciled; the abort names the group
     # and the key — never the value.
     if [ "$key" = "OPENSEARCH_PASSWORD" ] && ! opensearch_password_compliant "$value"; then
-      preflight_error "secret '$name' key '$key' does not satisfy the OpenSearch demo-configuration rule (8-100 characters, at least one uppercase, one lowercase, one digit and one special character, only the characters [A-Za-z0-9_-]) — the search pod would exit at start; set a compliant value in the env file and rerun (D-05)"
+      preflight_error "secret '$name' key '$key' does not satisfy the OpenSearch demo-configuration rule (8-100 characters, at least one uppercase, one lowercase, one digit and one special character, only the characters [A-Za-z0-9_.-]) — the search pod would exit at start; set a compliant value in the env file and rerun (D-05)"
       return 1
     fi
     printf '%s' "$value" > "$dir/$key"

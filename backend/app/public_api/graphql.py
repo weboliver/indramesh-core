@@ -41,6 +41,7 @@ from app.public_api.graphql_schema import public_schema
 from app.services.rate_limit import (
     PUBLIC_API_RATE_LIMIT,
     get_rate_limit_key,
+    hit_with_fail_open,
     limiter,
 )
 
@@ -79,13 +80,20 @@ async def enforce_public_graphql_rate_limit(request: Request) -> None:
     reads it to inject the X-RateLimit-*/Retry-After headers via
     ``limiter._inject_headers`` — without it the handler errors (D-09
     consistent public 429 envelope/headers).
+
+    The raw ``limits`` hit goes through the shared
+    :func:`app.services.rate_limit.hit_with_fail_open` helper (IN-03), so a
+    Valkey outage fails OPEN here exactly like the two per-IP gates instead of
+    turning the public GraphQL path into a 500.
     """
     if not limiter.enabled:
         # Respects RATE_LIMIT_ENABLED, matching the rest of the stack.
         return
     key = get_rate_limit_key(request)
     request.state.view_rate_limit = (_PUBLIC_GQL_RATE_ITEM, [key])
-    if not limiter.limiter.hit(_PUBLIC_GQL_RATE_ITEM, key, cost=1):
+    if not hit_with_fail_open(
+        limiter, _PUBLIC_GQL_RATE_ITEM, key, gate="public GraphQL per-token gate"
+    ):
         raise RateLimitExceeded(
             Limit(
                 _PUBLIC_GQL_RATE_ITEM,

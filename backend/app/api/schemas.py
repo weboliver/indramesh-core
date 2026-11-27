@@ -14,18 +14,23 @@ from app.schemas.crud import (
     schema_to_template_payload, schema_name_to_slug,
     AtomicCreateRequest, AtomicCreateResponse,
     LanguageResponse, SchemaLanguagesUpdate,
+    ContainerDeleteResponse,
 )
 from app.schemas.auth import UserResponse
 from app.services.auth_service import get_current_user, require_permission, require_record_permission
 from app.api.pagination import REFERENCE_DEFAULT_LIMIT, MAX_LIMIT
 from app.plugin_system.core_data_schemas import SchemaTreeCreate
 from app.services.schema_service import (
-    create_schema, list_schemas, get_schema, update_schema, delete_schema,
+    create_schema, list_schemas, get_schema, update_schema, load_deletable_schema,
     atomic_create_schema, get_schema_template_data,
     list_schema_languages, set_schema_languages,
     InvalidSchemaLanguage,
     create_schema_from_tree, InvalidSchemaTree, SchemaNameConflict,
     SchemaTreeSourceNotFound,
+)
+from app.services.container_delete_service import (
+    TARGET_SCHEMA, admit_container_delete, assert_schema_descendants_not_under_deletion,
+    assert_scope_not_under_deletion, delete_task_watchable,
 )
 from app.services.classification_service import UnknownClassificationLabel
 from app.services.value_lock_service import ValueLockConflict
@@ -205,19 +210,56 @@ async def update_schema_route(
     return schema
 
 
-@router.delete("/{schema_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/{schema_id}",
+    response_model=ContainerDeleteResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
 async def delete_schema_route(
     schema_id: uuid.UUID,
+    response: Response = None,
     db: AsyncSession = Depends(get_db),
     current_user: UserResponse = Depends(require_record_permission("schemas", "delete", "schema", "schema_id"))
 ):
+    """Admit the delete as a worker task and answer 202 (331.2-13, PERF-FIX-08).
+
+    404/403/409 keep their codes; the delete itself runs in the worker so the
+    request never waits on the container's cascade.
+    """
     try:
-        deleted = await delete_schema(db, schema_id, current_user.id)
+        loaded = await load_deletable_schema(db, schema_id)
     except ValueLockConflict as e:
         raise HTTPException(status_code=409, detail=str(e))
-    if not deleted:
+    if loaded is None:
         raise HTTPException(status_code=404, detail="Schema not found")
-    return None
+    schema, _object_types = loaded
+
+    # 331.2-16 (WR-06): a source delete in flight removes this schema with it.
+    # The schema's own active delete is excluded — a repeated DELETE of this
+    # very schema stays idempotent (202, same task id).
+    await assert_scope_not_under_deletion(
+        db, schema_id=schema_id, exclude_target=(TARGET_SCHEMA, schema_id)
+    )
+    # A running object-type delete of this schema would meet this cascade on
+    # the same rows in the worker.
+    await assert_schema_descendants_not_under_deletion(db, schema_id)
+
+    task = await admit_container_delete(
+        db,
+        entity_type=TARGET_SCHEMA,
+        entity_id=schema_id,
+        display_name=schema.name,
+        actor_id=current_user.id,
+    )
+    response.headers["Location"] = f"/api/v1/tasks/{task.id}"
+    return ContainerDeleteResponse(
+        task_id=task.id,
+        watchable=delete_task_watchable(
+            task,
+            actor_id=current_user.id,
+            is_superuser=current_user.is_superuser,
+        ),
+    )
 
 
 @router.get("/{schema_id}/languages", response_model=List[LanguageResponse])

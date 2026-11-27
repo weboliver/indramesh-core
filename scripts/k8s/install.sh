@@ -74,6 +74,19 @@ ROOT_DIR="$(cd "$K8S_DIR/.." && pwd)"
 # tlsContentHash annotation path survives in rebuild.sh via the deployed
 # checksum/secret annotation read, D-02.)
 
+# A bare command that fails under `set -e` exits with NO message, which looks
+# exactly like a hung installer (measured during the Phase 332.1 UAT: a failing
+# image import exited 1 and printed nothing). The ERR trap names the announced
+# phase and the command; explicit `die`/`exit` paths never reach it, and commands
+# in `if`/`||` contexts are exempt by bash's own ERR rules.
+_install_unexpected_exit() {
+  local rc=$?
+  [ "$rc" -ne 0 ] || return 0
+  preflight_error "install stopped unexpectedly (exit ${rc}) during '${INSTALLER_STEP:-startup}' while running: ${BASH_COMMAND:-unknown}"
+  exit "$rc"
+}
+trap _install_unexpected_exit ERR
+
 # Hermetic test seams (default to the real host files).
 ENV_FILE="${INDRAMESH_ENV_FILE:-$ROOT_DIR/.env}"
 ENV_SCHEMA_FILE="${INDRAMESH_ENV_SCHEMA_FILE:-$ROOT_DIR/.env.example}"
@@ -114,6 +127,22 @@ fi
 # template key and fill_env_placeholders can generate DB_APP_PASSWORD. An
 # existing value is never rewritten, reordered or dropped.
 append_missing_app_db_keys "$ENV_FILE" "$ENV_SCHEMA_FILE" || exit 1
+# SEC-HARD-11 (D-13): the same shared mandatory secret list now carries
+# GRAFANA_ADMIN_PASSWORD, and the fill's closing loop refuses a key the file does
+# not carry. The template cannot declare it as an active assignment without
+# turning it into a required D-24 schema key for every existing install, so it is
+# appended here — before the schema gate below (which reads only the template's
+# active keys and therefore ignores this line) and before the fill. Inert on this
+# path for now: the chart deploys no Grafana workload, but the fail-closed loop
+# would abort the install without it.
+append_missing_grafana_password "$ENV_FILE" || exit 1
+
+# D-24 upgrade comfort: settings-only keys a release added (an ACTIVE literal in
+# the template, never a secret, never a ${...} reference) are appended here, so
+# "rerun the installer" stays a one-command upgrade. A missing secret or a
+# commented template line still stops at the schema gate below, because each of
+# those is an operator decision rather than a documented default.
+append_missing_schema_defaults "$ENV_FILE" "$ENV_SCHEMA_FILE" || exit 1
 
 # Phase 272/K8SFIX-03/04: single ENVIRONMENT source for BOTH stacks — the same
 # root .env variable the Compose stack uses drives the k8s frontend build

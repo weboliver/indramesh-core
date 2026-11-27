@@ -78,8 +78,15 @@ _query_start_times: dict[int, float] = {}
 
 @event.listens_for(engine.sync_engine, "before_cursor_execute")
 def _before_cursor_execute(conn, cursor, statement, parameters, context, executemany):
-    """Increment query counter and record start time before execution."""
-    increment_query_count()
+    """Increment query counter and record start time before execution.
+
+    Session configuration (``SET``/``RESET``) is not a data query and is not
+    counted: ``app.db.get_db`` issues one ``SET lock_timeout`` per request
+    (331.2-13), and the query-budget assertions measure the request's real
+    statements, not that setting.
+    """
+    if not statement.lstrip().upper().startswith(("SET ", "RESET ")):
+        increment_query_count()
     _query_start_times[id(conn)] = time.perf_counter()
 
 

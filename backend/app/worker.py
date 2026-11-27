@@ -10,6 +10,8 @@ from datetime import datetime, timedelta, timezone
 from functools import wraps
 
 from arq.connections import RedisSettings
+from arq.worker import func as arq_func
+from opensearchpy import RequestError as OpenSearchRequestError
 from sqlalchemy import select, update
 
 from app.crypto import init_fernet
@@ -28,6 +30,7 @@ from app.db import async_session_maker, log_identity_split_warning
 from app.db.opensearch import init_opensearch, close_opensearch
 from app.db.redis import get_arq_pool, init_redis, close_redis
 from app.services.scheduler_manager import scheduler_manager, init_job_registry, _execute_scheduled_job
+from app.services.scheduler_leader import SchedulerLeader
 from app.plugin_system import get_plugin_registry, init_plugin_registry, task_registry
 from app.plugin_system.capabilities import PluginTaskError
 from app.plugin_system.registry import STATE_CACHE_TTL, PluginCallError
@@ -36,7 +39,9 @@ from app.models.schema import Schema
 from app.models.task import Task, TaskStep, TaskStatus
 from app.schemas.crud import TaskUpdate, ImportUpdate, ExportUpdate
 from app.services import task_service, import_service, export_service
+from app.services import container_delete_service
 from app.services import hook_origin
+from app.services.import_job_budget import IMPORT_JOB_OUTER_TIMEOUT_SECONDS
 from app.services.task_log_service import append_task_log
 from app.services.search_service import (
     index_object as index_object_svc,
@@ -48,8 +53,12 @@ from app.services.search_service import (
     delete_index,
     index_schema,
     remove_schema_from_index,
+    ReindexIncompleteError,
+    ReindexLockedError,
 )
 from app.models.index_outbox import IndexOutbox, IndexOutboxStatus
+from app.services.index_outbox_purge import purge_done_entries
+from app.services.index_outbox_settings import resolve_retention_days
 from app.services.cache_service import invalidate_entity_cache
 from app.services.audit_service import with_audit_context
 
@@ -77,6 +86,76 @@ try:
     JOB_TIMEOUT: int = int(_JOB_TIMEOUT_RAW) or _UNLIMITED_JOB_TIMEOUT
 except ValueError:
     JOB_TIMEOUT = 1800
+
+# 331.2-13 (PERF-FIX-08): the container delete's own ARQ bound. Sized from the
+# measured 1M delete — 2 067.188 s in Plan 11, one transaction, ~2.1 ms per
+# Object — with room for a larger container and for Postgres' cascade. Kept
+# BELOW IMPORT_JOB_OUTER_TIMEOUT_SECONDS on purpose: arq computes
+# `in_progress_timeout_s = max(timeout_s) + 10` across all functions, so a
+# larger value here would raise the worker-wide recovery window for every job
+# (the accepted side effect D-13b already names).
+CONTAINER_DELETE_JOB_TIMEOUT_SECONDS = 7200
+
+# D-05 (331.3): the worker's job concurrency is one of the tuning knobs. arq's
+# own default is 10, and the generated optimization overlay writes ARQ_MAX_JOBS
+# next to the pool values, so the reader accepts only a sane concurrency and
+# falls back to the default (with one warning) for anything else.
+DEFAULT_ARQ_MAX_JOBS = 10
+MIN_ARQ_MAX_JOBS = 1
+MAX_ARQ_MAX_JOBS = 100
+
+
+def _parse_arq_max_jobs(raw: object = None) -> int:
+    """Parse ``ARQ_MAX_JOBS`` into an accepted worker concurrency.
+
+    ``None`` reads the process environment. arq's own default (10) applies when
+    the variable is absent, empty, non-numeric, or outside 1–100 — an operator
+    typo must never leave a worker with zero job slots or an unbounded batch.
+    The reader is pure enough to test without starting a worker.
+    """
+    if raw is None:
+        raw = os.environ.get("ARQ_MAX_JOBS")
+    if raw is None or str(raw).strip() == "":
+        return DEFAULT_ARQ_MAX_JOBS
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        logger.warning(
+            "ARQ_MAX_JOBS=%r is not an integer; using %d", raw, DEFAULT_ARQ_MAX_JOBS
+        )
+        return DEFAULT_ARQ_MAX_JOBS
+    if not MIN_ARQ_MAX_JOBS <= value <= MAX_ARQ_MAX_JOBS:
+        logger.warning(
+            "ARQ_MAX_JOBS=%d is outside %d..%d; using %d",
+            value,
+            MIN_ARQ_MAX_JOBS,
+            MAX_ARQ_MAX_JOBS,
+            DEFAULT_ARQ_MAX_JOBS,
+        )
+        return DEFAULT_ARQ_MAX_JOBS
+    return value
+
+
+# Phase 332 (TST-07, D-30/D-33): the scheduler switch of a disposable test project. Default on —
+# a real installation keeps the schedule refresh, the outbox sweeper/purge, the task-log purge
+# and the consistency sweep. Only `indramesh-test` turns it off, through the dev-only
+# `docker-compose.test.yml` overlay, so its worker stops racing the Schedules and outbox rows the
+# tests own. `indramesh-load` keeps it because its measurements cover those jobs. ARQ jobs are
+# unaffected either way.
+_SCHEDULER_OFF_VALUES = frozenset({"false", "0", "no", "off"})
+
+
+def _scheduler_enabled() -> bool:
+    """Whether this worker process runs the scheduler leader (default: yes).
+
+    Only the four explicit off spellings disable it, case-insensitive; an
+    absent, empty or unrecognised value keeps the scheduler on, so a typo can
+    never silently stop every installation's schedules.
+    """
+    raw = os.environ.get("SCHEDULER_ENABLED")
+    if raw is None:
+        return True
+    return raw.strip().lower() not in _SCHEDULER_OFF_VALUES
 
 
 def _parse_redis_settings() -> RedisSettings:
@@ -165,6 +244,20 @@ def invalidate_after(job_name: str):
 CANCEL_MONITOR_INTERVAL_SECONDS = 2.0
 _USER_CANCELLED_TASKS: set[uuid.UUID] = set()
 
+# 331.2-15 (PERF-FIX-09): every job the cancel monitor wraps proves it is alive
+# by writing ``tasks.heartbeat_at``. The container delete is the first rule built
+# on it (a delete whose worker is gone must never stay an active delete); the
+# poll above stays at 2 s, so a cancel is still noticed quickly. Kept a module
+# constant and a wrapper seam because tests must not wait 15 s.
+HEARTBEAT_INTERVAL_SECONDS = 15.0
+
+#: How old a heartbeat may be before its writer counts as gone (WR-01). Four
+#: monitor intervals: one lost write is still inside the bound, a stopped
+#: process is not. The stuck-task spare reads this, and a stale or missing
+#: heartbeat falls back to the 5-minute age rule instead of trusting an
+#: ``arq:in-progress`` key that outlives a SIGKILLed worker for its whole TTL.
+HEARTBEAT_STALE_AFTER_SECONDS = 60.0
+
 ORPHANED_INDEX_SWEEP_TIMEOUT_SECONDS = 60
 # Fixed diagnostics: no index name, id or exception text reaches the log.
 ORPHANED_INDEX_SWEEP_FAILED = "Orphaned search index sweep failed; continuing the worker start."
@@ -209,7 +302,68 @@ async def _finalize_user_cancel(task_uuid: uuid.UUID, session_factory) -> None:
         logger.exception("failed to finalize user cancel for task %s", task_uuid)
 
 
-def with_cancel_monitor(fn, *, interval: float | None = None, session_factory=None):
+async def _write_heartbeat(task_uuid: uuid.UUID, session_factory) -> None:
+    """Mark the task as being worked on right now (331.2-15).
+
+    Runs in its own short session, never inside the job's transaction: the
+    delete's transaction can be open for tens of minutes, and a heartbeat that
+    only became visible with the delete's commit would prove nothing. A failed
+    write is logged and never stops the job — the liveness hint is worth a
+    retry on the next interval, not a failed delete.
+    """
+    try:
+        async with session_factory() as session:
+            await session.execute(
+                update(Task)
+                .where(Task.id == task_uuid)
+                .values(
+                    heartbeat_at=datetime.now(timezone.utc).replace(tzinfo=None)
+                )
+                .execution_options(synchronize_session=False)
+            )
+            await session.commit()
+    except Exception:
+        logger.warning("failed to write a heartbeat for task %s", task_uuid)
+
+
+async def _fail_interrupted_delete_task(task_uuid: uuid.UUID) -> None:
+    """Record that a delete was stopped without a user cancel (331.2-15).
+
+    Used by ``container_delete_job``'s ``CancelledError`` path: a graceful
+    worker stop (SIGTERM, deployment restart) or the ARQ timeout cancels the job
+    and no live job remains to write a terminal status. Best effort by design —
+    if this write fails (Postgres down, the process going away), the heartbeat
+    rule writes the same FAILED at the next worker start or admission.
+    """
+    try:
+        async with async_session_maker() as session:
+            task = await task_service.get_task(session, task_uuid)
+            if task is None:
+                return
+            if task.current_status in task_service.TERMINAL_TASK_STATUSES:
+                return
+            await task_service.update_task(
+                session,
+                task_uuid,
+                TaskUpdate(
+                    current_status=TaskStatus.FAILED.value,
+                    error_message=container_delete_service.DELETE_INTERRUPTED_MESSAGE,
+                    completed_at=datetime.now(timezone.utc).replace(tzinfo=None),
+                ),
+            )
+    except Exception:
+        task_logger.warning(
+            "could not record the interrupted delete for task %s", task_uuid
+        )
+
+
+def with_cancel_monitor(
+    fn,
+    *,
+    interval: float | None = None,
+    session_factory=None,
+    heartbeat_interval: float | None = None,
+):
     """Run ``fn`` beside a poller that turns a cancel request into a stop (D-05).
 
     The poller reads ``tasks.cancel_requested_at`` with its own short session.
@@ -218,7 +372,13 @@ def with_cancel_monitor(fn, *, interval: float | None = None, session_factory=No
     the terminal FAILED "Cancelled by user" (through ``update_task``, so the
     D-07 flush barrier applies) and swallows the CancelledError so ARQ never
     retries a user cancel. A plain ARQ timeout/shutdown (no flag) propagates
-    unchanged. ``interval`` and ``session_factory`` are seams for fast tests.
+    unchanged. ``interval``, ``session_factory`` and ``heartbeat_interval`` are
+    seams for fast tests.
+
+    331.2-15: the same poller writes ``heartbeat_at`` when the job starts and
+    every ``heartbeat_interval`` after that, in its own short session — so a
+    rule that must tell a live job from a dead one has a fact to read instead of
+    the task's age (see ``container_delete_service.fail_stale_delete_tasks``).
     """
 
     @wraps(fn)
@@ -231,12 +391,20 @@ def with_cancel_monitor(fn, *, interval: float | None = None, session_factory=No
         poll_interval = (
             CANCEL_MONITOR_INTERVAL_SECONDS if interval is None else float(interval)
         )
+        hb_interval = (
+            HEARTBEAT_INTERVAL_SECONDS
+            if heartbeat_interval is None
+            else float(heartbeat_interval)
+        )
         factory = session_factory or async_session_maker
         user_cancel = False
         job_task = asyncio.ensure_future(fn(ctx, task_id, *args, **kwargs))
 
         async def monitor():
             nonlocal user_cancel
+            await _write_heartbeat(task_uuid, factory)
+            loop = asyncio.get_running_loop()
+            last_heartbeat = loop.time()
             while not job_task.done():
                 await asyncio.sleep(poll_interval)
                 try:
@@ -248,6 +416,9 @@ def with_cancel_monitor(fn, *, interval: float | None = None, session_factory=No
                     _USER_CANCELLED_TASKS.add(task_uuid)
                     job_task.cancel()
                     return
+                if loop.time() - last_heartbeat >= hb_interval:
+                    last_heartbeat = loop.time()
+                    await _write_heartbeat(task_uuid, factory)
 
         monitor_task = asyncio.ensure_future(monitor())
         try:
@@ -271,25 +442,126 @@ def with_cancel_monitor(fn, *, interval: float | None = None, session_factory=No
     return wrapper
 
 
+#: ARQ's key prefix for a running job (``arq.constants.in_progress_key_prefix``).
+#: ARQ sets one key per job it is executing and deletes it when the job ends or
+#: its timeout passes.
+_ARQ_IN_PROGRESS_PREFIX = "arq:in-progress:"
+
+
+async def _live_job_task_ids() -> set[uuid.UUID]:
+    """Task ids whose ARQ job is still in progress in some worker process.
+
+    TUNE-01: with N worker processes, a starting worker must not fail a RUNNING
+    task another worker is still executing. The queue is the shared truth: every
+    running ARQ job has an ``arq:in-progress:<job_id>`` key, and its job
+    definition carries the task id as a positional argument for every enqueue
+    site that creates a Task (``task_service.enqueue_task_job``).
+
+    Every UUID-shaped argument is collected; the caller intersects that set with
+    the RUNNING tasks, so a different UUID argument (``schema_reindex_job``'s
+    schema id) cannot spare an unrelated task.
+
+    Raises when the queue cannot be read: the recovery pass must then fail
+    nothing rather than fail tasks blind.
+    """
+    from arq.jobs import Job
+
+    pool = await get_arq_pool()
+    task_ids: set[uuid.UUID] = set()
+    for raw_key in await pool.keys(f"{_ARQ_IN_PROGRESS_PREFIX}*"):
+        key = (
+            raw_key.decode()
+            if isinstance(raw_key, (bytes, bytearray))
+            else str(raw_key)
+        )
+        job_id = key.removeprefix(_ARQ_IN_PROGRESS_PREFIX)
+        if not job_id:
+            continue
+        job = Job(
+            job_id,
+            pool,
+            _deserializer=getattr(pool, "job_deserializer", None),
+        )
+        info = await job.info()
+        if info is None:
+            continue
+        for argument in info.args:
+            try:
+                task_ids.add(uuid.UUID(str(argument)))
+            except (TypeError, ValueError):
+                continue
+    return task_ids
+
+
 async def recover_stuck_tasks() -> int:
     """Fail stale RUNNING tasks and write a recovery line with each status.
 
-    This is the recovery pass ``startup_recovery`` runs once at worker start
-    (5-minute rule unchanged). Extracted so it can be tested without the full
-    worker startup (Elasticsearch init, plugin registry, scheduler). Each
-    FAILED write and its WARNING "Worker restarted …" log line commit in the
-    same transaction.
+    This is the recovery pass ``startup_recovery`` runs once at worker start.
+    Extracted so it can be tested without the full worker startup (Elasticsearch
+    init, plugin registry, scheduler). Each FAILED write and its WARNING
+    "Worker restarted …" log line commit in the same transaction.
+
+    331.2-15 (PERF-FIX-09): the 5-minute rule stays for every other task type,
+    but a ``DELETE`` task is never judged by its age. A delete runs for minutes
+    by design (2 067 s at 1M), and with more than one worker (TUNE-01) a
+    starting worker would otherwise fail a delete another worker is running.
+    ``fail_stale_delete_tasks`` is the delete's rule: the job's own heartbeat.
+
+    TUNE-01: with N worker processes, age alone no longer proves a task is
+    orphaned — a healthy worker may still be running it. A RUNNING task whose
+    ARQ job is still in progress is therefore spared **while its heartbeat is
+    fresh**: the in-progress key alone is not a liveness proof (WR-01), because
+    arq keeps it for the largest job timeout (about 24 h here), so a SIGKILLed
+    worker's task would be spared for a day. Every task-producing job runs
+    through ``with_cancel_monitor`` and writes ``heartbeat_at`` every 15 s; a
+    heartbeat older than ``HEARTBEAT_STALE_AFTER_SECONDS`` or missing at all
+    falls through to the age rules, so the 5-minute rule still applies. If the
+    queue cannot be read, the pass fails nothing (fail closed) instead of
+    failing tasks blind.
     """
     session = async_session_maker()
     recovered_count = 0
     try:
-        result = await session.execute(
-            select(Task).where(Task.current_status == TaskStatus.RUNNING)
+        recovered_count += await container_delete_service.fail_stale_delete_tasks(
+            session
         )
-        stuck_tasks = result.scalars().all()
+
+        try:
+            live_task_ids = await _live_job_task_ids()
+        except Exception:
+            task_logger.warning(
+                "worker startup recovery: ARQ queue unreadable — no RUNNING task is failed this pass"
+            )
+            live_task_ids = None
+
+        stuck_tasks = []
+        if live_task_ids is not None:
+            result = await session.execute(
+                select(Task).where(Task.current_status == TaskStatus.RUNNING)
+            )
+            stuck_tasks = result.scalars().all()
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         recovery_cutoff = timedelta(minutes=5)
         for task in stuck_tasks:
+            # A live delete was already spared above; a failed one is committed
+            # or still uncommitted as FAILED, never to be judged by age.
+            if task.tasktype == container_delete_service.CONTAINER_DELETE_TASKTYPE:
+                continue
+            # TUNE-01: a live ARQ job owns this task, wherever it runs — but
+            # only a fresh heartbeat proves the writer is alive (WR-01). The
+            # in-progress key survives a SIGKILLed worker for the largest job
+            # timeout (~24 h), so the key alone would spare a dead task for a
+            # day; every task job writes ``heartbeat_at`` every 15 s instead.
+            if task.id in live_task_ids:
+                heartbeat_is_fresh = (
+                    task.heartbeat_at is not None
+                    and (now - task.heartbeat_at).total_seconds()
+                    <= HEARTBEAT_STALE_AFTER_SECONDS
+                )
+                if heartbeat_is_fresh:
+                    continue
+                # Stale or missing heartbeat: fall through to the age rules so
+                # the 5-minute rule can fail the interrupted run.
             if task.started_at and (now - task.started_at) > recovery_cutoff:
                 task.current_status = TaskStatus.FAILED
                 task.error_message = f"Worker restarted — job interrupted (task_id={task.id})"
@@ -332,22 +604,41 @@ async def _reconcile_plugin_states() -> None:
 
 
 async def sweep_orphaned_search_indices() -> int:
-    """Delete search indices without a schema; never raises, never fails the start.
+    """Apply the index category once at worker start, through the sweep's brakes.
 
-    Indices deleted before a timeout stay deleted, and the next start continues.
+    Only ``search_indices`` runs here: the worker start has no reason to touch
+    the blob categories, and ``only`` keeps every other category out of the run
+    entirely. The deletion goes through :func:`run_consistency` — the same grace
+    window, both ceilings and the shared-cluster refusal the daily job applies —
+    so the start can never be a second, weaker delete path.
+
+    Never raises, never fails the start. A run that is not clean (a refusal, an
+    unreachable cluster, a failed delete) is logged with its rendered report, so
+    the operator sees it instead of a silent zero.
     """
-    from app.services.search_service import delete_orphaned_schema_indices
+    from app.maintenance import consistency
 
     try:
-        async with async_session_maker() as session:
-            deleted = await asyncio.wait_for(
-                delete_orphaned_schema_indices(session),
-                timeout=ORPHANED_INDEX_SWEEP_TIMEOUT_SECONDS,
-            )
+        report = await asyncio.wait_for(
+            consistency.run_consistency(
+                async_session_maker,
+                apply=True,
+                only={consistency.CATEGORY_SEARCH_INDICES},
+            ),
+            timeout=ORPHANED_INDEX_SWEEP_TIMEOUT_SECONDS,
+        )
     except Exception:
         logger.warning(ORPHANED_INDEX_SWEEP_FAILED)
         return 0
+    deleted = sum(entry["deleted"] for entry in report.get("categories", []))
     logger.info(ORPHANED_INDEX_SWEEP_DELETED, deleted)
+    if report.get("exit_code") != consistency.EXIT_CLEAN:
+        # The start continues either way; this warning is the only signal an
+        # unattended deployment gets that the category was not clean.
+        logger.warning(
+            "consistency sweep index category was not clean at startup: %s",
+            consistency.format_report(report),
+        )
     return deleted
 
 
@@ -425,18 +716,19 @@ async def startup_recovery(ctx: dict) -> None:
             recovered_count,
         )
 
+    # The one startup deletion: the index category, through the consistency
+    # sweep's grace window, ceilings and shared-cluster refusal. No other
+    # category is inventoried or deleted here, and the start never fails.
     await sweep_orphaned_search_indices()
-
-    # Initialize APScheduler and load enabled schedules
-    init_job_registry()
 
     # PLUGCORE-10 / D-13: same dual-process wiring as main.py's lifespan — the
     # worker must build its OWN PluginRegistry from the core `plugins` table or
     # a kill-switch issued via the backend API would never reach worker-side
     # capability/hook calls. Runs after Fernet/Redis/ES init above.
-    # PLUGWORKER-02/D-01: is_worker=True — this is the ONLY production site that
-    # flips the role flag, making the worker the sole writer of the
-    # worker_loaded_at/worker_loaded_version snapshot.
+    # PLUGWORKER-02/D-01: is_worker=True — the worker PROCESSES are the writers
+    # of the worker_loaded_at/worker_loaded_version snapshot. With N workers
+    # every process writes the same version, so the last write wins; a killed
+    # worker is replaced by the survivor's snapshot at the next pass.
     async with async_session_maker() as plugin_session:
         await init_plugin_registry(plugin_session, is_worker=True)
     ctx["plugin_reconcile_task"] = asyncio.create_task(_reconcile_plugin_states())
@@ -446,14 +738,32 @@ async def startup_recovery(ctx: dict) -> None:
     level_controller.policy.apply_all()
     await level_discovery.heartbeat(force=True)
 
-    try:
-        task_logger.info("worker: starting APScheduler")
-        await scheduler_manager.start()
-        task_logger.info("worker: APScheduler initialized with SQLAlchemyJobStore")
-    except ModuleNotFoundError:
-        task_logger.warning("worker: APScheduler not available — skipping scheduler startup")
-    except Exception:
-        task_logger.exception("worker: APScheduler startup failed")
+    # TUNE-01 (D-01/D-02): the scheduler must run exactly once however many
+    # worker processes a deployment starts. Every worker process runs the leader
+    # loop; only the holder of the Postgres advisory lock starts APScheduler.
+    # init_job_registry() stays here because the leader needs the registry when
+    # it wins the lock, and a non-holder needs it for its own ARQ jobs. The loop
+    # logs one warning and ends when APScheduler is not importable. Placed after
+    # the plugin registry init: the leader's first act loads the enabled
+    # schedules through the same runtime/pause resolution as before.
+    # Phase 332 (TST-07, D-30/D-33): a disposable test project switches the
+    # scheduler off, so no schedule refresh, outbox sweeper/purge, task-log purge
+    # or consistency sweep touches rows the tests own. Only the leader
+    # construction is skipped — init_job_registry() stays unconditional because
+    # every worker process needs it for its own ARQ jobs.
+    init_job_registry()
+    if _scheduler_enabled():
+        scheduler_leader = SchedulerLeader()
+        ctx["scheduler_leader"] = scheduler_leader
+        ctx["scheduler_leader_task"] = asyncio.create_task(scheduler_leader.run())
+        task_logger.info("worker: scheduler leader election started")
+    else:
+        task_logger.info(
+            "worker: scheduler disabled (SCHEDULER_ENABLED=%s)",
+            os.environ.get("SCHEDULER_ENABLED", ""),
+        )
+
+    task_logger.info("worker: startup complete")
 
 
 async def shutdown(ctx: dict) -> None:
@@ -467,6 +777,14 @@ async def shutdown(ctx: dict) -> None:
         reconcile_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await reconcile_task
+    # TUNE-01 (D-03): end the leader loop BEFORE the scheduler is shut down, so
+    # no retry iteration can start a scheduler after shutdown began. The loop's
+    # cancellation path shuts its scheduler down and closes the lock connection.
+    leader_task = ctx.get("scheduler_leader_task") if ctx else None
+    if leader_task is not None:
+        leader_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await leader_task
     await scheduler_manager.shutdown()
     task_logger.info("worker: APScheduler shut down")
     # Phase 300: stop the task-log writer before the DB/Redis resources it uses
@@ -532,7 +850,10 @@ async def process_import(ctx: dict, task_id: str, import_definition_id: str | No
 
         if import_definition_id and temp_file_path:
             # CSV import mode — delegate to import_execution_service
-            from app.services.import_execution_service import execute_csv_import
+            from app.services.import_execution_service import (
+                ImportRunAbortedError,
+                execute_csv_import,
+            )
             try:
                 import_def_uuid = uuid.UUID(import_definition_id)
 
@@ -554,7 +875,18 @@ async def process_import(ctx: dict, task_id: str, import_definition_id: str | No
                 # validation); it returns processed_count=0 with error_count>0 and
                 # marks the Import row "failed". Mirror that outcome on the Task so
                 # the Tasks UI never shows SUCCESS for a fully failed import.
-                if csv_result.get("processed_count", 0) > 0 or csv_result.get("error_count", 0) == 0:
+                # A stopped run (time budget) is a non-success even with rows
+                # processed: `stopped` is checked first so it can never fall into
+                # the processed_count>0 SUCCESS mapping.
+                if csv_result.get("stopped"):
+                    task_update = TaskUpdate(
+                        current_status=TaskStatus.FAILED.value,
+                        error_message=task_service.bound_error_message(
+                            csv_result.get("stop_reason") or "Import stopped"
+                        ),
+                        completed_at=datetime.now(timezone.utc).replace(tzinfo=None),
+                    )
+                elif csv_result.get("processed_count", 0) > 0 or csv_result.get("error_count", 0) == 0:
                     task_update = TaskUpdate(
                         current_status=TaskStatus.SUCCESS.value,
                         current_step=TaskStep.POSTPROCESSING.value,
@@ -579,6 +911,25 @@ async def process_import(ctx: dict, task_id: str, import_definition_id: str | No
                     "processed_count": csv_result.get("processed_count", 0),
                     "error_count": csv_result.get("error_count", 0),
                 }
+            except ImportRunAbortedError as e:
+                # WR-03: the run already stored its own failed report and
+                # landed-row counters through a session of its own. Only the
+                # Task's terminal status is still owed here — writing the plain
+                # message over Import.error_message would discard the report of
+                # the blocks that committed.
+                error_msg = task_service.safe_error_text(e, "CSV import failed")
+                task_logger.error("CSV import error: %s", error_msg)
+                truncated_error_msg = error_msg[:1900] if error_msg else error_msg
+                await task_service.update_task(
+                    session,
+                    task_uuid,
+                    TaskUpdate(
+                        current_status=TaskStatus.FAILED.value,
+                        error_message=truncated_error_msg,
+                        completed_at=datetime.now(timezone.utc).replace(tzinfo=None),
+                    ),
+                )
+                return {"success": False, "error": error_msg}
             except Exception as e:
                 error_msg = task_service.safe_error_text(e, "CSV import failed")
                 task_logger.error("CSV import error: %s", error_msg)
@@ -699,8 +1050,8 @@ async def process_export(ctx: dict, task_id: str, export_definition_id: str | No
         export_update = ExportUpdate(status=ExportStatusEnum.PROCESSING.value)
         await export_service.update_export(session, export_obj.id, export_update)
 
-        # CSV export mode — delegate to export_execution_service which queries
-        # all data, bundles context, and invokes the pure CsvExportConnector.
+        # CSV export mode — delegate to export_execution_service, which pages the
+        # type by key and streams each page through the pure CsvExportConnector.
         from app.services.export_execution_service import execute_csv_export
         definition_uuid = uuid.UUID(export_definition_id)
         try:
@@ -826,14 +1177,39 @@ async def process_folder_import(ctx: dict, task_id: str, import_definition_id: s
         )
         temp_copy_path = None  # execute_csv_import already unlinked it (WR-01)
 
-        processed_dir = os.path.join(os.path.dirname(source_file_path), "processed")
-        os.makedirs(processed_dir, exist_ok=True)
-        shutil.move(source_file_path, os.path.join(processed_dir, os.path.basename(source_file_path)))
+        # CR-02: only a run that finished may archive the source. A stopped run
+        # (time budget) is a non-success even with rows processed, and a run that
+        # landed nothing is a failed import — moving either file into processed/
+        # would strand the rows that were never written, because the folder scanner
+        # never looks there again. Both this function's docstring and the endpoint's
+        # promise that a failed file is left in place for the next scan.
+        stopped = bool(csv_result.get("stopped"))
+        succeeded = not stopped and (
+            csv_result.get("processed_count", 0) > 0
+            or csv_result.get("error_count", 0) == 0
+        )
+        if succeeded:
+            processed_dir = os.path.join(os.path.dirname(source_file_path), "processed")
+            os.makedirs(processed_dir, exist_ok=True)
+            shutil.move(
+                source_file_path,
+                os.path.join(processed_dir, os.path.basename(source_file_path)),
+            )
 
         # WR-01: same outcome-derived task status as the single-file import path —
         # a folder import that parsed but processed 0 rows (wrong headers, all
-        # rows failing validation) must not surface as a SUCCESS task.
-        if csv_result.get("processed_count", 0) > 0 or csv_result.get("error_count", 0) == 0:
+        # rows failing validation) must not surface as a SUCCESS task. A stopped
+        # run (time budget) is a non-success even with rows processed: `stopped`
+        # is checked first, ahead of the processed_count mapping.
+        if stopped:
+            task_update = TaskUpdate(
+                current_status=TaskStatus.FAILED.value,
+                error_message=task_service.bound_error_message(
+                    csv_result.get("stop_reason") or "Import stopped"
+                ),
+                completed_at=datetime.now(timezone.utc).replace(tzinfo=None),
+            )
+        elif succeeded:
             task_update = TaskUpdate(
                 current_status=TaskStatus.SUCCESS.value,
                 current_step=TaskStep.POSTPROCESSING.value,
@@ -897,30 +1273,113 @@ async def _mark_outbox(outbox_id: str | None, status: str, error: str | None = N
         logger.error("failed to update outbox entry %s: %s", outbox_id, e)
 
 
-async def _load_outbox_attribution(
-    outbox_id: str | None,
-) -> tuple[uuid.UUID | None, hook_origin.MutationOrigin]:
-    """Resolve the persisted mutation origin for one index job (CORESEAM-11/D-11).
+def _outbox_uuids(outbox_ids: list[str | None]) -> list[uuid.UUID]:
+    """The parseable ids of a bundle's outbox slice; absent or malformed ids drop out."""
+    parsed: list[uuid.UUID] = []
+    for outbox_id in outbox_ids:
+        if not outbox_id:
+            continue
+        try:
+            parsed.append(uuid.UUID(outbox_id))
+        except (ValueError, TypeError, AttributeError):
+            continue
+    return parsed
 
-    The outbox row — not the ARQ payload and not the worker user — is the source
-    of truth, so a sweeper re-enqueue after a Redis outage or a crashed worker
-    replays the SAME attribution as the first delivery. An absent/unparseable outbox id,
-    a missing row or a legacy all-null row normalizes to the explicit
-    system form (``core-index``, null actor/task, D-13); a malformed persisted
-    kind also falls back to system rather than claiming plugin authority
-    (T-291.2-10). A failed DB read is NOT normalized: it propagates so the job
-    fails, the outbox row stays PENDING and ARQ/the sweeper retries with the
-    truthful attribution instead of publishing a misattributed ``system`` hook.
+
+async def _mark_outbox_done(outbox_ids: list[str | None]) -> None:
+    """Mark the rows a bundle has indexed ``DONE`` in ONE statement.
+
+    One commit per bundle instead of one per row: each commit is a WAL flush,
+    and a 500-row bundle used to cost 500 of them. The columns are exactly
+    :func:`_mark_outbox`'s DONE set (status and ``processed_at``; ``last_error``
+    untouched), so ``processed_at`` becomes the time the bundle wrote its
+    outcomes. Best-effort like :func:`_mark_outbox`: a failed write leaves the
+    rows ``PENDING`` and the sweeper re-queues them, an idempotent re-index.
+    """
+    done = _outbox_uuids(outbox_ids)
+    if not done:
+        return
+    try:
+        async with async_session_maker() as session:
+            await session.execute(
+                update(IndexOutbox)
+                .where(IndexOutbox.id.in_(done))
+                .values(
+                    status=IndexOutboxStatus.DONE.value,
+                    processed_at=datetime.now(timezone.utc).replace(tzinfo=None),
+                )
+            )
+            await session.commit()
+    except Exception as e:
+        logger.error("failed to mark %d outbox rows DONE: %s", len(done), e)
+
+
+async def _mark_outbox_pending_unless_done(
+    outbox_ids: list[str | None], error: str
+) -> None:
+    """Return the rows still owed an index write to PENDING in ONE statement.
+
+    The bundle's failure branch hands every row from the failing position on to
+    the sweeper. A row that is already DONE is finished: it keeps its status
+    and its ``processed_at``, so ``AND status <> 'DONE'`` is the whole guard —
+    no per-row read and no per-row write. The columns are exactly
+    :func:`_mark_outbox`'s set, so every reset row still carries the failure
+    reason and a fresh ``processed_at`` as before.
+    """
+    remaining = _outbox_uuids(outbox_ids)
+    if not remaining:
+        return
+    try:
+        async with async_session_maker() as session:
+            values = {
+                "status": IndexOutboxStatus.PENDING.value,
+                "processed_at": datetime.now(timezone.utc).replace(tzinfo=None),
+                "last_error": error,
+            }
+            await session.execute(
+                update(IndexOutbox)
+                .where(
+                    IndexOutbox.id.in_(remaining),
+                    IndexOutbox.status != IndexOutboxStatus.DONE.value,
+                )
+                .values(**values)
+            )
+            await session.commit()
+    except Exception as e:
+        logger.error("failed to return outbox rows to PENDING: %s", e)
+
+
+async def _load_outbox_state(
+    outbox_id: str | None,
+) -> tuple[uuid.UUID | None, hook_origin.MutationOrigin, str | None]:
+    """Resolve the persisted mutation origin and status for one index job.
+
+    CORESEAM-11/D-11: the outbox row — not the ARQ payload and not the worker
+    user — is the source of truth, so a sweeper re-enqueue after a Redis outage
+    or a crashed worker replays the SAME attribution as the first delivery. An
+    absent/unparseable outbox id, a missing row or a legacy all-null row
+    normalizes to the explicit system form (``core-index``, null actor/task,
+    D-13); a malformed persisted kind also falls back to system rather than
+    claiming plugin authority (T-291.2-10). A failed DB read is NOT normalized:
+    it propagates so the job fails, the outbox row stays PENDING and
+    ARQ/the sweeper retries with the truthful attribution instead of publishing
+    a misattributed ``system`` hook.
+
+    The status is part of the SAME read (D-10): the index jobs have to know
+    whether a previous delivery already finished this row, and a second SELECT
+    per job — let alone per bundle row — would double the outbox reads of every
+    import. ``None`` means "no row/unknown", which the jobs read as "not DONE".
+
     Read in its own short-lived session so it never depends on the indexing
     transaction.
     """
     if not outbox_id:
-        return None, hook_origin.system_origin()
+        return None, hook_origin.system_origin(), None
     try:
         outbox_uuid = uuid.UUID(outbox_id)
     except (ValueError, TypeError, AttributeError) as e:
         logger.warning("invalid outbox id %r for origin lookup: %s", outbox_id, e)
-        return None, hook_origin.system_origin()
+        return None, hook_origin.system_origin(), None
     async with async_session_maker() as session:
         row = (
             await session.execute(
@@ -929,32 +1388,45 @@ async def _load_outbox_attribution(
                     IndexOutbox.origin_kind,
                     IndexOutbox.origin_name,
                     IndexOutbox.origin_task_id,
+                    IndexOutbox.status,
                 ).where(IndexOutbox.id == outbox_uuid)
             )
         ).one_or_none()
     if row is None:
-        return None, hook_origin.system_origin()
-    actor_id, kind, name, task_id = row
+        return None, hook_origin.system_origin(), None
+    actor_id, kind, name, task_id, status = row
     if kind is None:
         # Legacy/migration-era row: normalize fully to the explicit system shape
         # (null actor/task, D-13) — never pair a stale actor with a system origin.
-        return None, hook_origin.system_origin()
+        return None, hook_origin.system_origin(), status
     if kind in hook_origin.ALLOWED_KINDS and name:
-        return actor_id, hook_origin.MutationOrigin(kind=kind, name=name, task_id=task_id)
+        return (
+            actor_id,
+            hook_origin.MutationOrigin(kind=kind, name=name, task_id=task_id),
+            status,
+        )
     # Malformed persisted kind/name: fail safe to system, drop untrusted actor.
-    return None, hook_origin.system_origin()
+    return None, hook_origin.system_origin(), status
+
+
+async def _load_outbox_attribution(
+    outbox_id: str | None,
+) -> tuple[uuid.UUID | None, hook_origin.MutationOrigin]:
+    """Attribution-only view of :func:`_load_outbox_state` for its other readers."""
+    actor_id, origin, _status = await _load_outbox_state(outbox_id)
+    return actor_id, origin
 
 
 def _outbox_retry_job_id(job_name: str, object_id, outbox_id, attempts: int) -> str:
     """ARQ job id for one outbox retry attempt — attempt-qualified (EXT-06-T1).
 
     ``index``/``remove`` jobs carry the outbox row id so two objects' entries
-    never collapse. That alone is not enough for a *retry*: ARQ treats a live
-    *result* key as a duplicate too, and ``WorkerSettings.keep_result`` is 24h,
-    so re-enqueueing the same outbox row with an unchanged id returns ``None``
-    for a full day after the previous attempt completed — and the sweeper used
-    to read that ``None`` as "already done". Appending the attempt counter
-    makes every attempt a genuinely new job, so a retry always enqueues.
+    never collapse. That alone is not enough for a *retry*: ARQ dedups only on
+    the ``arq:job:`` hash of a queued or in-progress job, but an attempt that is
+    still queued when the sweeper runs again would swallow the retry. Appending
+    the attempt counter makes every attempt a genuinely new job, so a retry
+    always enqueues — and with ``keep_result = 0`` a finished attempt leaves
+    behind neither a result key nor a job hash to collide with.
     """
     return f"{job_name}_{object_id}_{outbox_id}_a{int(attempts)}"
 
@@ -968,13 +1440,21 @@ async def index_object_job(ctx: dict, object_id: str, outbox_id: str | None = No
     name the original mutation initiator across first delivery and sweeper
     replay alike — never the worker process.
 
+    A row that is already ``DONE`` is skipped before any index write (D-10):
+    the outbox row is written with the mutation, so DONE means a previous
+    delivery already indexed this Object, and a re-delivery — sweeper replay
+    after a Valkey outage, or the same job id used again now that
+    ``keep_result = 0`` frees it on completion — must not index it twice.
+
     The outbox row is marked DONE only when this call actually indexed the
     object (or the object is genuinely gone, the one explicit skip). A
     ``{"success": False}`` result is a failure — reporting DONE there would
     claim an index write that never happened (EXT-06-T1).
     """
     try:
-        actor_id, origin = await _load_outbox_attribution(outbox_id)
+        actor_id, origin, outbox_status = await _load_outbox_state(outbox_id)
+        if outbox_status == IndexOutboxStatus.DONE.value:
+            return {"success": True, "skipped": "outbox already DONE"}
         result = await index_object_svc(
             uuid.UUID(object_id), actor_id=actor_id, origin=origin
         )
@@ -993,6 +1473,83 @@ async def index_object_job(ctx: dict, object_id: str, outbox_id: str | None = No
         # retry also fails, the sweeper picks the entry up after its cooldown.
         await _mark_outbox(outbox_id, IndexOutboxStatus.PENDING.value, error=str(e))
         raise
+
+
+async def index_objects_bundle_job(
+    ctx: dict, object_ids: list[str], outbox_ids: list[str] | None = None
+) -> dict:
+    """Index a whole bundle of Objects of one committed import block.
+
+    The producer stages one outbox row per mutation and enqueues one of these
+    jobs per bundle (D-04): arq 0.28 has no plural enqueue, so the only way to
+    divide its per-call cost is to give one job many rows.
+
+    Every row keeps its own outcome — a bundle is never a single verdict:
+
+    - a row already ``DONE`` (a previous delivery finished it, D-10) → skipped
+      before the index call and counted in ``skipped``; its status and
+      ``processed_at`` are untouched;
+    - a successful write, or the one explicit skip (``"Object not found"``, the
+      Object was deleted between the commit and this job) → ``DONE`` for that row,
+      written together with the bundle's other DONE rows in one statement when the
+      bundle ends or fails;
+    - a per-document rejection (``opensearchpy`` ``RequestError``: the backend
+      answered with a 4xx for this document, a mapping conflict say) → ``FAILED``
+      on that row with the backend's reason, and the rest of the bundle proceeds;
+    - a whole-request/transport failure (connection/timeout, any other
+      ``TransportError``, any non-OpenSearch exception) → the rows already marked
+      ``DONE`` stay ``DONE``; this row and every row not yet processed go back to
+      ``PENDING`` with the error, then the job re-raises. arq does not re-run a job
+      that raised an ordinary exception, so the recovery path is the 2-minute
+      ``outbox_sweeper_job``, exactly as for the single-object job.
+
+    The exception class, never the message text, decides the branch: ``RequestError``
+    subclasses ``TransportError``, so it must be handled first or one document's
+    rejection would take the whole pessimistic page branch.
+    """
+    ids = list(object_ids or [])
+    outbox_ids = list(outbox_ids or [])
+    indexed = 0
+    failed = 0
+    skipped = 0
+    done_ids: list[str | None] = []
+    for position, object_id in enumerate(ids):
+        outbox_id = outbox_ids[position] if position < len(outbox_ids) else None
+        try:
+            actor_id, origin, outbox_status = await _load_outbox_state(outbox_id)
+            if outbox_status == IndexOutboxStatus.DONE.value:
+                skipped += 1
+                continue
+            result = await index_object_svc(
+                uuid.UUID(object_id), actor_id=actor_id, origin=origin
+            )
+            if result.get("success") or result.get("error") == "Object not found":
+                done_ids.append(outbox_id)
+                indexed += 1
+                continue
+            # Not DONE: index_object_svc only returns for the explicit skip, so a
+            # resumeable failure here is treated like any other whole-request one.
+            raise RuntimeError(
+                f"index_object failed: {result.get('error') or 'unknown error'}"
+            )
+        except OpenSearchRequestError as e:
+            failed += 1
+            logger.error(
+                "bundle index job rejected one document (object_id=%s): %s", object_id, e
+            )
+            await _mark_outbox(outbox_id, IndexOutboxStatus.FAILED.value, error=str(e))
+        except Exception as e:
+            logger.error("bundle index job error (object_id=%s): %s", object_id, e)
+            # The failing row and every row not yet processed are the sweeper's
+            # work; the rows this bundle already marked DONE are already indexed
+            # and a DONE row after the failing position keeps its outcome.
+            await _mark_outbox_done(done_ids)
+            await _mark_outbox_pending_unless_done(
+                outbox_ids[position:len(ids)], str(e)
+            )
+            raise
+    await _mark_outbox_done(done_ids)
+    return {"success": True, "indexed": indexed, "failed": failed, "skipped": skipped}
 
 
 async def remove_object_job(
@@ -1127,9 +1684,10 @@ async def outbox_sweeper_job(ctx: dict) -> dict:
                     job_name, str(entry.object_id), outbox_id=str(entry.id), **kwargs,
                     # Attempt-qualified (EXT-06-T1): the outbox row id keeps
                     # different entries apart, the attempt counter keeps a RETRY
-                    # from being deduped against the previous attempt's still-live
-                    # result key (keep_result=86400), which made enqueue_job
-                    # return None for a full day and silently stop retrying.
+                    # from being deduped against the previous attempt's still
+                    # queued or in-progress job — ARQ dedups on that job hash
+                    # alone now, because keep_result = 0 leaves no result key
+                    # behind once an attempt finished.
                     _job_id=_outbox_retry_job_id(
                         job_name, entry.object_id, entry.id, entry.attempts
                     ),
@@ -1151,6 +1709,46 @@ async def outbox_sweeper_job(ctx: dict) -> dict:
                 entry.last_error = str(e)
         await session.commit()
     return {"swept": swept, "failed": failed, "checked": len(entries)}
+
+
+async def outbox_purge_job(ctx: dict) -> dict:
+    """Delete finished outbox rows older than the retention window.
+
+    The retention value is read from ``system_settings`` on every run, so a
+    changed ``index.outbox_retention_days`` applies to the next scheduled run
+    without a worker restart. Only ``DONE`` rows are ever deleted — a ``FAILED``
+    row is evidence the dead-letter view and the index-lag harness read, and
+    ``PENDING``/``ENQUEUED`` rows are still owed an index write (see
+    ``app.services.index_outbox_purge``).
+
+    The report is logged as one structured record and returned, so the job log
+    and the operator verb's ``--json`` document carry the same fields.
+    """
+    async with async_session_maker() as session:
+        retention_days = await resolve_retention_days(session)
+        report = await purge_done_entries(
+            session, retention_days=retention_days, apply=True
+        )
+    payload = report.as_dict()
+    logger.info("outbox purge report", extra={"report": payload})
+    return payload
+
+
+
+def _reindex_failure_text(exc: BaseException, generic: str) -> str:
+    """Carry-03 error text for a reindex job, minus the two actionable cases.
+
+    ``ReindexIncompleteError`` (the rebuilt index does not match Postgres, D-02)
+    and ``ReindexLockedError`` (a second run of the same ObjectType refused,
+    D-03) build their message only from Core-owned values — the ObjectType id,
+    the holding task id, the two counts — so ``str(exc)`` is safe to store and
+    is the only form that makes the failure actionable in ``Task.error_message``.
+    Every other exception keeps the type-plus-generic projection, because a
+    library exception may embed credentials or connection strings.
+    """
+    if isinstance(exc, (ReindexIncompleteError, ReindexLockedError)):
+        return task_service.bound_error_message(str(exc))
+    return task_service.safe_error_text(exc, generic)
 
 
 @with_audit_context
@@ -1182,7 +1780,7 @@ async def bulk_reindex_job(ctx: dict, object_type_id: str, task_id: str) -> dict
 
             return result
         except Exception as e:
-            error_msg = task_service.safe_error_text(e, "bulk reindex failed")
+            error_msg = _reindex_failure_text(e, "bulk reindex failed")
             task_logger.error(
                 "bulk reindex error (object_type_id=%s): %s", object_type_id, error_msg
             )
@@ -1260,7 +1858,7 @@ async def reindex_all_job(ctx: dict, task_id: str) -> dict:
                 "failed_schemas": sorted(failed_schema_ids),
             }
         except Exception as e:
-            error_msg = task_service.safe_error_text(e, "reindex all failed")
+            error_msg = _reindex_failure_text(e, "reindex all failed")
             task_logger.error("reindex all error: %s", error_msg)
             try:
                 await session.rollback()
@@ -1331,7 +1929,7 @@ async def schema_reindex_job(ctx: dict, schema_id: str, task_id: str) -> dict:
 
             return result
         except Exception as e:
-            error_msg = task_service.safe_error_text(e, "schema reindex failed")
+            error_msg = _reindex_failure_text(e, "schema reindex failed")
             task_logger.error(
                 "schema reindex error (schema_id=%s): %s", schema_id, error_msg
             )
@@ -1543,15 +2141,149 @@ async def run_plugin_task(ctx: dict, task_id: str) -> dict:
         await session.close()
 
 
+# ---------------------------------------------------------------------------
+# Container delete (331.2-13, PERF-FIX-08)
+# ---------------------------------------------------------------------------
+
+
+async def container_delete_job(ctx: dict, task_id: str) -> dict:
+    """Run the one container delete a ``DELETE`` task names.
+
+    The request only admitted the task (``202``); this job runs today's service
+    delete unchanged, so the delete is still ONE transaction with the same
+    post-commit side effects (blob removal, search-index removal, cache
+    invalidation, mapping refresh).
+
+    * the service answers ``False`` when the container is already gone — that is
+      a SUCCESS with a note, because a retry after a rollback must not be a
+      failure forever;
+    * an exception rolls the transaction back and ends the task FAILED (the ARQ
+      job itself is registered with ``max_tries=1``, so nothing is replayed
+      blindly);
+    * a user cancel raises ``CancelledError`` through ``with_cancel_monitor``,
+      which rolls the transaction back (the session is closed without a commit)
+      and writes FAILED "Cancelled by user" — nothing is deleted;
+    * a graceful worker stop (SIGTERM, deployment restart) or the ARQ timeout
+      cancels the job without a user flag and no live job remains to finish it,
+      so this job writes the interrupted FAILED itself (331.2-15). If that write
+      cannot happen — Postgres down, the process going away — the heartbeat rule
+      writes it at the next worker start or admission.
+
+    A delete that was declared interrupted while it was in fact still running
+    (an overdue heartbeat, a paused host) still records its real outcome: the
+    SUCCESS write below is unconditional, and a new task admitted in the
+    meantime then ends SUCCESS with "already gone".
+    """
+    async with async_session_maker() as session:
+        t_uuid: uuid.UUID | None = None
+        try:
+            t_uuid = uuid.UUID(str(task_id))
+            # D-05/D-06 gated start: a task cancelled while still PENDING must
+            # not be resurrected by this job.
+            if not await task_service.start_task_run(session, t_uuid):
+                return {"success": False, "task_id": task_id, "error": "Task not running"}
+
+            task = await task_service.get_task(session, t_uuid)
+            if task is None:
+                return {"success": False, "task_id": task_id, "error": "Task not found"}
+
+            deleted = await container_delete_service.run_container_delete(session, task)
+            now = datetime.now(timezone.utc).replace(tzinfo=None)
+            if deleted:
+                await task_service.update_task(
+                    session,
+                    t_uuid,
+                    TaskUpdate(
+                        current_status=TaskStatus.SUCCESS.value,
+                        current_step=TaskStep.POSTPROCESSING.value,
+                        completed_at=now,
+                    ),
+                    clear_error_message=True,
+                )
+                return {"success": True, "task_id": task_id, "deleted": True}
+
+            # The container is already gone (a retry after a rollback, or a
+            # concurrent delete that won). Nothing to delete, nothing failed.
+            await task_service.update_task(
+                session,
+                t_uuid,
+                TaskUpdate(
+                    current_status=TaskStatus.SUCCESS.value,
+                    current_step=TaskStep.POSTPROCESSING.value,
+                    completed_at=now,
+                    error_message="The container was already gone; nothing to delete",
+                ),
+            )
+            return {
+                "success": True,
+                "task_id": task_id,
+                "deleted": False,
+                "note": "container already gone",
+            }
+        except asyncio.CancelledError:
+            # The monitor writes the terminal FAILED after this returns; the
+            # close of the session context rolls the transaction back.
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await session.rollback()
+            # 331.2-15: without a user flag nobody else will finish this task —
+            # a worker stop or the ARQ timeout ended the only job that could.
+            # Record the interruption here (own session, after the rollback); if
+            # this write fails, the heartbeat rule records it later.
+            if t_uuid is not None and not is_user_cancel_requested(task_id):
+                await _fail_interrupted_delete_task(t_uuid)
+            raise
+        except Exception as exc:
+            error_msg = task_service.safe_error_text(exc, "container delete failed")
+            task_logger.error("container delete error (task_id=%s): %s", task_id, error_msg)
+            try:
+                await session.rollback()
+                if t_uuid is not None:
+                    # max_tries=1 on the ARQ function: there is no retry to
+                    # exhaust, so the terminal state is FAILED, never
+                    # DEAD_LETTER (which means "ARQ's retry budget ran out").
+                    await task_service.update_task(
+                        session,
+                        t_uuid,
+                        TaskUpdate(
+                            current_status=TaskStatus.FAILED.value,
+                            error_message=task_service.bound_error_message(error_msg),
+                            completed_at=datetime.now(timezone.utc).replace(tzinfo=None),
+                        ),
+                    )
+            except Exception:
+                pass
+            return {"success": False, "task_id": task_id, "error": error_msg}
+
+
 class WorkerSettings:
     # Each arq job is wrapped outermost so with_audit_context's system-user
     # resolution runs inside the bound job context. _execute_scheduled_job takes
     # no arq ctx — it is wrapped at its definition by with_scheduler_log_context.
+    #
+    # D-13a/D-13b: only the two CSV import functions carry a raised bound. arq
+    # picks `timeout_s` per job (`arq/worker.py`: `function.timeout_s`, else
+    # `job_timeout_s` — RESEARCH Pitfall 11), so wrapping exactly these two
+    # leaves every other job on the worker-wide ARQ_JOB_TIMEOUT_SECONDS.
+    # IMPORT_JOB_OUTER_TIMEOUT_SECONDS is MAX_IMPORT_JOB_TIMEOUT_SECONDS + 900,
+    # the reserve the inner limit needs because it is checked only at block
+    # boundaries. Accepted side effect (D-13b): arq computes
+    # `in_progress_timeout_s = max(timeout_s) + 10`, i.e. 87310 s for EVERY
+    # function, so a job whose worker dies or restarts mid-run is picked up
+    # again only after up to ~24 h instead of ~30 min.
     functions: list = [
-        with_log_context(with_cancel_monitor(process_import)),
+        arq_func(
+            with_log_context(with_cancel_monitor(process_import)),
+            name="process_import",
+            timeout=IMPORT_JOB_OUTER_TIMEOUT_SECONDS,
+        ),
         with_log_context(with_cancel_monitor(process_export)),
-        with_log_context(with_cancel_monitor(process_folder_import)),
+        arq_func(
+            with_log_context(with_cancel_monitor(process_folder_import)),
+            name="process_folder_import",
+            timeout=IMPORT_JOB_OUTER_TIMEOUT_SECONDS,
+        ),
         with_log_context(index_object_job),
+        with_log_context(index_objects_bundle_job),
         with_log_context(remove_object_job),
         with_log_context(with_cancel_monitor(bulk_reindex_job)),
         with_log_context(with_cancel_monitor(schema_reindex_job)),
@@ -1560,7 +2292,17 @@ class WorkerSettings:
         with_log_context(remove_object_type_job),
         with_log_context(index_schema_job),
         with_log_context(remove_schema_job),
+        # 331.2-13: one container delete per job, never retried by ARQ (a
+        # delete is not idempotent in the "safe to replay blindly" sense; the
+        # service's already-gone branch is what makes a manual re-run safe).
+        arq_func(
+            with_log_context(with_cancel_monitor(container_delete_job)),
+            name="container_delete_job",
+            timeout=CONTAINER_DELETE_JOB_TIMEOUT_SECONDS,
+            max_tries=1,
+        ),
         with_log_context(outbox_sweeper_job),
+        with_log_context(outbox_purge_job),
         with_log_context(with_cancel_monitor(run_plugin_task)),
         _execute_scheduled_job,
     ]
@@ -1582,6 +2324,16 @@ class WorkerSettings:
     # ARQ_JOB_TIMEOUT_SECONDS (0 = effectively unlimited, 24h).
     job_timeout: int = JOB_TIMEOUT
     max_tries: int = 5
-    keep_result: int = 86400
+    # D-05 (331.3): arq's CLI builds ``Worker(**settings)`` from the class
+    # attributes whose names are ``Worker.__init__`` parameters, so this entry is
+    # picked up without any wiring. A tuned value also changes the queue read
+    # batch — every free job slot fetches another queued job, so a raised limit
+    # keeps more jobs in flight per worker process.
+    max_jobs: int = _parse_arq_max_jobs()
+    # D-08: nobody reads a job result — the Task row (and the IndexOutbox row)
+    # is the outcome carrier, so a finished job writes no ``arq:result:`` key.
+    # What still dedups is the ``arq:job:`` hash of a queued or executing job,
+    # and a job id is reusable as soon as the job finished.
+    keep_result: int = 0
     health_check_interval: int = 60
     health_check_key: str = "arq:worker:health"

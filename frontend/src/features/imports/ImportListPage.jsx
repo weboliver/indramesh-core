@@ -4,7 +4,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 import { interpolateDefault } from '../../shared/lib/i18n-defaults'
 import { selectPluralKey } from '../../shared/lib/i18n'
-import { useImportDefinitions, useCreateImportDefinition, useUpdateImportDefinition, useDeleteImportDefinition } from '../../shared/hooks/use-other-resources'
+import { useImportDefinitions, useCreateImportDefinition, useUpdateImportDefinition, useDeleteImportDefinition, useImportRecord } from '../../shared/hooks/use-other-resources'
 import { confirmDialog } from '../../shared/components/ConfirmDialog'
 import { useFormatDate } from '../../shared/hooks/use-format-date'
 import { useTasks, useObjectTypeAttributes, useTriggerImportTask } from '../../shared/hooks/use-other-resources'
@@ -23,6 +23,8 @@ import { usePaginationParams } from '../../shared/hooks/use-pagination-params'
 import { useCan } from '../../shared/components/Can'
 
 import TaskRunDetailsModal from '../../shared/components/TaskRunDetailsModal'
+import ImportReportPanel from '../../shared/components/ImportReportPanel'
+import { parseImportReport } from '../../shared/lib/import-report'
 import api from '../../shared/hooks/use-api'
 import FileUp from 'lucide-react/dist/esm/icons/file-up'
 import HelpCircle from 'lucide-react/dist/esm/icons/help-circle'
@@ -45,6 +47,78 @@ function importStatusLabel(t, status) {
   }
 }
 
+/**
+ * One run in a definition's execution history, with its own report toggle.
+ *
+ * The report request is held back until the run's report is opened
+ * (`enabled: reportOpen`): the detail endpoint returns the complete report, and
+ * a 100k-row run with many failures can carry megabytes of it. Loading one per
+ * visible run would pull as many full reports as the history has rows, just
+ * because one definition was expanded. The hook lives here, outside the
+ * `.map()` closure, because `react-hooks/rules-of-hooks` is an error in this
+ * repository.
+ */
+function ImportRunRow({ task, onDetails }) {
+  const { t } = useTranslation()
+  const formatDate = useFormatDate()
+  const [reportOpen, setReportOpen] = useState(false)
+  const { data: record, isLoading } = useImportRecord(task.import_id, { enabled: reportOpen })
+  const report = parseImportReport(record?.error_message)
+
+  return (
+    <Fragment>
+      <tr className="border-b last:border-0" data-testid={`import-run-row-${task.id}`}>
+        <td className="py-1 pr-2">
+          <span className={`text-xs font-medium ${
+            task.current_status === 'SUCCESS' ? 'text-green-600' :
+            task.current_status === 'FAILED' ? 'text-red-600' : ''
+           }`}>{importStatusLabel(t, task.current_status)}</span>
+        </td>
+        <td className="py-1 pr-2 text-muted-foreground">{formatDate(task.started_at)}</td>
+        <td className="py-1 pr-2 text-muted-foreground">{formatDate(task.completed_at)}</td>
+        <td className="py-1 pr-2">
+          <div className="flex items-center justify-end gap-2">
+            <Button type="button" variant="outline" size="sm"
+              onClick={() => setReportOpen((open) => !open)}
+              data-testid={`import-report-toggle-${task.id}`}>
+              {reportOpen
+                ? t('settings.import.report.errors.hide', 'Hide errors')
+                : t('settings.import.report.open', 'Show report')}
+            </Button>
+            <Button type="button" variant="outline" size="sm"
+              onClick={() => onDetails(task)}
+              data-testid={`import-run-details-btn-${task.id}`}>
+               {t('common.details', 'Details')}
+            </Button>
+          </div>
+        </td>
+      </tr>
+      {reportOpen && (
+        <tr className="border-b last:border-0" data-testid={`import-report-row-${task.id}`}>
+          <td colSpan={4} className="border-t bg-muted/10 px-2 py-2">
+            {isLoading ? (
+              <p className="text-sm text-muted-foreground">{t('tasks.loading_run_details', 'Loading run details…')}</p>
+            ) : !record ? null : record.error_message ? (
+              report.raw ? (
+                <p className="text-sm text-destructive whitespace-pre-wrap break-words">{report.raw}</p>
+              ) : (
+                <ImportReportPanel
+                  counts={report.counts}
+                  errors={report.errors}
+                  legacy={report.legacy}
+                  importId={task.import_id}
+                />
+              )
+            ) : (
+              <p className="text-sm text-muted-foreground">{t('tasks.no_errors_recorded', 'No errors recorded for this run.')}</p>
+            )}
+          </td>
+        </tr>
+      )}
+    </Fragment>
+  )
+}
+
 export default function ImportListPage() {
   const { t } = useTranslation()
   const [searchParams, setSearchParams] = useSearchParams()
@@ -53,7 +127,6 @@ export default function ImportListPage() {
   const { data: defsData, isLoading } = useImportDefinitions(skip, pageSize)
   const definitions = defsData?.items || []
   const total = defsData?.total || 0
-  const formatDate = useFormatDate()
   // 261022: starting an import writes objects, so the trigger/upload/folder
   // affordances are Administrator-only by default. The backend gate is the
   // authority; this only avoids dead buttons.
@@ -423,23 +496,7 @@ export default function ImportListPage() {
                               </thead>
                               <tbody>
                                 {defTasks.map((task) => (
-                                  <tr key={task.id} className="border-b last:border-0">
-                                    <td className="py-1 pr-2">
-                                      <span className={`text-xs font-medium ${
-                                        task.current_status === 'SUCCESS' ? 'text-green-600' :
-                                        task.current_status === 'FAILED' ? 'text-red-600' : ''
-                                       }`}>{importStatusLabel(t, task.current_status)}</span>
-                                    </td>
-                                    <td className="py-1 pr-2 text-muted-foreground">{formatDate(task.started_at)}</td>
-                                    <td className="py-1 pr-2 text-muted-foreground">{formatDate(task.completed_at)}</td>
-                                    <td className="py-1 pr-2">
-                                      <Button type="button" variant="outline" size="sm"
-                                        onClick={() => setDetailsTask(task)}
-                                        data-testid={`import-run-details-btn-${task.id}`}>
-                                         {t('common.details', 'Details')}
-                                      </Button>
-                                    </td>
-                                  </tr>
+                                  <ImportRunRow key={task.id} task={task} onDetails={setDetailsTask} />
                                 ))}
                               </tbody>
                             </table>

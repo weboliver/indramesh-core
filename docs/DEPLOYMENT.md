@@ -46,7 +46,7 @@ when Dockerfiles, dependencies, or Vite build-time variables change.
 
 Two stateful services build from tracked Dockerfiles instead of pulling an upstream
 tag: `postgres` runs the repository's own PostgreSQL image (Apache AGE and pgvector
-compiled onto the unchanged `postgres:18.4-alpine` base line, plus the two baked
+compiled onto the unchanged `postgres:18.7-alpine` base line, plus the two baked
 server settings — see
 [CONFIGURATION.md](./CONFIGURATION.md#the-database-image-and-its-two-baked-settings)),
 and `opensearch` runs a group-readable wrapper around the upstream OpenSearch image —
@@ -76,6 +76,47 @@ strict Content-Security-Policy stays with nginx rather than with the static
 server. That policy carries the import-map hash instead of an inline/eval
 allowance, and no WebSocket source in `connect-src`. Other or unset values use the development commands; the dev overlay
 (`docker-compose.dev.yml`) is the only form that runs a Vite dev server.
+
+#### Compose networks and environment scoping
+
+The Compose stack separates the data plane from the edge. Membership is the control: a
+container can only resolve or route to a service with which it shares a network.
+
+| Network | Members | Purpose |
+|---|---|---|
+| `default` | `backend`, `worker`, `cutover`, `nginx`, `frontend`, `alloy`, `grafana` | The application edge; nginx reaches backend here. |
+| `storage_internal` | `storage`, `backend`, `worker`, `cutover` | Filesystem-backed storage; internal only. |
+| `logging_internal` | `loki`, `docker-socket-proxy`, `alloy`, `grafana` | Log collection and the read-only Docker socket proxy; internal only. |
+| `logging_query` | `loki`, `backend` | The bounded Loki query path for the log explorer; internal only. |
+| `data_internal` | `postgres`, `valkey`, `opensearch`, `backend`, `worker`, `cutover` | The data plane; internal only. |
+| `data_ports` | `postgres`, `valkey`, `opensearch` | Exists solely for the `127.0.0.1` publications that host-side tests and operator probes use. It is deliberately not internal: a container attached only to an internal network gets no working published port. |
+
+- `postgres`, `valkey` and `opensearch` are reachable only from `backend`, `worker` and
+  `cutover`. `nginx`, `frontend`, `alloy` and `grafana` are members of neither `data_internal` nor
+  `data_ports`.
+- `data_ports` exists solely for the loopback publications; no edge container may join it. Those
+  publications are what host-side `./test-env pytest` uses (`DB_HOST=localhost`,
+  `VALKEY_URL=…@localhost`, `OPENSEARCH_PORT`).
+- A new service that needs a data service joins `data_internal` explicitly. Never widen an edge
+  container's membership "to make something work".
+
+Environment scoping follows the same rule. `backend` is the only service that loads `.env`, because
+it runs the deploy chain and genuinely reads nearly the whole inventory. Every other service —
+including `postgres`, `worker` and `cutover` — carries an explicit `environment:` list and no
+`env_file`, so a secret cannot arrive by accident. `postgres` gets exactly `POSTGRES_USER`,
+`POSTGRES_PASSWORD` and `POSTGRES_DB`. Adding a variable means adding it to the consuming service's
+list; derive the inventory first:
+
+```bash
+grep -rhoE "os\.(getenv|environ\.get)\(\"[A-Z][A-Z0-9_]+\"" backend/app plugins --include=*.py \
+  | sed -E 's/.*\("//; s/"$//' | sort -u
+```
+
+The LLM keys (`LLM_API_KEY`, `LLM_PROVIDER`, `LLM_BASE_URL`, `LLM_MODEL`, `LLM_MODE`) are read by a
+pydantic settings model rather than by `os.getenv`, so the grep does not see them; they belong in
+the `worker` list explicitly. `worker` and `cutover` keep `FERNET_KEY` (`init_fernet()` in the
+worker, historical Alembic data migrations on the cut-over path), and neither receives
+`JWT_SECRET_KEY` or `ADMIN_PASSWORD`.
 
 ### k3s and Helm
 
@@ -234,6 +275,9 @@ images.
 1. **Quiesce.** Stop the old API and worker and every external queue producer.
    A traffic/proxy stop is not a substitute — the old processes must actually
    terminate, or they keep writing jobs and cache values during the drop.
+   Let any running CSV import job finish or cancel it first: the raised import
+   bound leaves a job whose worker stops mid-run picked up again only after up
+   to ~24 h (see [CONFIGURATION.md § Operator settings](./CONFIGURATION.md#operator-settings-system_settings)).
 2. **Clear the queue.** Clear ARQ queue membership and job/in-progress/result/
    retry/abort state (the maintenance tool's `clear-queue` step). The same step
    then marks every non-permanent `PENDING`/`RUNNING` Task `FAILED` ("Cleared by
@@ -511,6 +555,85 @@ Nothing runs this command automatically: no installer step, no migration and no 
 — deleting and rebuilding indices unattended is not recoverable in place. The 1.0.1 release notes name
 it as the upgrade step for installations that want their older indices repaired.
 
+## Consistency Sweep
+
+`python -m app.maintenance check-consistency [--apply] [--json]` reports the leftovers a long-running
+installation accumulates, in eight categories: stored files without a parent row, record permissions of
+records that no longer exist, `objects_<uuid>` search indices without a schema, keygen sequences
+without a schema, Objects without a key, `object_files` rows whose blob is missing, orphaned
+translations, and the `index_outbox` backlog. `--apply` deletes findings of four kinds only — blobs,
+indices, record permissions and keygen sequences. Objects without a key, missing blobs, orphaned
+translations and the outbox backlog are **reported only** and never deleted by this verb.
+
+Run it as a dry run first — it writes nothing:
+
+```bash
+docker compose exec -T backend python -m app.maintenance check-consistency
+```
+
+```bash
+KUBECONFIG=$HOME/.kube/config kubectl -n indramesh exec deploy/indramesh-backend -- python -m app.maintenance check-consistency
+```
+
+The command must run inside the backend pod: the storage service's NetworkPolicy admits only the
+backend and worker pods to `storage:8001`, so a Kubernetes maintenance Job cannot reach the bucket and
+would report the two blob categories as unreadable.
+
+`--json` renders the same report as a JSON document (`docker compose exec -T backend python -m
+app.maintenance check-consistency --json`). Only when the report is understood, apply it — a deliberate
+second command, never the automatic follow-up of the dry run:
+
+```bash
+docker compose exec -T backend python -m app.maintenance check-consistency --apply
+```
+
+```bash
+KUBECONFIG=$HOME/.kube/config kubectl -n indramesh exec deploy/indramesh-backend -- python -m app.maintenance check-consistency --apply
+```
+
+Exit codes:
+
+| Code | Meaning |
+|---|---|
+| `0` | Clean: no applicable finding in a dry run, and nothing was refused or unreadable. |
+| `1` | A dry run found at least one applicable finding, or an applicable category was refused or unreadable. Report-only kinds never move the code. |
+| `2` | The run itself failed (e.g. an unparseable brake value); nothing was reported as clean. |
+
+Two ceilings and one age window brake every run. `CONSISTENCY_GRACE_HOURS` (default `24`) keeps a
+young blob or index out of the candidate list entirely. `CONSISTENCY_MAX_ORPHANS` (default `1000`)
+caps the absolute count one category may delete, and `CONSISTENCY_MAX_SHARE_PERCENT` (default `20`)
+refuses a category whose candidates exceed that share of its population. A breach refuses only the
+offending category — the others still run — and the escape hatch is raising the limit deliberately in
+the deployment configuration, not a command-line override. The three values are read per run, so a
+change takes effect without a restart (see [CONFIGURATION.md](./CONFIGURATION.md)).
+
+**The startup path deletes indices only, through the same brakes.** Before the scheduler starts, the
+worker runs the index category once — `run_consistency(..., only={"search_indices"}, apply=True)` — so
+the grace window, both ceilings and the shared-cluster refusal are the same ones the daily job uses,
+and no other category is inventoried or deleted there. A start that finds the cluster unreachable, a
+brake firing or an index deletion failing logs the rendered report as a warning and the worker
+continues: the start never fails, and it deletes nothing the brakes hold. The verb itself is never
+invoked at startup and its other seven categories never run there.
+
+The only automatic run that applies **blobs** is the worker's internal job
+`system_consistency_sweep`, which inventories all eight categories and applies blobs and indices only —
+the two kinds the grace period protects — through the same brake as `--apply`. Its interval is
+`CONSISTENCY_SWEEP_INTERVAL_HOURS` (default `24`), read when the scheduler leader registers the job, so
+changing it needs a worker restart. The first run is one full interval after **each** leadership
+acquisition: a leader restarted more often than the interval never runs it, and the verb is run by hand
+there. The job runs only in the scheduler leader; a takeover restarts its interval, so a leader change
+never replays a sweep.
+
+IndraMesh supports N worker processes: exactly one of them — the scheduler leader, chosen through a PostgreSQL session advisory lock — runs the APScheduler jobs, and another one takes over within about ten seconds after the leader process exits or its database connection breaks. Compose scales with `docker compose up -d --scale worker=<n>`, Helm with `apps.worker.replicas`; the recommended maximum is 1 on an 8 GB host such as a Raspberry Pi 5, 2 on a 16 GB host and 4 on a 32 GB host, and every additional worker raises PostgreSQL load by one connection pool (see the connection budget in `docs/OPERATIONS.md`).
+
+Host tuning and the generated overlay are described in `docs/OPERATIONS.md`.
+
+Index names carry no prefix. Two databases must never share one OpenSearch cluster, or one
+installation's sweep would see and delete the other's indices as orphaned.
+
+From release 1.0.2 on, the release check runs this verb once for real on Compose and on k3s; a dry run
+with `--json` on a healthy installation must exit `0`.
+
 ## Fernet Key Rotation
 
 `python -m app.maintenance rotate-fernet-key [--check]` finishes a `FERNET_KEY` rotation: it
@@ -630,6 +753,11 @@ is no image to pull. Read the release notes first — they name any additional s
 Day-to-day operator procedures — backup and restore, the short upgrade checklist, and the
 production-hardening checklist — are collected in [OPERATIONS.md](./OPERATIONS.md).
 
+Either path restarts the worker, so let a running CSV import job finish or cancel it before you
+start: the raised import bound leaves a job whose worker is stopped mid-run picked up again only
+after up to ~24 h
+(see [CONFIGURATION.md § Operator settings](./CONFIGURATION.md#operator-settings-system_settings)).
+
 ### Docker Compose
 
 1. Back up the database, the `storage_data` volume and `.env` (see
@@ -644,19 +772,21 @@ production-hardening checklist — are collected in [OPERATIONS.md](./OPERATIONS
    ```
 
 3. Re-run the installer. On an existing installation it overwrites nothing in `.env` and fills only
-   values that are empty or still hold the `CHANGE_ME` placeholder. A variable the new release
-   **renamed or added** is *absent* from the old file rather than empty, and the fill cannot create
-   it: the installer stops with the offending key named — for example
-   `VALKEY_PASSWORD is missing or empty in .env after the fill … set it manually and rerun`. Set the
-   named key in `.env` by hand — keeping every existing value, because `JWT_SECRET_KEY` and
-   `FERNET_KEY` must survive or the values already encrypted in the database become unreadable — and
-   run the installer again.
+   values that are empty or still hold the `CHANGE_ME` placeholder. It also closes the gap an older
+   `.env` has against a newer template, and it distinguishes the two cases:
 
-   The application-identity keys are the exception: the installer appends the missing `DB_APP_USER`
-   and `DB_APP_PASSWORD` lines itself and generates the password, so this upgrade needs no hand edit
-   for them. `DB_USER`/`DB_PASSWORD` stay untouched. It rebuilds every locally built image
-   (including the database and search images), recreates the changed services and waits until the
-   backend and nginx answer:
+   - A **settings-only** key the release added — an active, literal default in `.env.example` such
+     as `VALKEY_MAX_CONNECTIONS=50` — is appended verbatim and listed by name. Nothing to do.
+   - A **secret** it renamed or added cannot be invented: the installer stops with the offending
+     key named — for example `VALKEY_PASSWORD is missing or empty in .env after the fill … set it
+     manually and rerun`. Set it in `.env` by hand — keeping every existing value, because
+     `JWT_SECRET_KEY` and `FERNET_KEY` must survive or the values already encrypted in the database
+     become unreadable — and run the installer again. The application-identity keys are the
+     exception: the installer appends a missing `DB_APP_USER`/`DB_APP_PASSWORD` and generates the
+     password, as it does for `GRAFANA_ADMIN_PASSWORD`. `DB_USER`/`DB_PASSWORD` stay untouched.
+
+   It rebuilds every locally built image (including the database and search images), recreates the
+   changed services and waits until the backend and nginx answer:
 
    ```bash
    ./install_indramesh_docker.sh
@@ -669,6 +799,13 @@ production-hardening checklist — are collected in [OPERATIONS.md](./OPERATIONS
    `backend` and `frontend` at runtime, so no manual restart or reload is needed after the rebuild: a
    recreated container is picked up within about ten seconds, and a 502 during that window clears by
    itself.
+
+   Two existing-install repairs the installer performs for this release: it re-applies the ownership
+   of an existing `alloy_data` volume (the log collector runs as uid 473 now, and a volume written
+   by the earlier root process otherwise makes it restart forever on
+   `positions.yml: permission denied`), and it appends `GRAFANA_ADMIN_PASSWORD` to an existing
+   `.env` (the `observability` Grafana refuses to start without it). Skipping the installer leaves
+   the application stack healthy but log collection down and Grafana unavailable.
 4. Log in and check that the application works. If a release note says the search
    index changed, run the full reindex (`POST /api/v1/search/reindex/all`, or the reindex task in
    the UI).
@@ -695,6 +832,85 @@ production-hardening checklist — are collected in [OPERATIONS.md](./OPERATIONS
    `python -m app.db.roles` (the application role, its grants and the keygen functions), and the
    post-upgrade Job runs the plugin migrations.
 4. Check the rollout with `KUBECONFIG=$HOME/.kube/config kubectl get pods -n indramesh` and log in.
+
+### OpenSearch demo users (upgrade residual)
+
+Both install paths run `python -m app.maintenance remove-opensearch-demo-users` on every start (Compose:
+`backend/start.sh`; Kubernetes: a `post-install,post-upgrade` Job). The command deletes the five demo
+users that shipped with releases up to 1.0.1 (`readall`, `kibanaro`, `anomalyadmin`, `logstash`,
+`snapshotrestore`) through the Security API. A 404 counts as success, so repeated runs are harmless,
+and a failure of the cleanup never stops the API from starting. A fresh install needs none of this:
+the current OpenSearch wrapper image ships an admin-only user file, so the demo users are never
+created.
+
+The two paths differ in how they report a failure. Compose logs the failure and starts the API
+anyway. In Kubernetes the hook runs after every workload was applied, so the running API is never
+affected either — but a cleanup that cannot finish exits non-zero and fails the `helm upgrade` command
+itself, which is the release-level signal that the known-password users may still exist. The hook
+carries its own budget for that (`opensearch.demoUserCleanup` in the chart values: a 1200 s
+`activeDeadlineSeconds` and a 60-attempt OpenSearch wait), sized to the verb's retry budget rather
+than the migration Job's 300 s. Helm's `--timeout` bounds *each individual operation* — this hook Job
+included — so the two budgets must agree: both bundled paths default `HELM_UPGRADE_TIMEOUT` to `25m`
+(1500 s), which keeps the hook's 1200 s deadline reachable (Helm's wait timer starts before the Job's
+own clock). An operator who lowers `HELM_UPGRADE_TIMEOUT` below that deadline, or raises
+`opensearch.demoUserCleanup.activeDeadlineSeconds` above it, makes Helm abort the hook first: the
+release then fails with a Helm timeout instead of the hook's own failure.
+
+The deletion is **opt-in**. `OPENSEARCH_DEMO_CLEANUP=enabled` is set only by the two bundled paths
+(Compose's `backend` service and the Helm hook Job); every other value, an empty one included, skips
+it and logs one `skipped` line at exit `0`. This is the guard against the wrong target: nothing about
+`OPENSEARCH_URL` proves the cluster is the bundled one, so an install that points it at a managed or
+shared OpenSearch must set `OPENSEARCH_DEMO_CLEANUP=disabled` (or leave it unset under Kubernetes) —
+users named `logstash` or `readall` on such a cluster are real users, and the verb would delete them.
+
+The sixth user, `kibanaserver`, is `reserved: true` in the demo security configuration. Every
+mutating Security-API call on it answers
+`403 Resource 'kibanaserver' is reserved.`, and `securityadmin.sh` cannot be used either because it
+speaks TLS on `:9200` while this stack runs `plugins.security.ssl.http.enabled=false`. It therefore
+survives on an installation that was upgraded from 1.0.1 with its `opensearch_data` volume (Compose)
+or claim (Kubernetes) intact.
+
+**How to tell whether it applies.** The command prints one report line per run and, when the reserved
+user still authenticates with its demo password, an additional line:
+
+```text
+WARNING: kibanaserver still answer with the demo password and cannot be removed through the API (reserved). One-time fix: remove the opensearch_data volume (k3s: the PVC) and reindex.
+```
+
+The command exits `0` in that case — the cleanup itself worked; only the exposure needs the reset
+below. No warning means the installation is clean. Its only cluster-wide role is the `kibana_server`
+role (cluster monitoring plus the `.kibana*`/`.opensearch_dashboards*` indices), and this stack runs
+no dashboards.
+
+**One-time reset — Docker Compose.** The reset removes no data: OpenSearch holds derived state only.
+Everything in it is rebuilt from PostgreSQL, so the search index is empty until the reindex below has
+run, and no reindex-on-start exists.
+
+```bash
+docker compose stop backend worker opensearch
+docker volume rm indramesh_opensearch_data   # <compose-project>_opensearch_data for a non-default project name
+docker compose up -d
+```
+
+Then trigger the full reindex with an admin session token:
+
+```bash
+curl -fsS -X POST http://127.0.0.1:8000/api/v1/search/reindex/all \
+  -H "Authorization: Bearer <admin access token>"
+```
+
+**One-time reset — k3s.**
+
+```bash
+KUBECONFIG=$HOME/.kube/config kubectl scale statefulset opensearch -n indramesh --replicas=0
+KUBECONFIG=$HOME/.kube/config kubectl get pvc -n indramesh            # confirm the claim name, data-opensearch-0
+KUBECONFIG=$HOME/.kube/config kubectl delete pvc data-opensearch-0 -n indramesh
+KUBECONFIG=$HOME/.kube/config kubectl scale statefulset opensearch -n indramesh --replicas=1
+```
+
+After the pod is ready again, run the same `POST /api/v1/search/reindex/all` call against the
+cluster's backend Service (for example through `kubectl port-forward`), or start the reindex task in
+the UI.
 
 ### Verifying the application role
 

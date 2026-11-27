@@ -18,9 +18,11 @@ The registry is resolved fresh per request (never a cached reference), and a
 currently loaded".
 """
 
+import gzip
 import hashlib
 import logging
 import tomllib
+from collections import OrderedDict
 from pathlib import Path
 from typing import List, Literal
 
@@ -74,6 +76,99 @@ MIME_ALLOWLIST: dict[str, str] = {
     ".woff2": "font/woff2",
     ".ttf": "font/ttf",
 }
+
+# D-12: the representations worth compressing. Images and fonts carry their own
+# compression, so a gzip wrapper only costs CPU and bytes there.
+COMPRESSIBLE_MEDIA_TYPES: frozenset[str] = frozenset({
+    "text/javascript",
+    "text/css",
+    "application/json",
+    "image/svg+xml",
+})
+
+# D-12: the in-process asset cache. Keyed by (resolved path, mtime_ns, size) so a
+# plugin update changes the key by itself — no registry hook purges it — and a
+# rewrite in the same second is still seen through the size or mtime_ns part.
+# Bounded: the oldest entry is evicted first, so a long-lived process cannot grow
+# without limit from a plugin churn.
+ASSET_CACHE_MAX_ENTRIES = 64
+_ASSET_CACHE: "OrderedDict[tuple[str, int, int], dict]" = OrderedDict()
+
+
+def _accepts_gzip(accept_encoding: str | None) -> bool:
+    """True when the caller advertises ``gzip`` with a non-zero quality.
+
+    An explicit ``gzip;q=0`` beats a wildcard, which is what RFC 9110's
+    quality rules require; anything unparseable counts as advertised.
+    """
+    if not accept_encoding:
+        return False
+    explicit: float | None = None
+    wildcard: float | None = None
+    for candidate in accept_encoding.split(","):
+        token, _, parameters = candidate.strip().partition(";")
+        token = token.strip().lower()
+        if token not in ("gzip", "*"):
+            continue
+        quality = 1.0
+        for parameter in parameters.split(";"):
+            name, _, value = parameter.strip().partition("=")
+            if name.strip().lower() == "q":
+                try:
+                    quality = float(value.strip())
+                except ValueError:
+                    quality = 1.0
+        if token == "gzip":
+            explicit = quality
+        else:
+            wildcard = quality
+    if explicit is not None:
+        return explicit > 0
+    if wildcard is not None:
+        return wildcard > 0
+    return False
+
+
+def _load_cached_asset(candidate: Path, media_type: str) -> dict:
+    """Return the cached representation of one asset version, reading at most once.
+
+    The key is ``(resolved path, st_mtime_ns, st_size)``, i.e. the resolver's own
+    answer plus the facts that change on a plugin update, never the raw request
+    path. A hit costs one ``stat``; a miss reads the bytes once and hashes them
+    once. The function is synchronous and contains no ``await``, so two requests
+    cannot interleave between the lookup and the insert — the worst case is two
+    identical reads, and the last write wins with the same bytes. The gzip
+    variant is prepared on first use and carries its own validator: the two byte
+    streams must never share one.
+    """
+    stat = candidate.stat()
+    cache_key = (str(candidate), stat.st_mtime_ns, stat.st_size)
+    entry = _ASSET_CACHE.get(cache_key)
+    if entry is not None:
+        _ASSET_CACHE.move_to_end(cache_key)
+        return entry
+
+    body = candidate.read_bytes()
+    entry = {
+        "body": body,
+        "gzip": None,
+        "etag": f'"sha256:{hashlib.sha256(body).hexdigest()[:32]}"',
+        "gzip_etag": None,
+        "media_type": media_type,
+    }
+    _ASSET_CACHE[cache_key] = entry
+    while len(_ASSET_CACHE) > ASSET_CACHE_MAX_ENTRIES:
+        _ASSET_CACHE.popitem(last=False)
+    return entry
+
+
+def _gzip_representation(entry: dict) -> tuple[bytes, str]:
+    """Prepare (once) and return the gzip body plus its own strong ETag."""
+    if entry["gzip"] is None:
+        compressed = gzip.compress(entry["body"], 6)
+        entry["gzip"] = compressed
+        entry["gzip_etag"] = f'"sha256:{hashlib.sha256(compressed).hexdigest()[:32]}"'
+    return entry["gzip"], entry["gzip_etag"]
 
 
 class PluginStateUpdate(BaseModel):
@@ -341,24 +436,38 @@ async def get_plugin_asset_route(
     runtime capability ``plugin-runtime:use``: only an authenticated caller who
     may USE plugins receives bundle bytes, while ``plugins:read``/``manage``
     stay the separate admin surface. Authorization runs BEFORE
-    ``resolve_plugin_asset()``, so an unauthorized caller never triggers path
-    resolution (T-289-08-03); containment, the MIME allowlist, the content-digest
-    ``ETag`` (with a matching ``If-None-Match`` answered ``304 Not Modified``)
-    and ``nosniff`` remain. The bundle URL is not user-specific: CR-03 requires
-    per-request authorization for delivery, not just cache population. Both
-    responses are private and non-storable, with ``Vary: Authorization`` recording
-    their credential dependence. Clients that still send a validator are
-    re-authorized before the handler can return 304.
+    ``resolve_plugin_asset()`` and before any cache lookup or byte, so an
+    unauthorized caller never triggers path resolution (T-289-08-03, CR-03).
+
+    D-12/D-13: the asset's bytes and hashes are cached in-process per
+    ``(resolved path, mtime_ns, size)``, so a page load re-reads nothing; the
+    response is ``private, max-age=0, must-revalidate`` with a strong
+    per-representation ``ETag`` — a matching ``If-None-Match`` is answered
+    bodylessly (304) with the same headers, after the permission dependency has
+    run again. ``Vary: Authorization, Accept-Encoding`` records both
+    dependencies; ``nosniff`` stays. Both the identity and the gzip variant are
+    keyed by their own bytes, and neither shares a validator with the other.
     """
     candidate, media_type = resolve_plugin_asset(get_plugins_dir(), name, path)
-    body = candidate.read_bytes()
-    etag = 'W/"sha256:' + hashlib.sha256(body).hexdigest()[:32] + '"'
+    entry = _load_cached_asset(candidate, media_type)
+
+    gzip_ok = (
+        media_type in COMPRESSIBLE_MEDIA_TYPES
+        and _accepts_gzip(request.headers.get("accept-encoding"))
+    )
+    if gzip_ok:
+        body, etag = _gzip_representation(entry)
+    else:
+        body, etag = entry["body"], entry["etag"]
+
     headers = {
-        "Cache-Control": "private, no-store",
-        "Vary": "Authorization",
+        "Cache-Control": "private, max-age=0, must-revalidate",
+        "Vary": "Authorization, Accept-Encoding",
         "ETag": etag,
         "X-Content-Type-Options": "nosniff",
     }
+    if gzip_ok:
+        headers["Content-Encoding"] = "gzip"
     if _etag_matches(request.headers.get("if-none-match"), etag):
         return Response(status_code=304, headers=headers)
     return Response(content=body, media_type=media_type, headers=headers)

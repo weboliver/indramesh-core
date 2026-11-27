@@ -40,6 +40,9 @@ die() {  # die <step> <message> — hard failure with a named step
 
 step() {  # step <label>
   restore_terminal
+  # The last announced phase, read by the installers' ERR trap so an unguarded
+  # failure names WHERE it happened instead of exiting silently.
+  INSTALLER_STEP="$1"
   echo "== $1"
 }
 

@@ -56,4 +56,11 @@ class ObjectTypeAttribute(Base):
     attribute_type: Mapped["AttributeType"] = relationship("AttributeType")
     referenced_object_type: Mapped["ObjectType"] = relationship("ObjectType", foreign_keys=[referenced_object_type_id])
     reference_type: Mapped["ReferenceType"] = relationship("ReferenceType", foreign_keys=[reference_type_id])
-    values: Mapped[list["ObjectValue"]] = relationship("ObjectValue", back_populates="object_type_attribute", cascade="all, delete-orphan")
+    # passive_deletes=True: object_values.object_type_attribute_id is ON DELETE
+    # CASCADE. A surviving descendant's values under an attribute that dies with
+    # a deleted ObjectType are removed by the DB, not by loading them first
+    # (NEW-A, 331.2-11).
+    values: Mapped[list["ObjectValue"]] = relationship(
+        "ObjectValue", back_populates="object_type_attribute",
+        cascade="all, delete-orphan", passive_deletes=True,
+    )

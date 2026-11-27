@@ -28,3 +28,17 @@ class StatusCategory(Enum):
     ACTIVE = "ACTIVE"
     PENDING = "PENDING"
     INACTIVE = "INACTIVE"
+
+
+@strawberry.enum
+class SortDirection(Enum):
+    """Direction of one internal-GraphQL sort key (QRY-02).
+
+    Upper case, like every other enum in this module, so the generated SDL
+    sits next to the existing enums without a casing exception. The resolver
+    lower-cases ``.value`` before handing it to ``resolve_sort``, which is the
+    same ``asc``/``desc`` spelling REST uses.
+    """
+
+    ASC = "ASC"
+    DESC = "DESC"

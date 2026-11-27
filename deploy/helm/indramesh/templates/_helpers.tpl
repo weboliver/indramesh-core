@@ -62,6 +62,12 @@ initial-password artifact (D-12). Docker Compose sets the same variable to
 # production keeps the current k8s deployment unchanged).
 - name: ENVIRONMENT
   value: {{ .Values.apps.environment | default "production" | quote }}
+# SEC-HARD-05 (D-03/D-04): the refresh cookie's Secure policy sits next to the
+# ENVIRONMENT signal it derives from — an unset value means `always` under
+# production, `auto` otherwise. Both backend and worker include this helper;
+# the worker sets no cookie, so the value is inert there — one helper, not a fork.
+- name: COOKIE_SECURE
+  value: {{ .Values.apps.backend.cookieSecure | default "always" | quote }}
 # Phase 305 (LOGX-01): the k8s namespace the log-explorer plugin uses as its
 # fixed query scope (`namespace="..."`). Downward API so the value is always
 # the pod's actual namespace — never a hardcode — and equals the Alloy-emitted
@@ -105,4 +111,29 @@ TaskLogConfig; a private values file may override apps.taskLog.{maxLines,retenti
   value: {{ .Values.apps.taskLog.maxLines | default 10000 | quote }}
 - name: TASK_LOG_RETENTION_DAYS
   value: {{ .Values.apps.taskLog.retentionDays | default 30 | quote }}
+{{- end -}}
+
+{{- /*
+Phase 330 (CONS-02/CONS-03): the consistency sweep's three brakes and its
+interval, for both the backend (the operator's `check-consistency` run reads
+them per run) and the worker (the daily job applies blobs and indices through
+the same brake). The values mirror the code defaults in ConsistencyConfig; a
+private values file may override apps.consistency.{graceHours,maxOrphans,
+maxSharePercent,sweepIntervalHours}. Only the worker uses the interval, which is
+read once at job registration.
+
+No `default` filter: Sprig treats `0` as empty, so `graceHours: 0` — the
+documented "no age brake" mode — would render as 24. Every key already has its
+chart default in values.yaml, so the template renders exactly what the values
+file says.
+*/ -}}
+{{- define "indramesh.consistencyEnv" -}}
+- name: CONSISTENCY_GRACE_HOURS
+  value: {{ .Values.apps.consistency.graceHours | quote }}
+- name: CONSISTENCY_MAX_ORPHANS
+  value: {{ .Values.apps.consistency.maxOrphans | quote }}
+- name: CONSISTENCY_MAX_SHARE_PERCENT
+  value: {{ .Values.apps.consistency.maxSharePercent | quote }}
+- name: CONSISTENCY_SWEEP_INTERVAL_HOURS
+  value: {{ .Values.apps.consistency.sweepIntervalHours | quote }}
 {{- end -}}

@@ -9,6 +9,9 @@ class StorageClient(Protocol):
     async def store(self, bucket: str, key: str, chunks) -> int: ...
     async def fetch(self, bucket: str, key: str) -> AsyncIterator[bytes]: ...
     async def delete(self, bucket: str, key: str) -> None: ...
+    async def list_page(
+        self, bucket: str, *, after: str | None = None, limit: int = 1000
+    ) -> dict: ...
 
 
 class RestStorageClient:
@@ -44,6 +47,21 @@ class RestStorageClient:
         # 404 = already gone (storage service unlinks immediately; idempotent caller).
         if response.status_code not in (204, 404):
             response.raise_for_status()
+
+    async def list_page(
+        self, bucket: str, *, after: str | None = None, limit: int = 1000
+    ) -> dict:
+        """One page of the read-only bucket listing.
+
+        A plain coroutine rather than an async iterator of keys: the body has to
+        carry ``bucket_exists``, which an iterator cannot express.
+        """
+        params: dict = {"limit": limit}
+        if after is not None:
+            params["after"] = after
+        response = await self._client.get(f"/buckets/{bucket}/keys", params=params)
+        response.raise_for_status()
+        return response.json()
 
     async def close(self) -> None:
         await self._client.aclose()

@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.user import User, UserProfile
 from app.schemas.crud import ProfileUpdate, PasswordChange
-from app.services.auth_service import verify_password, get_password_hash
+from app.services.auth_service import verify_password_async, get_password_hash_async
 from app.services.translation_service import _resolve_language
 
 
@@ -61,11 +61,11 @@ async def change_password(
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
-    if not verify_password(password_change.current_password, user.password_hash):
+    if not await verify_password_async(password_change.current_password, user.password_hash):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Current password is incorrect",
         )
 
-    user.password_hash = get_password_hash(password_change.new_password)
+    user.password_hash = await get_password_hash_async(password_change.new_password)
     await db.commit()

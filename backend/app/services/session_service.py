@@ -23,6 +23,8 @@ helpers: ``auth_service`` imports this module at module level (so ``login()``
 can mint a session id), and a top-level import back would be a cycle.
 """
 
+import logging
+import os
 import time
 import uuid
 from dataclasses import dataclass
@@ -37,6 +39,14 @@ REFRESH_IDLE_SECONDS = 8 * 60 * 60
 REFRESH_ABSOLUTE_SECONDS = 30 * 24 * 60 * 60
 REFRESH_ALGORITHM = "HS256"
 REFRESH_COOKIE_SAMESITE = "strict"
+# SEC-HARD-05 (D-03): the configured ``Secure`` policy for the refresh cookie.
+# ``auto`` follows the request scheme (the historical behaviour the E2E suite
+# needs over ``http://backend:8000``), ``always`` forces the flag and ``never``
+# is the explicit opt-out. Never infer a fourth state: an unrecognised value is
+# treated as unset, so it can only fall back to the environment default.
+COOKIE_SECURE_MODES = ("auto", "always", "never")
+
+logger = logging.getLogger(__name__)
 
 _REQUIRED_CLAIMS = ("sub", "sid", "token_version", "abs", "exp", "jti", "typ")
 
@@ -136,13 +146,51 @@ def decode_refresh_token(token: str) -> RefreshClaims:
     )
 
 
-def cookie_is_secure(request: Request) -> bool:
-    """``Secure`` must follow the request scheme, never a constant.
+def cookie_secure_mode() -> str:
+    """Resolve the configured ``Secure`` policy for the refresh cookie.
 
-    The E2E suite calls ``http://backend:8000`` directly (frontend/e2e/
-    auth.spec.js), so an unconditional ``Secure`` would drop the cookie on that
-    path while a plaintext deployment would ship it in the clear.
+    Read from the process environment at call time, never at import: a test
+    monkeypatches it, and an operator changes it by recreating the container.
+    ``ENVIRONMENT`` is read from the environment for the same reason —
+    ``app.config.settings`` is bound at import and would never see either change.
+
+    Unset **or empty** means "derive": ``always`` under
+    ``ENVIRONMENT=production`` (SEC-HARD-05/D-04: a production proxy that is not
+    recognised as trusted must not be able to drop ``Secure``), otherwise
+    ``auto``. An unrecognised value is logged and treated as unset — it can
+    never weaken the flag to ``never``.
     """
+    raw = os.environ.get("COOKIE_SECURE", "")
+    mode = raw.strip().lower()
+    if mode in COOKIE_SECURE_MODES:
+        return mode
+    if raw.strip():
+        logger.warning(
+            "COOKIE_SECURE=%r is not one of %s; using the environment default",
+            raw,
+            ", ".join(COOKIE_SECURE_MODES),
+        )
+    if os.environ.get("ENVIRONMENT", "").strip().lower() == "production":
+        return "always"
+    return "auto"
+
+
+def cookie_is_secure(request: Request) -> bool:
+    """The refresh cookie's ``Secure`` flag, resolved from the configured policy.
+
+    ``auto`` follows the request scheme because the E2E suite calls
+    ``http://backend:8000`` directly (frontend/e2e/auth.spec.js): an
+    unconditional ``Secure`` would drop the cookie on that path while a
+    plaintext deployment would ship it in the clear. ``always`` is the
+    production default, so a proxy that is not recognised as trusted can no
+    longer send the cookie without ``Secure``; ``never`` is the explicit
+    operator opt-out.
+    """
+    mode = cookie_secure_mode()
+    if mode == "always":
+        return True
+    if mode == "never":
+        return False
     return request.url.scheme == "https"
 
 
@@ -175,6 +223,7 @@ def set_refresh_cookie(
 
 def clear_refresh_cookie(response: Response) -> None:
     """Expire the refresh credential (same name/path, ``Max-Age=0``)."""
+    # A deletion cookie needs no ``Secure`` to clear the value; only the write path applies the policy.
     response.delete_cookie(
         key=SESSION_COOKIE_NAME,
         path=SESSION_COOKIE_PATH,

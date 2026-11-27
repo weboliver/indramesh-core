@@ -109,6 +109,10 @@ Plugins are separate deployable artifacts, not part of `npm run build` for the h
 
 Both shipped manifests set `requires_worker_update=true`. Check the Plugins management view's worker diagnostics: `worker_loaded_version` must match the active plugin `version`. The task catalog marks plugin task types unavailable when they differ. Updating the backend alone does not update the worker's loaded implementation. The example plugin is inactive by default; enable it through plugin management if needed for development.
 
+## UI translation export and `frontend/locales`
+
+The UI translation export writes into `frontend/locales`, bind-mounted into the backend at `/workspace/frontend-locales`, and it writes as the image's `appuser` — so the directory's group must be the gid that process runs with. That gid is appuser's **primary** gid, fixed at image build time by the `APP_GID` build argument (`${LOCAL_GID:-1001}` in `docker-compose.yml`). A fresh install records the invoking user's `LOCAL_GID` in `.env` and prepares the directory once (group-write on, world-write off); the backend entrypoint changes no permission and only warns on stderr when the mount is not writable. An existing checkout gets the same one-time preparation by running the installer again, and an existing `.env` that predates `LOCAL_GID` must name the gid its image was actually built with before a rebuild — otherwise the export fails with a permission error and the entrypoint's warning is the pointer back to this section. A directory entry that an earlier container UID created stays owned (and possibly world-writable) by that UID, and a non-root host user cannot chmod it: repair those once as root, e.g. `docker run --rm -v "$PWD/frontend/locales:/l" alpine:3 sh -c 'chown -R "$(id -u):$(id -g)" /l && chmod -R g+rwX /l && chmod -R o-w /l'`, which restores host ownership and the group-only write bit.
+
 ## Code Style
 
 - **ESLint:** `frontend/eslint.config.js` is an ESLint flat configuration. Run `npm run lint` from `frontend/`; warnings fail the command. It checks application JavaScript/JSX plus the Vite and Playwright configuration files.

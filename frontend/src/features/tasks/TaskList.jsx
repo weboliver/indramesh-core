@@ -60,7 +60,7 @@ function taskStatusLabel(t, status) {
 // sync name that is no longer a Core type) is an authoritative raw diagnostic.
 // Any value outside these sets is rendered as a literal React text node (never
 // a guessed label, i18n lookup, or markup).
-const CORE_TASK_TYPES = new Set(['IMPORT', 'EXPORT', 'REINDEX'])
+const CORE_TASK_TYPES = new Set(['IMPORT', 'EXPORT', 'REINDEX', 'DELETE'])
 const CORE_STEPS = new Set([
   'SCHEMA', 'METADATA', 'STATUSES', 'OBJECTTYPES', 'ATTRIBUTES', 'OBJECTS', 'VALUES', 'REFERENCES', 'POSTPROCESSING',
 ])
@@ -70,6 +70,7 @@ function taskTypeLabel(t, taskType) {
     case 'IMPORT': return t('tasks.type.import', 'IMPORT')
     case 'EXPORT': return t('tasks.type.export', 'EXPORT')
     case 'REINDEX': return t('tasks.type.reindex', 'REINDEX')
+    case 'DELETE': return t('tasks.type.delete', 'DELETE')
     default: return taskType
   }
 }

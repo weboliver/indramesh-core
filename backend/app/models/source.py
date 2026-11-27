@@ -38,6 +38,13 @@ class Source(Base):
         DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None), onupdate=lambda: datetime.now(timezone.utc).replace(tzinfo=None)
     )
 
+    # No passive_deletes here: the source delete must load its schemas and their
+    # ObjectTypes, because a type in ANOTHER schema/source can have its
+    # parent_id pointing into this source. ObjectType.children then nullifies
+    # that pointer; a DB-level cascade would delete the foreign type instead
+    # (object_types.parent_id is ON DELETE CASCADE). The Objects are removed
+    # set-based before this relationship is consulted (NEW-A, 331.2-11), so what
+    # stays loaded here is bounded by the number of types, not by the data.
     schemas: Mapped[list["Schema"]] = relationship("Schema", back_populates="source", cascade="all, delete-orphan")
     service_accounts: Mapped[list["ServiceAccount"]] = relationship(
         "ServiceAccount", back_populates="source", cascade="all, delete-orphan"

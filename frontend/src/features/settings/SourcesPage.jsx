@@ -1,5 +1,5 @@
-import { useState, useCallback, useMemo } from 'react'
-import { Link, useSearchParams } from 'react-router-dom'
+import { useState, useCallback, useEffect, useMemo } from 'react'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { useSources, useDeleteSource } from '../../shared/hooks/use-sources'
 import { useFormatDate } from '../../shared/hooks/use-format-date'
 import { Button } from '../../shared/components/Button'
@@ -19,7 +19,17 @@ import Layers from 'lucide-react/dist/esm/icons/layers'
 import Shield from 'lucide-react/dist/esm/icons/shield'
 import { useTranslation } from 'react-i18next'
 import { confirmDialog } from '../../shared/components/ConfirmDialog'
+import { showToast } from '../../shared/components/Toast'
 import { interpolateDefault } from '../../shared/lib/i18n-defaults'
+import {
+  containerDeleteFailureMessage,
+  containerDeleteWatchable,
+  fetchContainerObjectCount,
+  serverErrorText,
+  useActiveContainerDeletes,
+  useContainerDeleteWatcher,
+  useForeignContainerDeletePoll,
+} from '../../shared/hooks/use-container-delete'
 import {
   usePluginConnectorEditors,
   usePluginText,
@@ -73,6 +83,40 @@ export default function SourcesPage() {
   const [actionLoading, setActionLoading] = useState(null)
   const [permSourceId, setPermSourceId] = useState(null)
   const deleteSource = useDeleteSource()
+  const navigate = useNavigate()
+
+  // 331.2-13: a source under deletion comes from the task list, so the state
+  // survives a reload; its row shows it instead of the delete button and the
+  // list refreshes when the task ends.
+  const { data: activeDeletes } = useActiveContainerDeletes(
+    'source',
+    sources.map((source) => source.id)
+  )
+  const [pendingDelete, setPendingDelete] = useState(null)
+  // 331.2-16 (WR-05): a delete somebody else admitted is not readable, so it
+  // cannot be watched. The source list is refreshed until the row is gone.
+  const [foreignDeleteId, setForeignDeleteId] = useState(null)
+  useForeignContainerDeletePoll([['sources']], !!foreignDeleteId)
+  useEffect(() => {
+    if (foreignDeleteId && !sources.some((source) => source.id === foreignDeleteId)) {
+      setForeignDeleteId(null)
+    }
+  }, [sources, foreignDeleteId])
+  useContainerDeleteWatcher(pendingDelete?.taskId, {
+    invalidateKeys: [['sources']],
+    onFinished: (task) => {
+      const name = pendingDelete?.name
+      setPendingDelete(null)
+      if (task.current_status === 'SUCCESS' || task.current_status === 'PARTIAL_SUCCESS') {
+        showToast(interpolateDefault(t('toasts.sources.deleted', 'Source "{{name}}" deleted.'), { name }), { type: 'success' })
+        return
+      }
+      showToast(
+        containerDeleteFailureMessage(task, t('toasts.sources.delete_failed', 'Failed to delete source.')),
+        { type: 'error' }
+      )
+    },
+  })
 
   const setQ = useCallback((value, { replace = false } = {}) => {
     setSearchParams(prev => {
@@ -104,13 +148,47 @@ export default function SourcesPage() {
     })
   }
 
-  const handleDelete = async (sourceId) => {
-     if (!(await confirmDialog({ message: t('settings.sources.confirm_delete', 'Delete this source? This action cannot be undone.'), danger: true }))) return
-    setActionLoading(sourceId)
+  const handleDelete = async (source) => {
+    let objectCount = null
     try {
-      await deleteSource.mutateAsync(sourceId)
+      objectCount = await fetchContainerObjectCount('source', source.id)
     } catch {
-      // Error handled by axios interceptor
+      objectCount = null
+    }
+    const message = objectCount === null
+      ? interpolateDefault(t('common.confirm_delete_named', 'Delete "{{name}}"? This cannot be undone.'), { name: source.name })
+      : interpolateDefault(
+        t('settings.sources.confirm_delete', 'Delete source "{{name}}"? Objects to remove: {{count}}. This action cannot be undone.'),
+        { name: source.name, count: objectCount }
+      )
+    if (!(await confirmDialog({ message, danger: true }))) return
+    setActionLoading(source.id)
+    try {
+      const task = await deleteSource.mutateAsync(source.id)
+      if (!containerDeleteWatchable(task)) {
+        // Somebody else's delete of this source is running; this caller cannot
+        // read its task. The list refreshes until the row disappears.
+        setForeignDeleteId(source.id)
+        showToast(
+          t('common.delete_already_running', 'A delete of this container is already running — the list refreshes when it finishes.'),
+          { type: 'error', duration: 8000 }
+        )
+        return
+      }
+      setPendingDelete({ taskId: task.task_id, name: source.name })
+      showToast(t('common.delete_started', 'Deletion started — the task runs in the background.'), {
+        type: 'success',
+        duration: 8000,
+        action: {
+          label: t('common.view_task', 'View task'),
+          onClick: () => navigate(`/tasks/${task.task_id}`),
+        },
+      })
+    } catch (err) {
+      showToast(
+        serverErrorText(err, t('toasts.sources.delete_failed', 'Failed to delete source.')),
+        { type: 'error' }
+      )
     } finally {
       setActionLoading(null)
     }
@@ -241,15 +319,21 @@ export default function SourcesPage() {
                         >
                            {t('common.edit', 'Edit')}
                         </Button>
-                        <Button
-                          type="button"
-                          variant="destructive"
-                          size="sm"
-                          onClick={() => handleDelete(source.id)}
-                          disabled={actionLoading === source.id}
-                        >
-                           {t('common.delete', 'Delete')}
-                        </Button>
+                        {activeDeletes?.[source.id] ? (
+                          <span className="text-xs text-muted-foreground" data-testid="source-deleting">
+                            {t('common.deleting', 'Deleting…')}
+                          </span>
+                        ) : (
+                          <Button
+                            type="button"
+                            variant="destructive"
+                            size="sm"
+                            onClick={() => handleDelete(source)}
+                            disabled={actionLoading === source.id}
+                          >
+                            {t('common.delete', 'Delete')}
+                          </Button>
+                        )}
                       </div>
                     </td>
                   </tr>

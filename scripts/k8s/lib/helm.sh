@@ -30,7 +30,14 @@
 # contract without a valid HTTPS URL, is rejected (T-254-02, T-254-03).
 set -euo pipefail
 
-HELM_UPGRADE_TIMEOUT="${HELM_UPGRADE_TIMEOUT:-10m}"
+# Helm's --timeout bounds EACH individual operation, a hook Job included, so it
+# must sit above the OpenSearch demo-user cleanup hook's own 1200 s
+# activeDeadlineSeconds (deploy/helm/indramesh/values.yaml,
+# opensearch.demoUserCleanup) — otherwise Helm aborts the hook first and the
+# chart's own bound is unreachable (Phase 332.1 WR-01). 25m = 1500 s leaves the
+# timer-start difference (Helm's clock starts before the Job's) and pod
+# scheduling as margin.
+HELM_UPGRADE_TIMEOUT="${HELM_UPGRADE_TIMEOUT:-25m}"
 HELM_NAMESPACE="indramesh"
 
 # Non-secret endpoint handoff globals, set by read_endpoint_contract.
@@ -242,7 +249,7 @@ _chart_headlamp_enabled() {  # _chart_headlamp_enabled <values_file> —
 
 _chart_image_field() {  # _chart_image_field <values_file> <section> <field> —
   # echo `<section>.image.<field>` from the chart values (e.g.
-  # `_chart_image_field "$CHART_DIR/values.yaml" postgres tag` -> 18.4-age1.8.0-pgv0.8.7-r1).
+  # `_chart_image_field "$CHART_DIR/values.yaml" postgres tag` -> 18.7-age1.8.0-pgv0.8.7-r1).
   # Absent section, absent image block or absent field echoes nothing, and every
   # caller fails closed on an empty result: the installer must acquire exactly
   # the ref the stateful pods will reference (pullPolicy IfNotPresent), and

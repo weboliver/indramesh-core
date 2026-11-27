@@ -28,7 +28,7 @@ route:
 postgres:
   image:
     repository: indramesh-stateful-postgres
-    tag: 18.4-age1.8.0-pgv0.8.7-r1
+    tag: 18.7-age1.8.0-pgv0.8.7-r1
     pullPolicy: IfNotPresent
   database: indramesh
   user: postgres
@@ -53,7 +53,7 @@ postgres:
 valkey:
   image:
     repository: indramesh-stateful-valkey
-    tag: 9.1.1-r1
+    tag: 9.1.4-r1
     pullPolicy: IfNotPresent
   persistence:
     storageClassName: local-path
@@ -77,7 +77,7 @@ valkey:
 opensearch:
   image:
     repository: indramesh-stateful-opensearch
-    tag: 3.9.0-r1
+    tag: 3.10.1-r1
     pullPolicy: IfNotPresent
   user: admin
   persistence:
@@ -91,6 +91,37 @@ opensearch:
     limits:
       cpu: "2"
       memory: 3Gi
+  # Phase 332.1 (SEC-HARD-06, D-06/D-07): bounds for the post-install /
+  # post-upgrade demo-user cleanup hook
+  # (templates/opensearch-demo-user-cleanup-job.yaml). Deliberately NOT the
+  # migration values: the hook waits for OpenSearch and then retries Security-API
+  # calls, so it needs a longer ceiling than a migration. The Job is a release
+  # hook — a non-zero exit fails `helm upgrade` / `helm install` even though the
+  # workloads were already applied — so these bounds are what keep a slow or
+  # hanging OpenSearch from failing an otherwise complete release.
+  #
+  # Budget (worst case, assuming each request attempt exhausts its full 10 s
+  # timeout): the init gate is 60 x 2 = 120 s nominal, up to ~240 s when every
+  # connect hangs for its 2 s timeout. Each of the six deletes retries
+  # 5 x (10 s timeout + 2 s delay) = 58 s, and up to six probes add the same
+  # 348 s (every name that is neither removed nor absent is probed, so the
+  # count is six, not five): ~240 + 348 + 348 = ~936 s. httpx's timeout=10.0 is
+  # per phase, so an attempt stalling in more than one phase is longer still;
+  # activeDeadlineSeconds 1200 sits above the ~936 s worst case.
+  # The bound is only reachable when Helm's own per-operation --timeout is
+  # higher: both bundled installers default HELM_UPGRADE_TIMEOUT to 25m
+  # (1500 s) for exactly this reason (scripts/k8s/lib/helm.sh,
+  # scripts/k8s/rebuild.sh). Raising this deadline means raising that timeout
+  # too, or Helm aborts the hook before its own bound applies.
+  # backoffLimit 0: the verb retries transport errors AND the idempotent HTTP
+  # answers (429/500/502/503/504) internally, so a second whole-run attempt
+  # would only redo six deletes under the same deadline.
+  demoUserCleanup:
+    backoffLimit: 0
+    activeDeadlineSeconds: 1200
+    wait:
+      attempts: 60
+      sleepSeconds: 2
 
 # Phase 257: non-secret app-tier defaults (R-01, D-13, D-16). The apps.enabled
 # switch gates every Phase-257 app Deployment/Service AND the migration hook, so
@@ -129,13 +160,24 @@ apps:
   taskLog:
     maxLines: 10000
     retentionDays: 30
+  # Phase 330 (CONS-02/CONS-03): the consistency sweep. graceHours protects
+  # young blobs and indices (0 is legal = no age brake); maxOrphans and
+  # maxSharePercent are the two ceilings whose breach refuses only the offending
+  # category; sweepIntervalHours is the daily worker job's interval. The three
+  # brakes are read per run, the interval once at job registration (worker
+  # restart needed).
+  consistency:
+    graceHours: 24
+    maxOrphans: 1000
+    maxSharePercent: 20
+    sweepIntervalHours: 24
   backend:
     image:
       repository: indramesh-backend
-      tag: phase-257
+      tag: 1.0.2
       # D-11: all three locally imported app images (backend, frontend,
-      # nginx) render imagePullPolicy Never — the phase-257 baselines already
-      # live in containerd and every later tag is imported by the rebuild
+      # nginx) render imagePullPolicy Never — the chart-default baselines
+      # already live in containerd and every later tag is imported by the rebuild
       # loop before any Helm reconciliation, so IfNotPresent's registry-
       # fallback path is dead weight; Never fails a missing image immediately
       # instead of attempting a pull (Phase 258).
@@ -143,6 +185,11 @@ apps:
     # D-13 / D-14: one-replica RollingUpdate Deployment; the operator overrides
     # only the affected non-secret subtree in a private values file.
     replicas: 1
+    # SEC-HARD-05 (D-03/D-04): the refresh cookie's Secure flag — auto|always|never.
+    # `always` is the deliberate default here because apps.environment is
+    # `production`; `auto` exists only for an install that terminates TLS in front
+    # of a proxy the backend does not recognise (the scheme stays `http` there).
+    cookieSecure: always
     # D-09/D-10: bounded same-image init-container wait bounds (attempts x
     # sleepSeconds). Values-driven so an operator can lengthen the window
     # without a template change.
@@ -150,8 +197,23 @@ apps:
       attempts: 30
       sleepSeconds: 2
     # NGINX_TRUSTED_IP is mandatory at FastAPI import time (Pitfall 4). Non-secret
-    # chart config: the k3s default pod-network CIDR the Phase 258 Nginx workload
-    # forwards from; an operator overrides it to their real proxy source CIDR.
+    # chart config: the proxy source range Uvicorn's ProxyHeadersMiddleware accepts
+    # an X-Forwarded-For header from. The k3s default is the cluster pod CIDR, which
+    # is broader than "the nginx workload". What keeps it safe is the chart's
+    # allow-backend-ingress NetworkPolicy (networkPolicies.enabled, on by default):
+    # outside nginx only the frontend's init wait, the smoke-test hook and the
+    # monitoring Prometheus may reach backend:8000. Two consequences to keep in
+    # mind:
+    #   * `networkPolicies.enabled=false` removes that gate. Any pod in the range
+    #     can then send its own X-Forwarded-For and choose request.client.host —
+    #     the key of the public per-IP bucket and of the failed-auth counter, and
+    #     the address the security record logs. Narrow this value to the real
+    #     proxy source BEFORE disabling the policies for troubleshooting.
+    #   * On a real cluster set it to the actual front-door address (the proxy
+    #     node/load balancer, e.g. 203.0.113.10/32), never the pod range.
+    # A /32 for the bundled nginx is not expressible here: its pod IP is dynamic
+    # (ClusterIP Service, one replica) and hostNetwork is not allowed under the
+    # restricted security context the chart renders everywhere.
     nginxTrustedIp: 10.42.0.0/16
     # CORS_ALLOWED_ORIGINS is likewise mandatory at FastAPI import time (live
     # finding, 2026-09-01: app.main._validate_cors_origins raises RuntimeError
@@ -203,6 +265,10 @@ apps:
         cpu: "1"
         memory: 768Mi
   worker:
+    # Scale with replicas: one process per pod, and the same PostgreSQL session
+    # advisory lock elects one scheduler leader across all of them. Keep
+    # replicas × the per-pod pool within the database's max_connections — see
+    # docs/OPERATIONS.md, "Connection budget".
     replicas: 1
     wait:
       attempts: 30
@@ -227,7 +293,7 @@ apps:
   frontend:
     image:
       repository: indramesh-frontend-static
-      tag: phase-257
+      tag: 1.0.2
       # D-11: see apps.backend.image.pullPolicy comment above (Phase 258).
       pullPolicy: Never
     replicas: 1
@@ -308,7 +374,7 @@ apps:
     enabled: false
     image:
       repository: indramesh-nginx
-      tag: phase-258
+      tag: 1.30.7-r1
       pullPolicy: Never
     replicas: 1
     # Phase 259 (D-02/D-03): the certs volume sources the cert-manager-owned

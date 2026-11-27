@@ -39,11 +39,19 @@ x-backend-build: &backend_build
 
 services:
   postgres:
-    # Pinned 2026-08-07: postgres:18.4-alpine (current stable major, single hop 15→18). Data migrated via dump/restore (app + jira databases) — NEW volume postgres18_data mounted at /var/lib/postgresql (PG18 pg_ctlcluster-compatible layout, docker-library/postgres#1259); old postgres_data untouched as rollback.
+    # Pinned 2026-11-27: postgres:18.7-alpine (current stable major 18; the base line moved
+    # with Phase 333 plan 333-16 for the 18.5–18.7 security fixes). Data was migrated
+    # via dump/restore (app + jira databases) — NEW volume postgres18_data mounted at
+    # /var/lib/postgresql (PG18 pg_ctlcluster-compatible layout, docker-library/postgres#1259);
+    # old postgres_data untouched as rollback.
+    # Phase 333 (plan 333-16): CVE-2026-6460's composite-type defense changes the C-extension
+    # ABI, so AGE and pgvector are recompiled against the new base (the pinned sources and
+    # checksums are unchanged — see deploy/k8s-images/stateful/postgres/Dockerfile). Same major
+    # and same musl, so postgres18_data is opened as it is: no dump, no restore, no collation change.
     #
     # Phase 312.1 (D-10/D-11/D-12, PGAGE-01/PGAGE-02): the service builds the own
     # wrapper image — Apache AGE 1.8.0 + pgvector v0.8.7 compiled onto the same
-    # postgres:18.4-alpine base (musl + major 18, so the existing data directory is
+    # postgres:18.7-alpine base (musl + major 18, so the existing data directory is
     # reused exactly as it is: no dump, no restore, no collation change) — and runs
     # it on a content-version tag, the same build-plus-image convention the
     # backend and worker services use. The image bakes the two restart-time
@@ -58,11 +66,21 @@ services:
     build:
       context: ./deploy/k8s-images/stateful/postgres
       dockerfile: Dockerfile
-    image: indramesh-stateful-postgres:18.4-age1.8.0-pgv0.8.7-r1
+    image: indramesh-stateful-postgres:18.7-age1.8.0-pgv0.8.7-r1
     logging: *default_logging
     labels: *log_labels
-    env_file:
-      - .env
+    # SEC-HARD-09 (D-11): reduced runtime privilege. No capability back-add:
+    # the server runs as the image's postgres user. The unix socket directory is
+    # the only writable path outside the data volume below.
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs:
+      - /var/run/postgresql
+    # SEC-HARD-08 (D-10): no `env_file` — the database image needs exactly its
+    # three POSTGRES_* values (the image sets PGDATA itself), so the JWT signing
+    # key, the Fernet key and the initial admin password never enter this
+    # container. Do not re-add the file "for convenience".
     environment:
       POSTGRES_USER: ${DB_USER:?set DB_USER in .env (POSTGRES_* was replaced by DB_*)}
       POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env (POSTGRES_* was replaced by DB_*)}
@@ -78,9 +96,17 @@ services:
       interval: 5s
       timeout: 5s
       retries: 5
+    # SEC-HARD-07 (D-09): the data plane. `data_internal` is the segmentation
+    # boundary; `data_ports` exists only so the loopback publication keeps
+    # working (see the networks: block).
+    networks:
+      - data_internal
+      - data_ports
 
   valkey:
-    # Pinned 2026-08-07: Valkey 9.1.1 (BSD-licensed fork of Redis, avoids Redis 8 AGPLv3).
+    # Pinned 2026-11-27: Valkey 9.1.4 (BSD-licensed fork of Redis, avoids Redis 8 AGPLv3;
+    # Phase 333 plan 333-17 moved the patch level within the 9.1 line for the security fixes
+    # of 9.1.2–9.1.4, including CVE-2026-130822).
     # Phase 312.1 (D-15/D-17): the service, volume and variables are named after the server;
     # the valkey_data volume starts EMPTY by design — the cache and the queue are derived
     # state, so the old volume was removed by hand and nothing is carried over.
@@ -96,10 +122,17 @@ services:
     build:
       context: ./deploy/k8s-images/stateful/valkey
       dockerfile: Dockerfile
-    image: indramesh-stateful-valkey:9.1.1-r1
+    image: indramesh-stateful-valkey:9.1.4-r1
     logging: *default_logging
     labels: *log_labels
-    command: ["valkey-server", "--requirepass", "${VALKEY_PASSWORD:?set VALKEY_PASSWORD in .env (see .env.example)}"]
+    # SEC-HARD-09 (D-11): reduced runtime privilege. The server runs as the
+    # image's own user and needs no capability; /data is the named volume below.
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs:
+      - /tmp
+    command: ["valkey-server", "--requirepass", "${VALKEY_PASSWORD:?set VALKEY_PASSWORD in .env (see .env.example)}", "--save", "900", "1", "--save", "300", "100"]
     environment:
       - VALKEY_PASSWORD=${VALKEY_PASSWORD:?set VALKEY_PASSWORD in .env (see .env.example)}
     ports:
@@ -115,16 +148,30 @@ services:
       interval: 5s
       timeout: 5s
       retries: 5
+    # SEC-HARD-07 (D-09): data-plane membership, like postgres.
+    networks:
+      - data_internal
+      - data_ports
 
   worker:
     build: *backend_build
+    # SEC-HARD-09 (D-11): reduced runtime privilege. The worker runs as the
+    # image's appuser and needs no capability; its write paths are the named
+    # volumes below plus a tmpfs /tmp.
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs:
+      - /tmp
     volumes:
       - import_uploads:/data/imports
       - export_files:/tmp/exports
       - import_folders:/tmp/imports
       - ./plugins:/opt/indramesh/plugins:ro
-    env_file:
-      - .env
+    # SEC-HARD-08 (D-10): no `env_file`. This explicit map is the worker's
+    # complete non-scheduler surface; a key the worker reads belongs here, and a
+    # secret it does not read must never be added. Derive the inventory with the
+    # documented grep rather than from memory.
     environment:
       # Phase 255 (D-12): explicit compose-mode signal — same strict resolver
       # contract as the backend service.
@@ -148,6 +195,15 @@ services:
       # code defaults in TaskLogConfig.
       - TASK_LOG_MAX_LINES=${TASK_LOG_MAX_LINES:-10000}
       - TASK_LOG_RETENTION_DAYS=${TASK_LOG_RETENTION_DAYS:-30}
+      # Phase 330 (CONS-02/CONS-03): the worker runs the daily consistency
+      # sweep. The three brake values are read per run, so a changed value takes
+      # effect without a restart; CONSISTENCY_GRACE_HOURS is the age window that
+      # protects young blobs and indices. The interval is read once at job
+      # registration and needs a worker restart.
+      - CONSISTENCY_GRACE_HOURS=${CONSISTENCY_GRACE_HOURS:-24}
+      - CONSISTENCY_MAX_ORPHANS=${CONSISTENCY_MAX_ORPHANS:-1000}
+      - CONSISTENCY_MAX_SHARE_PERCENT=${CONSISTENCY_MAX_SHARE_PERCENT:-20}
+      - CONSISTENCY_SWEEP_INTERVAL_HOURS=${CONSISTENCY_SWEEP_INTERVAL_HOURS:-24}
       - DB_HOST=postgres
       - DB_PORT=5432
       - DB_USER=${DB_USER}
@@ -173,6 +229,52 @@ services:
       - STORAGE_SERVICE_URL=http://storage:8001
       - STORAGE_BUCKET=indramesh
       - INDRAMESH_PLUGINS_DIR=/opt/indramesh/plugins
+      # SEC-HARD-08 (D-10): the LLM contract. `app.llm.settings.LLMSettings`
+      # reads all five and they reached the worker only through the removed
+      # `env_file`; empty is the documented "not configured" state.
+      - LLM_API_KEY=${LLM_API_KEY:-}
+      - LLM_PROVIDER=${LLM_PROVIDER:-}
+      - LLM_BASE_URL=${LLM_BASE_URL:-}
+      - LLM_MODEL=${LLM_MODEL:-}
+      - LLM_MODE=${LLM_MODE:-}
+      # SEC-HARD-08 (D-10): the worker indexes through OpenSearch itself. The
+      # username default mirrors `app.db.opensearch`; an empty password is the
+      # image's own default and fails closed.
+      - OPENSEARCH_USERNAME=${OPENSEARCH_USERNAME:-admin}
+      - OPENSEARCH_PASSWORD=${OPENSEARCH_PASSWORD:-}
+      # SEC-HARD-08 (D-10): import jobs run in this process, so the size limit
+      # must arrive here; 52428800 is the code default (50 MiB).
+      - IMPORT_MAX_FILE_SIZE=${IMPORT_MAX_FILE_SIZE:-52428800}
+      # SEC-HARD-08 (D-10): pool and queue tuning. `worker_entry` derives the
+      # worker's DB_POOL_TIMEOUT from WORKER_DB_POOL_TIMEOUT (30 s), so an empty
+      # incoming DB_POOL_TIMEOUT is replaced before the engine is built. The
+      # int() readers have no empty tolerance, hence the literal code defaults.
+      - WORKER_DB_POOL_TIMEOUT=${WORKER_DB_POOL_TIMEOUT:-30}
+      - DB_POOL_TIMEOUT=${DB_POOL_TIMEOUT:-}
+      - DB_POOL_SIZE=${DB_POOL_SIZE:-10}
+      - DB_MAX_OVERFLOW=${DB_MAX_OVERFLOW:-20}
+      - DB_POOL_RECYCLE=${DB_POOL_RECYCLE:-1800}
+      - DB_POOL_PRE_PING=${DB_POOL_PRE_PING:-true}
+      - VALKEY_MAX_CONNECTIONS=${VALKEY_MAX_CONNECTIONS:-}
+      - VALKEY_POOL_TIMEOUT_SECONDS=${VALKEY_POOL_TIMEOUT_SECONDS:-}
+      # SEC-HARD-08 (D-10): scheduler and ARQ. An empty SCHEDULER_ENABLED keeps
+      # the scheduler on (only the four explicit off spellings disable it);
+      # `docker-compose.test.yml` still overrides it through `environment:`.
+      - SCHEDULER_ENABLED=${SCHEDULER_ENABLED:-}
+      - ARQ_JOB_TIMEOUT_SECONDS=${ARQ_JOB_TIMEOUT_SECONDS:-}
+      - ARQ_MAX_JOBS=${ARQ_MAX_JOBS:-}
+      # SEC-HARD-08 (D-10): the worker calls `init_fernet()` and decrypts stored
+      # values in jobs, so both keys are genuine needs. FERNET_KEY_OLD only
+      # exists during a rotation window; empty means "not rotating".
+      - FERNET_KEY=${FERNET_KEY}
+      - FERNET_KEY_OLD=${FERNET_KEY_OLD:-}
+      # SEC-HARD-08 (D-10): auth and timing tolerances read by service code the
+      # worker imports. Defaults are the code defaults; MAX_TOKEN_AGE_SECONDS
+      # stays empty (age check disabled) unless an operator sets it.
+      - CLOCK_SKEW_TOLERANCE_SECONDS=${CLOCK_SKEW_TOLERANCE_SECONDS:-10}
+      - MAX_TOKEN_AGE_SECONDS=${MAX_TOKEN_AGE_SECONDS:-}
+      - SLOW_QUERY_THRESHOLD_MS=${SLOW_QUERY_THRESHOLD_MS:-100}
+      - SLOW_REQUEST_THRESHOLD_MS=${SLOW_REQUEST_THRESHOLD_MS:-500}
     # Phase 298 (D-18): arq's incremental log dict replaces its plaintext
     # handler setup; the option stays appended so the existing entrypoint
     # substring (bootstrap test) is preserved.
@@ -195,9 +297,12 @@ services:
       backend:
         condition: service_healthy
     restart: unless-stopped
+    # SEC-HARD-07 (D-09): data_internal is this worker's only path to
+    # postgres/valkey/opensearch; default keeps storage-adjacent and egress reach.
     networks:
       - default
       - storage_internal
+      - data_internal
 
   storage:
     # Phase 278 (D-01/D-02/D-06): self-developed filesystem-backed storage
@@ -208,6 +313,13 @@ services:
     # Phase 298 (D-18): --no-access-log keeps Uvicorn's plaintext access log
     # off; the central layer emits the structured access record.
     command: ["uvicorn", "app.storage_service.main:app", "--host", "0.0.0.0", "--port", "8001", "--no-access-log"]
+    # SEC-HARD-09 (D-11): reduced runtime privilege. Blobs live on the named
+    # volume below; a tmpfs /tmp covers the Python temporary directory.
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs:
+      - /tmp
     logging: *default_logging
     labels: *log_labels
     volumes:
@@ -238,7 +350,7 @@ services:
 
   opensearch:
     # Phase 312.1 (D-01/D-03/D-04): the search backend, replacing the retired service.
-    # Base image pinned to opensearchproject/opensearch:3.9.0 (tag pin only — digest pinning
+    # Base image pinned to opensearchproject/opensearch:3.10.1 (tag pin only — digest pinning
     # stays FUTURE-02), built through the wrapper at
     # deploy/k8s-images/stateful/opensearch/Dockerfile, whose group-readable security-plugin
     # tools let the SAME image also serve an arbitrary-UID Kubernetes pod.
@@ -252,9 +364,22 @@ services:
     build:
       context: ./deploy/k8s-images/stateful/opensearch
       dockerfile: Dockerfile
-    image: indramesh-stateful-opensearch:3.9.0-r1
+    image: indramesh-stateful-opensearch:3.10.1-r1
     logging: *default_logging
     labels: *log_labels
+    # SEC-HARD-09 (D-11): reduced runtime privilege. The JVM runs as the image's
+    # own user and needs no capability; the data directory is the named volume
+    # below.
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    # read_only intentionally off: /usr/share/opensearch/config — the image's
+    # demo-configuration installer rewrites opensearch.yml and the admin password
+    # in internal_users.yml at every start (measured: a read-only root exits 1
+    # with "Unable to update the internal users file with the hashed password");
+    # /usr/share/opensearch/logs — the JVM opens logs/gc.log there; and /tmp —
+    # BouncyCastle extracts and loads a native library from the temp directory,
+    # which a tmpfs's noexec mount refuses. No tmpfs is declared: every writable
+    # path stays the image's own.
     environment:
       - discovery.type=single-node
       # The demo configuration would force HTTPS on the REST listener; the internal listener
@@ -281,16 +406,37 @@ services:
       interval: 15s
       timeout: 15s
       retries: 10
+    # SEC-HARD-07 (D-09): data-plane membership, like postgres.
+    networks:
+      - data_internal
+      - data_ports
 
   backend:
     build: *backend_build
-    # Phase 235 (CR-01 fix): root here is transient — docker-entrypoint.sh chowns
-    # the frontend/locales bind mount to appuser, then drops privileges via
-    # setpriv before exec'ing `command` below. Only this service overrides
-    # entrypoint/user; worker keeps the image's default (non-root) appuser.
+    # SEC-HARD-10 (D-12): root here is transient — docker-entrypoint.sh drops to
+    # appuser via setpriv before exec'ing `command` below and changes no
+    # permission. The ./frontend/locales bind mount must stay group-writable for
+    # appuser's PRIMARY gid, the image's APP_GID build arg (${LOCAL_GID:-1001});
+    # an added supplementary group cannot carry it, because setpriv
+    # --init-groups rebuilds that set from initgroups(3) after the drop.
+    # scripts/docker/install.sh prepares the directory once. Only this service
+    # overrides entrypoint/user; worker keeps the image's default (non-root)
+    # appuser.
     user: root
     entrypoint: ["/app/docker-entrypoint.sh"]
     command: ["./start.sh"]
+    # SEC-HARD-09 (D-11): the entrypoint still drops to appuser via setpriv, so
+    # the two identity-changing capabilities are the only ones added back.
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cap_add: [SETGID, SETUID]
+    read_only: true
+    tmpfs:
+      - /tmp
+    # SEC-HARD-08 (D-10): backend is deliberately the ONLY service that loads
+    # `.env` — it runs the deploy chain and genuinely reads nearly the whole
+    # inventory. Do not "finish" the sweep here; every other service carries an
+    # explicit list instead.
     env_file:
       - .env
     ports:
@@ -308,6 +454,20 @@ services:
       # override in the shell/CI is not masked by env_file. Empty means console
       # under ENVIRONMENT=development and json under production.
       - LOG_FORMAT=${LOG_FORMAT:-}
+      # SEC-HARD-05 (D-03/D-04): the refresh cookie's Secure policy. Empty means
+      # "derive" — always under ENVIRONMENT=production, auto otherwise — so the
+      # `:-` form keeps a 1.0.1 .env rendering. Deliberately not pinned to a
+      # literal: the disposable project needs auto for its plain-HTTP E2E login.
+      - COOKIE_SECURE=${COOKIE_SECURE:-}
+      # SEC-HARD-02 (D-01/D-02): the public realm's two always-on per-IP gates
+      # re-read their rule per request (app/services/rate_limit.py), so the
+      # value only has an effect when it is in the process environment.
+      # Explicit pass-through (not masked by env_file) so the disposable
+      # project's project env file and an operator shell export both reach the
+      # process. Empty is the documented "not configured" state: the module
+      # default applies and no warning is logged.
+      - PUBLIC_API_IP_RATE_LIMIT=${PUBLIC_API_IP_RATE_LIMIT:-}
+      - PUBLIC_API_AUTH_FAILURE_LIMIT=${PUBLIC_API_AUTH_FAILURE_LIMIT:-}
       # Phase 299 (D-17/LVL-01): the env level basis every process that calls
       # configure_logging reads. Deliberately empty by default — a missing/empty
       # value preserves the Foundation noisy defaults; there is NO INFO default
@@ -318,6 +478,13 @@ services:
       # it carries the same task-log cap/retention window as the backend.
       - TASK_LOG_MAX_LINES=${TASK_LOG_MAX_LINES:-10000}
       - TASK_LOG_RETENTION_DAYS=${TASK_LOG_RETENTION_DAYS:-30}
+      # Phase 330 (CONS-03): the operator runs `check-consistency` in this
+      # container, and every run reads the three brakes from the environment,
+      # so a raised limit takes effect without a restart.
+      # CONSISTENCY_GRACE_HOURS is the age window for blobs and indices.
+      - CONSISTENCY_GRACE_HOURS=${CONSISTENCY_GRACE_HOURS:-24}
+      - CONSISTENCY_MAX_ORPHANS=${CONSISTENCY_MAX_ORPHANS:-1000}
+      - CONSISTENCY_MAX_SHARE_PERCENT=${CONSISTENCY_MAX_SHARE_PERCENT:-20}
       - DB_HOST=postgres
       - DB_PORT=5432
       - DB_USER=${DB_USER}
@@ -339,15 +506,23 @@ services:
       # to indramesh_plugin when PLUGIN_DB_USER is empty. They never replace the
       # privileged DB_* values above: the deploy chain still runs as DB_USER
       # (Phase 322/D-15), while runtime PluginContext.db() resolves the
-      # DB_APP_* identity above (Phase 322/D-08). NOTE: `env_file: .env` still
-      # passes any value present in the root .env to every service that uses
-      # it, worker included; this block only pins the intended explicit surface
-      # for backend.
+      # DB_APP_* identity above (Phase 322/D-08). NOTE: `env_file: .env` passes
+      # any value present in the root .env to this service — backend is the only
+      # service that loads it since SEC-HARD-08 (D-10); this block only pins the
+      # intended explicit surface for backend.
       - PLUGIN_DB_USER=${PLUGIN_DB_USER}
       - PLUGIN_DB_PASSWORD=${PLUGIN_DB_PASSWORD}
       # Phase 312.1 (D-15/D-16): scheme unchanged (protocol name), names renamed.
       - VALKEY_URL=redis://:${VALKEY_PASSWORD}@valkey:6379/0
       - OPENSEARCH_URL=${OPENSEARCH_URL}
+      # Phase 332.1 (SEC-HARD-06, WR-04): the demo-user cleanup the backend runs
+      # from start.sh is opt-in, because it deletes five fixed names with the
+      # admin credential and OPENSEARCH_URL may point at a managed or shared
+      # cluster. This Compose stack owns its OpenSearch, so the bundled default is
+      # `enabled` — applied only while the variable is UNSET (the `-` form, no
+      # colon): an empty value in .env can never silently enable a destructive
+      # verb. Set `OPENSEARCH_DEMO_CLEANUP=disabled` for an external cluster.
+      - OPENSEARCH_DEMO_CLEANUP=${OPENSEARCH_DEMO_CLEANUP-enabled}
       # Phase 311 (D-07/D-08/D-12): the two signing keys and the initial admin
       # password are REQUIRED. Compose interpolates the whole file regardless of
       # the active profiles, so each guard is a project-level assertion: a
@@ -360,6 +535,11 @@ services:
       - STORAGE_SERVICE_URL=http://storage:8001
       - STORAGE_BUCKET=indramesh
       - NGINX_TRUSTED_IP=${NGINX_TRUSTED_IP:-172.28.0.10}
+      # Phase 331.3 (D-10): the Uvicorn application processes started by
+      # backend/start.sh. The default 1 keeps the single-process start; a value
+      # above it is only safe together with the pool and max_connections that
+      # optimization.sh computes for backend_workers + worker_count processes.
+      - BACKEND_WORKERS=${BACKEND_WORKERS:-1}
       - DB_POOL_SIZE=10
       - DB_MAX_OVERFLOW=20
       - DB_POOL_RECYCLE=1800
@@ -384,6 +564,14 @@ services:
       - LOG_EXPLORER_EXTERNAL_ONLY=${LOG_EXPLORER_EXTERNAL_ONLY:-false}
       - GRAFANA_EXPLORE_URL=${GRAFANA_EXPLORE_URL:-}
       - GRAFANA_LOKI_DATASOURCE=${GRAFANA_LOKI_DATASOURCE:-}
+      # SEC-HARD-08 (D-10) / SEC-HARD-11 (WR-06): `env_file: .env` hands this
+      # service every key added to `.env`. The backend never reads Grafana's admin
+      # credential, so it is neutralised with an explicit empty entry (which
+      # overrides env_file) — the same scoping rule the other services reach by
+      # carrying no env_file at all. Keep the invariant in the rendered contract
+      # (tests/bootstrap/test_compose_deployment.sh): the next secret added to
+      # `.env` must be neutralised here too.
+      - GRAFANA_ADMIN_PASSWORD=
     logging: *default_logging
     labels: *log_labels
     depends_on:
@@ -405,9 +593,10 @@ services:
       timeout: 5s
       retries: 5
       start_period: 10s
-    # Phase 278 (D-06/SC-01): dual-homed — default keeps the existing reach to
-    # postgres/valkey/opensearch/jira and nginx; storage_internal is the new
-    # network the storage service lives on.
+    # Phase 278 (D-06/SC-01): default keeps nginx's and the Jira overlay's reach
+    # to this service; storage_internal is the network the storage service lives
+    # on. SEC-HARD-07 (D-09): the data plane moved to data_internal — default no
+    # longer reaches postgres/valkey/opensearch.
     # Phase 305 (LOGX-01/Carry-01): logging_query is the bounded query path to
     # loki:3100 — the backend must NOT join logging_internal (the read-only
     # docker socket proxy and the raw log network live there).
@@ -415,6 +604,7 @@ services:
       - default
       - storage_internal
       - logging_query
+      - data_internal
 
   # Phase 296 (CLEAN-05, D-10): the one-shot final-code cut-over path for the
   # Compose stack. The old API/worker (and every external queue producer) must
@@ -438,8 +628,19 @@ services:
       - maintenance
     logging: *default_logging
     labels: *log_labels
-    env_file:
-      - .env
+    # SEC-HARD-09 (D-11): reduced runtime privilege. The one-shot chain runs as
+    # the image's appuser; the plugins mount below is read-only and a tmpfs /tmp
+    # covers Python's temporary files.
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs:
+      - /tmp
+    # SEC-HARD-08 (D-10): no `env_file`. The fixed chain below reads only the
+    # explicit list: the privileged DB identity, the DML-only application role,
+    # the plugin role, Valkey, Fernet (historical Alembic data migrations call
+    # `init_fernet()`) and storage/plugins. It never receives the signing or
+    # admin secret, nor the OpenSearch credentials.
     environment:
       - INDRAMESH_RUNTIME_MODE=compose
       - ENVIRONMENT=${ENVIRONMENT}
@@ -481,9 +682,10 @@ services:
     # Phase 322 (D-09, Pitfall 3): the deploy step sits between bootstrap_role and
     # the purge so a cutover never leaves the application role missing or stale.
     # The leading `DB_APP_USER=` pins clear-queue to DB_USER for that one command:
-    # `fail_orphaned_tasks` opens the runtime session, `env_file: .env` hands the
-    # DB_APP_* keys to this service, and on the first 1.0.1 run the application
-    # role does not exist until `python -m app.db.roles` runs three steps later.
+    # `fail_orphaned_tasks` opens the runtime session, the explicit
+    # DB_APP_USER/DB_APP_PASSWORD entries above hand this service the application
+    # identity, and on the first 1.0.1 run the application role does not exist
+    # until `python -m app.db.roles` runs three steps later.
     command:
       - sh
       - -ec
@@ -499,9 +701,12 @@ services:
     # and no data-volume writes either way.
     volumes:
       - ./plugins:/opt/indramesh/plugins:ro
+    # SEC-HARD-07 (D-09): the cut-over chain (clear-queue, alembic, plugin role
+    # bootstrap, role deploy, cache purge) needs the data plane too.
     networks:
       - default
       - storage_internal
+      - data_internal
 
   frontend:
     # Phase 323 (D-14, SESS-10/IMG-06): the base stack builds the same static
@@ -530,6 +735,15 @@ services:
         VITE_ENVIRONMENT: production
     logging: *default_logging
     labels: *log_labels
+    # SEC-HARD-09 (D-11): reduced runtime privilege. Caddy runs as the image's
+    # unprivileged user and needs no capability; /data and /config are Caddy's
+    # XDG directories, mounted as tmpfs because nothing there must survive.
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs:
+      - /data
+      - /config
     ports:
       # The documented host port keeps its value and default (FRONTEND_PORT,
       # 5173); only the container port moves to the Caddy listener.
@@ -537,7 +751,19 @@ services:
 
   nginx:
     # Pinned 2026-08-07: 1.30.x is the stable line (even minor); 1.31.x = mainline (odd minor) — INFRA-01. Do not bump to mainline.
-    image: nginx:1.30.6-alpine
+    # 2026-11-27 (1.0.2 CVE round): the Compose front door now runs the repository's own wrapper,
+    # the same `deploy/k8s-images/nginx/Dockerfile` the k3s release builds (one shared file, one
+    # `apk upgrade --no-cache` layer). Its base stays `nginx:1.30.7-alpine` — that tag carries the
+    # four CRITICAL fixes — and the wrapper layer closes the seven libxml2 findings no published
+    # `nginx:1.30.x-alpine` tag carries.
+    build:
+      context: ./deploy/k8s-images/nginx
+      dockerfile: Dockerfile
+    image: indramesh-nginx:1.30.7-r1
+    # The shared wrapper's default user is 101 (the k3s arbitrary-UID path); Compose binds
+    # :80/:443 and runs the entrypoint's certificate script as root, exactly as the upstream
+    # nginx image did, so the service restores root explicitly.
+    user: "0:0"
     ports:
       # Non-standard defaults, deliberately: 8080 is already Jira's host port
       # (line 39 above) and 80/443 are reserved for the k3s stack's
@@ -553,6 +779,21 @@ services:
       - CERT_GID=${CERT_GID:-1000}
     logging: *default_logging
     labels: *log_labels
+    # SEC-HARD-09 (D-11): reduced runtime privilege with the capabilities the
+    # image genuinely needs — the master process binds :80/:443 (NET_BIND_SERVICE),
+    # chowns and writes the certificate directory and the nginx cache/temp paths
+    # as root (CHOWN, DAC_OVERRIDE) and drops the workers to the nginx user
+    # (SETGID, SETUID). The tmpfs paths are the ones the entrypoint and the
+    # runtime write: the rendered config dir, the pid dir, the cache and /tmp.
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, NET_BIND_SERVICE, SETGID, SETUID]
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx
+      - /var/run
+      - /etc/nginx/conf.d
+      - /tmp
     networks:
       default:
         # Phase 311 (D-15): overridable through .env. The SAME variable feeds the
@@ -573,12 +814,13 @@ services:
   # so the app stack starts with every profile off.
   # ==========================================================================
   loki:
-    # Pinned 2026-11-04 (Phase 323, D-20): grafana/loki:3.7.9 (TSDB v13 + structured
-    # metadata). 3.7.9 is the smallest release on the running 3.7 line that closes
+    # Pinned 2026-11-04 (Phase 323, D-20): grafana/loki:3.7.10 (TSDB v13 + structured
+    # metadata). 3.7.9 was the smallest release on the running 3.7 line that closed
     # the HIGH/CRITICAL findings measured in the 1.0.0 image — see
-    # .planning/security/trivy-323-1.0.1.txt. No published host port and no nginx
+    # .planning/security/trivy-323-1.0.1.txt; 1.0.2 moves one patch step to 3.7.10
+    # for the x/net finding of the 1.0.2 round. No published host port and no nginx
     # route.
-    image: grafana/loki:3.7.9
+    image: grafana/loki:3.7.10
     # Phase 311 (D-16): the log stack is optional through real profile names now;
     # the former deploy-replicas off-switch is gone and profile activation
     # replaces it. An interpolated EMPTY profile string must never be used
@@ -591,6 +833,13 @@ services:
       - observability
     logging: *default_logging
     labels: *log_labels
+    # SEC-HARD-09 (D-11): reduced runtime privilege. Loki runs as its own
+    # unprivileged user; /loki is the named volume below, /tmp the tmpfs.
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs:
+      - /tmp
     command:
       - -config.file=/etc/loki/loki-config.yaml
       - -config.expand-env=true
@@ -621,6 +870,18 @@ services:
       - observability
     logging: *default_logging
     labels: *log_labels
+    # SEC-HARD-09 (D-11): reduced runtime privilege. The collector runs as its
+    # own unprivileged user; /var/lib/alloy is the named volume below and its
+    # generated config fragments live on the tmpfs /tmp. `user:` is required, not
+    # cosmetic: the volume is populated from the image with the `alloy` user's
+    # 473:473 ownership, and this process no longer holds DAC_OVERRIDE, so root
+    # could not write it.
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    read_only: true
+    user: "473"
+    tmpfs:
+      - /tmp
     # D-02/OQ1: Alloy has no native include. The entry file is a `cat` of the
     # checked-in base fragment plus exactly one sink fragment selected by
     # $ALLOY_SINK. `$$` is Compose-escaped so the container shell expands it.
@@ -675,7 +936,17 @@ services:
     # calls GET /networks unconditionally, and the moby client negotiates the
     # API version via /_ping (Docker 29.7.2 caps at API 1.55). POST=0 makes the
     # whole surface read-only by construction.
-    image: ghcr.io/tecnativa/docker-socket-proxy:v0.5.0
+    #
+    # 2026-11-27 (1.0.2 CVE round): the service now builds the repository's own
+    # wrapper, deploy/docker-images/docker-socket-proxy/Dockerfile — the pinned
+    # upstream base plus one `apk upgrade --no-cache` layer. The base tag is the
+    # last published GHCR release and its Alpine layer carried the seven HIGH
+    # findings no published tag closes; the wrapper layer closes them without
+    # changing the entrypoint, user or any section below.
+    build:
+      context: ./deploy/docker-images/docker-socket-proxy
+      dockerfile: Dockerfile
+    image: indramesh-docker-socket-proxy:0.5.0-r1
     # Phase 311 (D-16): the raw-socket surface is profile-gated too — absent from
     # the default render.
     profiles:
@@ -683,6 +954,16 @@ services:
       - observability
     logging: *default_logging
     labels: *log_labels
+    # SEC-HARD-09 (D-11): reduced runtime privilege. The proxy only reads the
+    # socket mounted below (read-only); it needs no capability. /run is where
+    # HAProxy writes its pidfile (measured: a read-only root without this tmpfs
+    # exits with "Cannot create pidfile /run/haproxy.pid").
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /run
     environment:
       - CONTAINERS=1
       - NETWORKS=1
@@ -721,16 +1002,45 @@ services:
     restart: unless-stopped
 
   grafana:
-    # Pinned 2026-11-08: grafana/grafana:13.2.5 (Compose-only; the k8s stack
+    # Pinned 2026-11-08: grafana/grafana:13.2.6 (Compose-only; the k8s stack
     # reuses kube-prometheus-stack's Grafana via additionalDataSources).
-    image: grafana/grafana:13.2.5
+    # 2026-11-27 (1.0.2 CVE round): 13.2.5 → 13.2.6 within the same 13.2 line; the
+    # patch step closes all eight Go-toolchain findings of the 1.0.2 measurement.
+    image: grafana/grafana:13.2.6
     logging: *default_logging
     labels: *log_labels
+    # SEC-HARD-09 (D-11): reduced runtime privilege. The server runs as the
+    # image's grafana user with no capability; its state lives on the
+    # grafana_data volume below. The image's default log mode writes a file under
+    # /var/log/grafana (verified on this tag: the directory is grafana-owned and
+    # world-writable on the layer), so that path and /tmp are tmpfs.
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/log/grafana
     # D-07: only with the observability profile, and only bound to the host
     # loopback. No nginx route in Compose — a static upstream would 502 while
-    # the profile is off (Pitfall 8). Image-default admin/admin credentials are
-    # acceptable here solely because of the loopback binding (documented in
-    # docs/LOGGING-INFRASTRUCTURE.md, Plan 02).
+    # the profile is off (Pitfall 8).
+    #
+    # SEC-HARD-11 (D-13): no image-default admin/admin credentials. The installer
+    # owns GRAFANA_ADMIN_PASSWORD (scripts/lib/secrets.sh) and passes it as
+    # GF_SECURITY_ADMIN_PASSWORD. The `:-` form is mandatory: Compose interpolates
+    # the WHOLE file regardless of the active profiles, so a `:?` guard would
+    # abort the render for every install whose `.env` predates the key. The `$$`
+    # keeps Compose out of the shell expansion (the same idiom as the alloy
+    # entrypoint), so the container's own shell performs the check and an empty
+    # value exits non-zero with a message naming the variable.
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-}
+      # SEC-HARD-09 (D-11): the bundled-plugin updater writes into
+      # /usr/share/grafana/data/plugins-bundled at every start (measured: "unlinkat
+      # … read-only file system" once per bundled plugin). Nothing is lost by
+      # disabling it — the image's bundled datasources stay as they are shipped,
+      # and a truly read-only root is what keeps the hardening honest.
+      - GF_PLUGINS_PREINSTALL_AUTO_UPDATE=false
+    entrypoint: ["/bin/sh", "-c", "[ -n \"$$GF_SECURITY_ADMIN_PASSWORD\" ] || { echo \"GRAFANA_ADMIN_PASSWORD must be set in .env for the observability profile\" >&2; exit 1; }; exec /run.sh"]
     profiles:
       - observability
     ports:
@@ -777,6 +1087,22 @@ networks:
   # unreachable from the backend. No published port, no nginx route.
   logging_query:
     internal: true
+  # SEC-HARD-07 (D-09): the data plane (postgres, valkey, opensearch). Only
+  # backend, worker and cutover are dual-homed onto it, so nginx, frontend,
+  # alloy and grafana can neither resolve nor route to the three services.
+  data_internal:
+    internal: true
+  # SEC-HARD-07 (D-09): a container attached only to an internal network gets no
+  # working published port (probed 2026-11-24: `docker port` empty, connection
+  # refused; the same container on an internal network plus one normal network
+  # published fine). The three data services publish 127.0.0.1:<port> for the
+  # host-side pytest path (DB_HOST=localhost, VALKEY_URL=…@localhost,
+  # OPENSEARCH_PORT) and for operator probes, so they need this non-internal
+  # second network. Segmentation comes from membership, not the `internal` flag:
+  # no edge container joins this network. Accepted side effect: it also gives
+  # the three services a NAT route to the outside, which `default` already gave
+  # them, so nothing regresses; the egress itself is out of scope for this phase.
+  data_ports:
 
 volumes:
   # postgres_data (PG15) was declared but mounted by nothing — `docker compose config` already

@@ -5,7 +5,7 @@ from sqlalchemy import select, func, text, update
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import ObjectType, Schema, ObjectTypeAttribute, AttributeTypeDataType, Object
+from app.models import ObjectType, Schema, ObjectTypeAttribute, AttributeTypeDataType, Object, ObjectFile
 from app.schemas.crud import ObjectTypeCreate, ObjectTypeUpdate, ObjectTypeResponse
 from app.services.attribute_type_service import get_or_create_canonical_by_data_type
 from app.services.cache_service import (
@@ -23,6 +23,8 @@ from app.services.object_type_attribute_service import (
     _invalidate_descendant_resolved_caches,
 )
 from app.services.record_permission_service import build_record_permission_filter, delete_dependent_record_permissions
+from app.services.object_delete_service import delete_objects_where
+from app.services.object_file_service import delete_blobs_best_effort
 from app.services.search_service import refresh_index_mapping
 from app.services.translation_service import resolve_translations, delete_dependent_translations, check_schema_multilingual
 from app.db.redis import get_redis, get_arq_pool
@@ -172,10 +174,10 @@ async def create_object_type(
             "index_object_type_job",
             str(db_object_type.id),
             # Unique per call, not just per object_type_id — a purely
-            # entity-scoped _job_id gets silently deduped by ARQ against its
-            # own completed-job result cache (keep_result=86400) for any
-            # later edit within 24h of the first, not just genuinely
-            # in-flight jobs. See object_service._enqueue_index_job.
+            # entity-scoped _job_id would collapse against an earlier call's
+            # job while it is still queued or in progress (ARQ dedups on that
+            # hash; a completed job leaves no result key, keep_result = 0).
+            # See object_service._enqueue_index_job.
             _job_id=f"index_object_type_{db_object_type.id}_{uuid.uuid4().hex}",
         )
     except Exception:
@@ -453,8 +455,8 @@ async def update_object_type(
         await arq_pool.enqueue_job(
             "index_object_type_job",
             str(object_type_id),
-            # See create_object_type above — unique per call to avoid ARQ's
-            # 24h completed-job dedup silently dropping later edits.
+            # See create_object_type above — unique per call, because ARQ
+            # dedups on the job hash of a queued or executing job only.
             _job_id=f"index_object_type_{object_type_id}_{uuid.uuid4().hex}",
         )
     except Exception:
@@ -552,16 +554,23 @@ async def get_descendant_type_ids(db: AsyncSession, type_id: uuid.UUID) -> List[
     return [row[0] for row in result.all()]
 
 
-async def delete_object_type(
-    db: AsyncSession, object_type_id: uuid.UUID, actor_id: uuid.UUID
-) -> bool:
+async def load_deletable_object_type(
+    db: AsyncSession, object_type_id: uuid.UUID
+) -> tuple[ObjectType, List[uuid.UUID]] | None:
+    """The type plus its cascade set, or ``None`` when it does not exist.
+
+    The synchronous half of the delete (331.2-13): existence and the 290 D-15
+    lock check, so the DELETE route can answer 404/409 before it admits the
+    worker task. ``ValueLockConflict`` propagates unchanged. The delete itself
+    runs the same checks again inside its own transaction — the state may have
+    changed between admission and run.
+    """
     result = await db.execute(
         select(ObjectType).where(ObjectType.id == object_type_id)
     )
     object_type = result.scalar_one_or_none()
     if not object_type:
-        return False
-    old_values = model_to_dict(object_type)
+        return None
     # D-04: collect the descendant set BEFORE the delete commits (the CTE
     # reads the parent chain — the type is gone afterwards).
     descendant_type_ids = await collect_descendant_type_ids(db, object_type.id)
@@ -569,26 +578,52 @@ async def delete_object_type(
     # deletable — a locked descendant protects the whole subtree. Fresh
     # persisted markers under FOR SHARE, before any translation purge/audit.
     await assert_types_deletable(db, descendant_type_ids)
-    descendant_schema_ids = {
-        str(row[0]): row[1]
-        for row in (
+    return object_type, descendant_type_ids
+
+
+async def delete_object_type(
+    db: AsyncSession, object_type_id: uuid.UUID, actor_id: uuid.UUID
+) -> bool:
+    loaded = await load_deletable_object_type(db, object_type_id)
+    if loaded is None:
+        return False
+    object_type, descendant_type_ids = loaded
+    old_values = model_to_dict(object_type)
+    # D-17: capture the blobs of exactly the rows this cascade removes, inside
+    # the transaction that removes them. Only the type's OWN Objects: the
+    # descendants in `descendant_type_ids` are disassociated, not deleted
+    # (assert_types_deletable has loaded the whole subtree into the session, so
+    # SQLAlchemy nullifies their parent_id), and their Objects and blobs
+    # survive with them. `object_type_id` is already a uuid.UUID.
+    storage_keys = list(
+        (
             await db.execute(
-                select(ObjectType.id, ObjectType.schema_id).where(
-                    ObjectType.id.in_([uuid.UUID(tid) for tid in descendant_type_ids])
-                )
+                select(ObjectFile.storage_key)
+                .join(Object, Object.id == ObjectFile.object_id)
+                .where(Object.object_type_id == object_type_id)
             )
-        ).all()
-    }
-    # MULTI-07 / D-15: purge the translations of everything the cascade removes
-    # (no DB-level backstop exists for the polymorphic entity_id).
-    await delete_dependent_translations(
-        db, object_type_ids=[uuid.UUID(tid) for tid in descendant_type_ids]
+        ).scalars().all()
     )
-    await delete_dependent_record_permissions(
-        db, object_type_ids=[uuid.UUID(tid) for tid in descendant_type_ids]
-    )
+    # MULTI-07 / D-15: purge the translations of everything the delete removes
+    # (no DB-level backstop exists for the polymorphic entity_id). Scoped to the
+    # deleted type: a descendant survives the delete (disassociated, parent_id
+    # -> NULL), so its translations must stay. The attribute and value scopes
+    # inside the collector still reach a surviving descendant's values of an
+    # attribute that dies with the deleted type, so nothing is orphaned.
+    await delete_dependent_translations(db, object_type_ids=[object_type_id])
+    # Same scope for the record permissions: absence of a row means ALLOW, so
+    # deleting a surviving descendant's DENY row would silently widen access.
+    await delete_dependent_record_permissions(db, object_type_ids=[object_type_id])
     await audit_log(db, "object_types", object_type_id, "DELETE", actor_id,
                     old_values=old_values, new_values=None)
+    # NEW-A (331.2-11): remove the type's own Objects set-based, before the type
+    # row. Their values, refs in both directions, files, comments, classification
+    # labels and write-protection releases go with them through the DB's
+    # ON DELETE CASCADE, so the delete no longer loads a single Object or
+    # ObjectValue into this process. Scope is exactly this type: the descendants
+    # in `descendant_type_ids` are disassociated and keep their Objects (see the
+    # D-17 note above).
+    await delete_objects_where(db, Object.object_type_id == object_type_id)
     # Break the object_types.label_attribute_id <-> object_type_attributes.object_type_id
     # FK cycle before deleting — when an ObjectType's label points at one of its
     # own attributes, SQLAlchemy's unit-of-work can't linearize the cascade
@@ -598,30 +633,33 @@ async def delete_object_type(
         await db.flush()
     await db.delete(object_type)
     await db.commit()
+    # D-17: the ObjectFile rows are gone before any blob is touched; a failed
+    # delete only leaves a logged orphan for the consistency sweep (D-16).
+    await delete_blobs_best_effort(storage_keys)
     # D-16: every schema-changing path goes through the one refresh seam. A
     # deleted type has no definition left to resolve, so this resolves no row
     # and writes nothing — an Elasticsearch mapping cannot drop a field without
     # a reindex, and the per-type field names never collide with a survivor.
     await refresh_index_mapping(object_type_id)
-    # D-20: Remove from Elasticsearch (best-effort) — descendant_type_ids already
-    # includes object_type_id itself (see collect_descendant_type_ids docstring),
-    # plus every descendant type cascade-deleted alongside it in Postgres.
+    # D-20: Remove the deleted type's documents from Elasticsearch (best-effort).
+    # Only this type: its descendants survive the delete with their Objects, so
+    # their documents must stay in the index.
     try:
         arq_pool = await get_arq_pool()
-        for type_id in descendant_type_ids:
-            await arq_pool.enqueue_job(
-                "remove_object_type_job",
-                str(type_id),
-                str(descendant_schema_ids.get(type_id, object_type.schema_id)),
-                # Unique per call — see create_object_type above.
-                _job_id=f"remove_object_type_{type_id}_{uuid.uuid4().hex}",
-            )
+        await arq_pool.enqueue_job(
+            "remove_object_type_job",
+            str(object_type_id),
+            str(object_type.schema_id),
+            # Unique per call — see create_object_type above.
+            _job_id=f"remove_object_type_{object_type_id}_{uuid.uuid4().hex}",
+        )
     except Exception:
         pass
-    # D-15 cascade: the DB-level cascade above removed the type's Object rows
-    # and their ObjectValue/ObjectRef rows too, so the full entity family must
-    # be invalidated — otherwise a 300s entity-cache entry keeps serving a
-    # deleted object/value/ref after DELETE /object-types/{id}.
+    # D-15 cascade: the type's own Object rows are gone along with their
+    # ObjectValue/ObjectRef rows, so that entity family must be invalidated —
+    # otherwise a 300s entity-cache entry keeps serving a deleted object/value/ref
+    # after DELETE /object-types/{id}. They are disassociated, not deleted,
+    # for a surviving descendant (see the D-17 note above).
     await invalidate_entity_cache("object_type")
     await invalidate_entity_cache("object_type_attribute")
     await invalidate_entity_cache("object")

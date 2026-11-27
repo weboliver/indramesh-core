@@ -1,0 +1,154 @@
+{{- /*
+opensearch-demo-user-cleanup-job.yaml — Phase 332.1 (SEC-HARD-06, D-06/D-07/D-15).
+
+The OpenSearch wrapper image ships an admin-only internal_users.yml, so a FRESH
+security index never contains the six demo users. The index lives on the
+opensearch PVC and survives an image change, so an UPGRADED install keeps what
+its old image wrote. This post-install/post-upgrade hook runs the same
+maintenance verb the Compose backend runs from start.sh —
+`python -m app.maintenance remove-opensearch-demo-users` — which deletes the
+five non-reserved users and reports the reserved `kibanaserver` with the
+one-time volume-reset warning (docs/DEPLOYMENT.md).
+
+A Job MAY carry a container command: the "no container command and no container
+arguments" contract belongs to the OpenSearch StatefulSet alone (its server
+settings travel as environment variables). Do not "fix" this template by
+removing the command.
+
+This Job is a RELEASE HOOK: a non-zero exit fails `helm install` / `helm
+upgrade` even though every workload was already applied. The verb exits 2 only
+when the cleanup itself failed (a reserved/exposed `kibanaserver` keeps exit 0),
+so a failed release here reports a cleanup that did not finish. Its bounds are
+therefore its own (`opensearch.demoUserCleanup.*`), sized for the verb's retry
+budget — never the migration values, whose 300 s ceiling is shorter than one
+full cleanup pass.
+
+The two NetworkPolicies are the matched pair for this hook pod. The namespace
+runs default-deny-all, so the hook needs its own source-side egress half AND a
+destination-side ingress half on the opensearch pod; without the ingress half a
+policy-enforcing CNI drops the call at the destination. DNS is already covered
+by the chart's namespace-wide allow-dns-egress.
+*/ -}}
+{{- if .Values.apps.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: indramesh-opensearch-demo-user-cleanup-{{ .Release.Revision }}
+  namespace: indramesh
+  labels:
+    app.kubernetes.io/managed-by: Helm
+  annotations:
+    meta.helm.sh/release-name: {{ .Release.Name }}
+    meta.helm.sh/release-namespace: {{ .Release.Namespace }}
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-delete-policy": before-hook-creation
+spec:
+  # Own bounds (opensearch.demoUserCleanup), not the migration Job's: see the
+  # header and values.yaml. A non-zero exit here fails the release.
+  backoffLimit: {{ .Values.opensearch.demoUserCleanup.backoffLimit }}
+  activeDeadlineSeconds: {{ .Values.opensearch.demoUserCleanup.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: indramesh-opensearch-demo-user-cleanup
+    spec:
+      restartPolicy: Never
+      # Bounded same-image gate (mirrors the maintenance Jobs' wait-valkey): the
+      # cleanup must not begin until OpenSearch accepts TCP connections.
+      initContainers:
+        - name: wait-opensearch
+          image: "{{ .Values.apps.backend.image.repository }}:{{ .Values.apps.backend.image.tag }}"
+          imagePullPolicy: {{ .Values.apps.backend.image.pullPolicy }}
+          command: ["sh", "-ec", "for i in $(seq 1 {{ .Values.opensearch.demoUserCleanup.wait.attempts }}); do timeout 2 bash -c 'exec 3<>/dev/tcp/opensearch/9200' >/dev/null 2>&1 && exit 0; sleep {{ .Values.opensearch.demoUserCleanup.wait.sleepSeconds }}; done; echo 'opensearch:9200 not reachable after {{ .Values.opensearch.demoUserCleanup.wait.attempts }} attempts'; exit 1"]
+          securityContext:
+            {{- include "indramesh.restrictedSecurityContext" . | nindent 12 }}
+      containers:
+        - name: remove-demo-users
+          image: "{{ .Values.apps.backend.image.repository }}:{{ .Values.apps.backend.image.tag }}"
+          imagePullPolicy: {{ .Values.apps.backend.image.pullPolicy }}
+          command: ["python", "-m", "app.maintenance", "remove-opensearch-demo-users"]
+          securityContext:
+            {{- include "indramesh.restrictedSecurityContext" . | nindent 12 }}
+          env:
+            # Phase 298 (D-15): no ENVIRONMENT on this Job, so LOG_FORMAT is
+            # declared explicitly to render JSON like every other process.
+            {{- include "indramesh.loggingEnv" . | nindent 12 }}
+            # The credentials the backend already holds — no new Secret and no
+            # new network path. The same secretKeyRef the StatefulSet uses.
+            - name: OPENSEARCH_URL
+              value: "http://opensearch:9200"
+            # Phase 332.1 (SEC-HARD-06, WR-04): the cleanup is opt-in. This Job
+            # targets the bundled StatefulSet by name and nothing else, so it is
+            # the one place that may enable the destructive verb.
+            - name: OPENSEARCH_DEMO_CLEANUP
+              value: "enabled"
+            - name: OPENSEARCH_USERNAME
+              value: {{ .Values.opensearch.user | quote }}
+            - name: OPENSEARCH_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: indramesh-opensearch
+                  key: OPENSEARCH_PASSWORD
+          # Read-only root (restricted helper) requires an explicit writable
+          # volume for the Python temporary directory (D-15).
+          volumeMounts:
+            - name: cleanup-tmp
+              mountPath: /tmp
+      volumes:
+        - name: cleanup-tmp
+          emptyDir: {}
+{{- if .Values.networkPolicies.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-opensearch-demo-user-cleanup-egress
+  namespace: indramesh
+  labels:
+    app.kubernetes.io/managed-by: Helm
+  annotations:
+    meta.helm.sh/release-name: {{ .Release.Name }}
+    meta.helm.sh/release-namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: indramesh-opensearch-demo-user-cleanup
+  policyTypes: [Egress]
+  egress:
+    # The source-side half of the matched pair; the destination-side half is
+    # allow-opensearch-demo-user-cleanup-ingress below.
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: opensearch
+      ports:
+        - protocol: TCP
+          port: 9200
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-opensearch-demo-user-cleanup-ingress
+  namespace: indramesh
+  labels:
+    app.kubernetes.io/managed-by: Helm
+  annotations:
+    meta.helm.sh/release-name: {{ .Release.Name }}
+    meta.helm.sh/release-namespace: {{ .Release.Namespace }}
+spec:
+  # Additive destination-side half: the chart's allow-opensearch-ingress admits
+  # only backend/worker, so this hook needs its own clause on the opensearch pod.
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: opensearch
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: indramesh-opensearch-demo-user-cleanup
+      ports:
+        - protocol: TCP
+          port: 9200
+{{- end }}
+{{- end }}

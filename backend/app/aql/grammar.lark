@@ -19,7 +19,7 @@ expression: or_expr
 ?atom: "(" expression ")"
      | condition
 
-condition: objecttype_condition | attr_condition | having_condition
+condition: objecttype_condition | attr_condition | having_condition | system_date_condition
 
 // AQL-09: `objectType IN ("A", "B")` multi-type filter. Kept as a second
 // alternative on the same rule (not a `->`-aliased separate rule) so
@@ -47,7 +47,23 @@ having_condition: "object"i "HAVING"i REF_FN "(" expression ("," "refType"i "IN"
 
 attr_condition: STRING CMP_OP value
 
-value: STRING | NUMBER | BOOL
+// `created`/`updated` are condition keywords on the object's own timestamp
+// columns (D-14), never attributes — deliberately NOT part of `value`.
+// SYSTEM_DATE_FIELD is a named terminal so it survives into the tree; the
+// contextual (LALR) lexer only matches it where this rule is expected, so
+// `ORDER BY created` keeps reading `created` as a plain NAME.
+system_date_condition: SYSTEM_DATE_FIELD CMP_OP value
+
+// `value: ... | date_fn` — a relative date function is a *value*, never a
+// STRING. That keeps a text attribute whose literal value happens to be
+// `now(-7d)` a text comparison (PITFALLS: "relative dates as magic STRING").
+value: STRING | NUMBER | BOOL | date_fn
+
+// A date function with an optional list of offsets: `now()`,
+// `now(-7d)`, `now(-2h 15m)`, `endOfMonth(-90d)`. CEILING: the trailing `*`
+// only terminates on `)` or WS, so an unterminated list (`now(-7d `) fails
+// with "expected )" — no partial match is possible.
+date_fn: DATE_FN "(" OFFSET* ")"
 
 // VERIFIED FIX (review, 2026-07-30): "ORDER" "BY" must live directly in this
 // rule, not in a combined terminal — Lark terminals do NOT respect %ignore WS
@@ -57,7 +73,21 @@ value: STRING | NUMBER | BOOL
 // instead greedily match the boolean OR keyword out of "ORDER" and choke on
 // the leftover "DER". Only %ignore-eligible rules (not terminals) may have
 // whitespace between their tokens.
-order_by: "ORDER"i "BY"i NAME ORDER_DIRECTION?
+order_by: "ORDER"i "BY"i order_key ("," order_key)*
+
+// One sort key: a field plus its optional direction. The comma-separated list
+// is the sort priority — the first key is the primary one (QRY-02). Each key
+// carries its own direction, so `ORDER BY a DESC, b` means "a descending, then
+// b ascending".
+order_key: order_field ORDER_DIRECTION?
+
+// A sort field is either a bare NAME (`ORDER BY name`) or a quoted STRING
+// (`ORDER BY "Serial Number"`). The quoted form is how an attribute name with
+// spaces or case-sensitive spelling survives the grammar. Only NAME/STRING are
+// accepted at the field position, so a direction word (`ORDER BY desc`) is read
+// as a field name and never as a direction: a direction token exists solely
+// *after* a field.
+order_field: NAME | STRING
 
 STRING: "\"" (/[^\"]+/)? "\""
 
@@ -66,6 +96,18 @@ NUMBER: /-?\d+(\.\d+)?/
 BOOL: "true"i | "false"i
 
 CMP_OP: "=" | "!=" | ">" | "<" | ">=" | "<=" | "~"
+
+// Relative date functions (D-12). Case-insensitive so `NOW()`/`startofday()`
+// parse; the transformer canonicalizes the spelling before building its
+// placeholder and `date_fns.resolve_date_fn` validates against the exact names.
+DATE_FN: "now"i | "startOfDay"i | "endOfDay"i | "startOfWeek"i | "endOfWeek"i | "startOfMonth"i | "endOfMonth"i | "startOfYear"i | "endOfYear"i
+
+// One offset term: optional sign, integer, one of m/h/d/w. Lowercase unit
+// letters only (D-12) — `7D` is a parse error, not an hour.
+OFFSET: /[+-]?[0-9]+[mhdw]/
+
+// `created`/`updated` as condition keys (D-14).
+SYSTEM_DATE_FIELD: "created"i | "updated"i
 
 NOT_OP: "NOT"i
 OBJECTTYPE_KW: "objectType"i

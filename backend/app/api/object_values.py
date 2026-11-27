@@ -23,6 +23,8 @@ from app.api.pagination import REFERENCE_DEFAULT_LIMIT, MAX_LIMIT
 from app.services.object_value_service import (
     create_object_value, list_object_values, get_object_value,
     update_object_value, delete_object_value, synthesize_system_bindings,
+    finalize_value_write, load_written_values,
+    VALUE_WRITE_NOOP_ATTRIBUTE,
     _resolve_select_display_in_place,
     _resolve_display_in_place_lang,
 )
@@ -82,6 +84,74 @@ async def _object_id_for_value(
     ).scalar_one_or_none()
 
 
+async def _object_type_id_for_object(
+    db: AsyncSession, object_id: uuid.UUID
+) -> uuid.UUID | None:
+    """The owning Object's ObjectType id (the composite close needs it)."""
+    return (
+        await db.execute(
+            sa_select(Object.object_type_id).where(Object.id == object_id)
+        )
+    ).scalar_one_or_none()
+
+
+async def _write_target_for_value(
+    db: AsyncSession, value_id: uuid.UUID
+) -> tuple[uuid.UUID, uuid.UUID, str | None] | None:
+    """``(object_id, object_type_id, attribute_name)`` of one value's write close.
+
+    Resolved BEFORE the write (a delete removes the row): the composite close
+    needs the owning Object for its outbox row and its `Updated` touch, and the
+    attribute's name decides whether an `Updated` touch is allowed at all (the
+    service's own rule: `Created`/`Updated` are never touched).
+    """
+    row = (
+        await db.execute(
+            sa_select(Object.id, Object.object_type_id, ObjectTypeAttribute.name)
+            .select_from(ObjectValue)
+            .join(Object, ObjectValue.object_id == Object.id)
+            .join(
+                ObjectTypeAttribute,
+                ObjectValue.object_type_attribute_id == ObjectTypeAttribute.id,
+            )
+            .where(ObjectValue.id == value_id)
+        )
+    ).first()
+    return (row[0], row[1], row[2]) if row else None
+
+
+async def _attribute_name_for_value(
+    db: AsyncSession, *, value_id: uuid.UUID | None = None,
+    ota_id: uuid.UUID | None = None,
+) -> str | None:
+    """The attribute's name, without loading a relationship (async-safe)."""
+    stmt = sa_select(ObjectTypeAttribute.name).select_from(ObjectTypeAttribute)
+    if value_id is not None:
+        stmt = stmt.join(
+            ObjectValue, ObjectValue.object_type_attribute_id == ObjectTypeAttribute.id
+        ).where(ObjectValue.id == value_id)
+    else:
+        stmt = stmt.where(ObjectTypeAttribute.id == ota_id)
+    return (await db.execute(stmt)).scalar_one_or_none()
+
+
+def _touches_updated(attribute_name: str | None) -> bool:
+    """The service's own rule, applied by the caller of the composite close."""
+    return attribute_name not in ("Created", "Updated")
+
+
+async def _reload_written_value(db: AsyncSession, value: ObjectValue) -> ObjectValue:
+    """Serve the written row with its attribute loaded — never lazily.
+
+    The `commit=False` service path returns a flushed row without its
+    `object_type_attribute`; the response model reads `attribute_name` from that
+    relationship. A synthetic (never persisted) system-Name result is returned
+    as-is — it carries its attribute already.
+    """
+    loaded = await load_written_values(db, [value.id])
+    return loaded[0] if loaded else value
+
+
 router = APIRouter(prefix="/object-values", tags=["object-values"])
 
 
@@ -91,6 +161,11 @@ async def create_object_value_route(
     db: AsyncSession = Depends(get_db),
     current_user: UserResponse = Depends(require_permission("object-values", "create"))
 ):
+    # PERF-FIX-07 (H2): the write is ONE transaction — the value row, the
+    # `Updated` touch and one pre-marked outbox row — closed by ONE commit, one
+    # enqueue and one purge (finalize_value_write). Every guard and the
+    # per-value audit/hook stay exactly where they were: they run inside the
+    # service call, before its `commit=False` early return.
     try:
         if not current_user.is_superuser:
             await assert_record_action_allowed(
@@ -104,14 +179,33 @@ async def create_object_value_route(
                 # lands, so a stored `write` DENY blocks this path too.
                 action="create",
             )
-        return await create_object_value(db, value, current_user.id)
+        object_type_id = await _object_type_id_for_object(db, value.object_id)
+        attribute_name = await _attribute_name_for_value(
+            db, ota_id=value.object_type_attribute_id
+        )
+        written = await create_object_value(
+            db, value, current_user.id,
+            commit=False, emit_index_outbox=False, invalidate_cache=False,
+        )
+        if not getattr(written, VALUE_WRITE_NOOP_ATTRIBUTE, False):
+            await finalize_value_write(
+                db,
+                object_id=value.object_id,
+                object_type_id=object_type_id,
+                actor_id=current_user.id,
+                operation="object.value.create",
+                touch_updated=_touches_updated(attribute_name),
+            )
     except ValueLockConflict as e:
+        await db.rollback()
         raise HTTPException(status_code=409, detail=str(e))
     except ValueError as e:
+        await db.rollback()
         msg = str(e)
         if msg in ("Object not found", "Object type attribute not found"):
             raise HTTPException(status_code=404, detail=msg)
         raise HTTPException(status_code=400, detail=msg)
+    return await _reload_written_value(db, written)
 
 
 @router.get("/", response_model=List[ObjectValueResponse])
@@ -139,6 +233,10 @@ async def list_object_values_route(
         db, str(current_user.id), current_user.is_superuser
     )
     if object_ids is not None:
+        # Unbounded on purpose (PERF-FIX-06): this branch's row set is named by a
+        # client-supplied id list, and a permission answer is never derived from
+        # a client list — it keeps today's clause and its own hidden/
+        # attribute-type clauses untouched.
         # An explicitly empty batch filter returns nothing — never the
         # unfiltered branch (a filter that is skipped is a leak).
         conditions = await visible_value_conditions(
@@ -184,8 +282,13 @@ async def list_object_values_route(
         # record DENY, the attribute-type-level record DENY and is_hidden are
         # composed into WHERE clauses — never a post-hoc Python filter, which
         # would be bypassed by (or leak through) the list cache.
+        # PERF-FIX-06: this branch's object row set is exactly the requested
+        # Object (the base filter is `object_values.object_id == object_id`), so
+        # the object DENY set is resolved once with that bound and the items
+        # query and its count share the array.
         conditions = await visible_value_conditions(
-            db, str(current_user.id), current_user.is_superuser, role_ids=role_ids
+            db, str(current_user.id), current_user.is_superuser,
+            role_ids=role_ids, object_ids=[object_id],
         )
         base_filters = [ObjectValue.object_id == object_id]
         query = _with_visibility(sa_select(ObjectValue), conditions).where(*base_filters)
@@ -344,6 +447,7 @@ async def update_object_value_route(
     db: AsyncSession = Depends(get_db),
     current_user: UserResponse = Depends(require_permission("object-values", "update"))
 ):
+    # PERF-FIX-07 (H2): same one-transaction close as the create route.
     try:
         # D-05 (317-03 exit 6/7): the owning object and the attribute type are
         # both resolved before the row is touched. `update` expands to
@@ -361,14 +465,33 @@ async def update_object_value_route(
                     ),
                     action="update",
                 )
-        value = await update_object_value(db, value_id, value_update, current_user.id)
+        target = await _write_target_for_value(db, value_id)
+        written = await update_object_value(
+            db, value_id, value_update, current_user.id,
+            commit=False, emit_index_outbox=False, invalidate_cache=False,
+        )
+        if (
+            written is not None
+            and target is not None
+            and not getattr(written, VALUE_WRITE_NOOP_ATTRIBUTE, False)
+        ):
+            await finalize_value_write(
+                db,
+                object_id=target[0],
+                object_type_id=target[1],
+                actor_id=current_user.id,
+                operation="object.value.update",
+                touch_updated=_touches_updated(target[2]),
+            )
     except ValueLockConflict as e:
+        await db.rollback()
         raise HTTPException(status_code=409, detail=str(e))
     except ValueError as e:
+        await db.rollback()
         raise HTTPException(status_code=400, detail=str(e))
-    if not value:
+    if not written:
         raise HTTPException(status_code=404, detail="Object value not found")
-    return value
+    return await _reload_written_value(db, written)
 
 
 @router.delete("/{value_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -377,6 +500,9 @@ async def delete_object_value_route(
     db: AsyncSession = Depends(get_db),
     current_user: UserResponse = Depends(require_permission("object-values", "delete"))
 ):
+    # PERF-FIX-07 (H2): the delete's audit row, translation purge and change hook
+    # stay in the service; this route owns the single commit, the outbox row and
+    # the purge.
     try:
         if not current_user.is_superuser:
             object_id = await _object_id_for_value(db, value_id)
@@ -390,10 +516,26 @@ async def delete_object_value_route(
                     ),
                     action="delete",
                 )
-        deleted = await delete_object_value(db, value_id, current_user.id)
+        # Resolved BEFORE the delete: the row (and its joins) are gone after it.
+        target = await _write_target_for_value(db, value_id)
+        deleted = await delete_object_value(
+            db, value_id, current_user.id,
+            commit=False, emit_index_outbox=False, invalidate_cache=False,
+        )
+        if deleted and target is not None:
+            await finalize_value_write(
+                db,
+                object_id=target[0],
+                object_type_id=target[1],
+                actor_id=current_user.id,
+                operation="object.value.delete",
+                touch_updated=_touches_updated(target[2]),
+            )
     except ValueLockConflict as e:
+        await db.rollback()
         raise HTTPException(status_code=409, detail=str(e))
     except ValueError as e:
+        await db.rollback()
         raise HTTPException(status_code=400, detail=str(e))
     if not deleted:
         raise HTTPException(status_code=404, detail="Object value not found")

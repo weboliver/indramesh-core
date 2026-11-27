@@ -1,5 +1,6 @@
 import { Button } from './Button'
 import { useTranslation } from 'react-i18next'
+import helpExamples from '../data/aql-help-examples.json'
 
 const TECHNICAL_OPERATORS = {
   equals: '=',
@@ -11,19 +12,11 @@ const TECHNICAL_OPERATORS = {
   contains: '~',
 }
 
-const TECHNICAL_EXAMPLES = {
-  equals: '"Name" = "Server-01"',
-  notEquals: '"Status" != "Retired"',
-  greaterThan: '"Priority" > 3',
-  lessThan: '"Priority" < 3',
-  greaterThanOrEqual: '"Priority" >= 3',
-  lessThanOrEqual: '"Priority" <= 3',
-  contains: '"Description" ~ "server"',
-  boolean: 'objectType = "Server" AND ("Status" = "Active" OR "Status" = "Pending")',
-  objectType: 'objectType = "Server"\nobjectType IN ("Server", "Laptop")\nobjectTypeAndChildren("Hardware")',
-  reference: 'object HAVING outR(objectType = "Server") AND object HAVING inR(objectType = "Rack", refType IN ("Located In"))',
-  orderBy: 'objectType = "Server" ORDER BY updated DESC',
-}
+// The examples live in a data file because two consumers read them: this modal
+// (display) and backend/tests/test_aql_parser.py (every line parses with the
+// real grammar). One source, so the help cannot advertise a form the parser
+// rejects.
+const TECHNICAL_EXAMPLES = helpExamples
 
 // Static AQL syntax reference modal (HELP-02, Plan 196-01). 100% static
 // content — no data hooks, no state, no interactivity beyond Close/backdrop
@@ -123,6 +116,7 @@ export default function AqlSyntaxHelpModal({ onClose }) {
               {t('aql.order_by_description', 'Sort results with ORDER BY, followed by name, created, or updated, and an optional ASC or DESC direction (default ASC).')}
             </p>
             <pre className="font-mono text-sm whitespace-pre-wrap bg-muted rounded-md p-2">{TECHNICAL_EXAMPLES.orderBy}</pre>
+            <pre className="font-mono text-sm whitespace-pre-wrap bg-muted rounded-md p-2">{TECHNICAL_EXAMPLES.relativeDate}</pre>
           </div>
         </div>
       </div>

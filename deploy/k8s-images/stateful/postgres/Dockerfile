@@ -1,9 +1,11 @@
 # deploy/k8s-images/stateful/postgres/Dockerfile — the own Postgres image of
 # Phase 312.1 (D-10/D-11/D-12, PGAGE-01/PGAGE-02): Apache AGE and pgvector
-# compiled from pinned upstream sources onto the UNCHANGED base line
-# (postgres:18.4-alpine — musl + major 18, so the existing postgres18_data
-# directory is reused exactly as it is: no dump, no restore, no collation
-# change), plus the two restart-time server settings baked in:
+# compiled from pinned upstream sources onto the base line (postgres:18.7-alpine
+# since Phase 333 plan 333-16 — the 18.5–18.7 security fixes, whose composite-type
+# defense in CVE-2026-6460 changes the C-extension ABI and therefore requires
+# both extensions to be rebuilt against that base; musl + major 18 unchanged, so
+# the existing postgres18_data directory is reused exactly as it is: no dump, no
+# restore, no collation change), plus the two restart-time server settings baked in:
 #   shared_preload_libraries = 'age'    (merged into any operator-configured list)
 #   wal_level = logical                 (enforced)
 #
@@ -18,7 +20,7 @@
 # (D-13).
 
 # --- build stage: compile both extensions from pinned upstream sources --------
-FROM postgres:18.4-alpine AS age-build
+FROM postgres:18.7-alpine AS age-build
 
 # Pinned sources and why these lines:
 #   * Apache AGE 1.8.0 for PostgreSQL 18 — the official Apache source release
@@ -70,7 +72,7 @@ RUN set -eux; \
     make with_llvm=no install
 
 # --- runtime stage: the same base, only the extensions' artifacts -------------
-FROM postgres:18.4-alpine
+FROM postgres:18.7-alpine
 
 # Only the runtime pieces cross the stage boundary: the two shared libraries
 # and each extension's control and SQL files, in the image's own PostgreSQL

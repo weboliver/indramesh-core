@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import ApiClient, User, Role, UserRole
 from app.schemas.api_client import ApiClientCreate, ApiClientUpdate
-from app.services.auth_service import get_password_hash
+from app.services.auth_service import get_password_hash_async
 from app.services.cache_service import invalidate_user_permissions_cache
 from app.services.audit_service import audit_log, model_to_dict
 
@@ -38,7 +38,7 @@ async def create_api_client(
     service_user = User(
         username=username,
         email=f"{username}@indramesh.local",
-        password_hash=get_password_hash(secrets.token_urlsafe(32)),  # unguessable, never used for login
+        password_hash=await get_password_hash_async(secrets.token_urlsafe(32)),  # unguessable, never used for login
         is_active=True,
         is_service_account=True,
     )

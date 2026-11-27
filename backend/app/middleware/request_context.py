@@ -132,11 +132,12 @@ class RequestContextMiddleware:
             except Exception as exc:
                 if response_started:
                     raise
-                # An exception raised outside ExceptionHandlerMiddleware (e.g.
-                # a non-numeric Content-Length in MaximumContentLengthMiddleware)
-                # must still yield the JSON 500 envelope — and must not be
+                # An exception raised outside ExceptionHandlerMiddleware must
+                # still yield the JSON 500 envelope — and must not be
                 # re-raised, or Starlette's ServerErrorMiddleware would send a
                 # second plain-text 500 and uvicorn a second error record.
+                # MaximumBodySizeMiddleware answers a malformed Content-Length
+                # itself (400), so it never arrives here as an exception.
                 _module_logger.error(
                     "unhandled exception outside the exception handler",
                     exc_info=exc,

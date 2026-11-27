@@ -48,7 +48,12 @@ def _count_conditions(tree: Tree, max_conditions: int = _MAX_CONDITIONS) -> int:
 
     def _walk(node: Tree | Token) -> None:
         if isinstance(node, Tree):
-            if node.data in ("attr_condition", "objecttype_condition", "having_condition"):
+            if node.data in (
+                "attr_condition",
+                "objecttype_condition",
+                "having_condition",
+                "system_date_condition",
+            ):
                 count[0] += 1
                 if count[0] > max_conditions:
                     raise AQLValidationError(

@@ -1,0 +1,14 @@
+{
+  "equals": "\"Name\" = \"Server-01\"",
+  "notEquals": "\"Status\" != \"Retired\"",
+  "greaterThan": "\"Priority\" > 3",
+  "lessThan": "\"Priority\" < 3",
+  "greaterThanOrEqual": "\"Priority\" >= 3",
+  "lessThanOrEqual": "\"Priority\" <= 3",
+  "contains": "\"Description\" ~ \"server\"",
+  "boolean": "objectType = \"Server\" AND (\"Status\" = \"Active\" OR \"Status\" = \"Pending\")",
+  "objectType": "objectType = \"Server\"\nobjectType IN (\"Server\", \"Laptop\")\nobjectTypeAndChildren(\"Hardware\")",
+  "reference": "object HAVING outR(objectType = \"Server\") AND object HAVING inR(objectType = \"Rack\", refType IN (\"Located In\"))",
+  "orderBy": "objectType = \"Server\" ORDER BY \"Serial Number\" ASC, created DESC",
+  "relativeDate": "\"Warranty End\" >= startOfDay() AND created >= now(-30d)"
+}

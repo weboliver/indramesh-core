@@ -69,6 +69,13 @@ ENV_SECRET_KEYS=(
   JWT_SECRET_KEY
   FERNET_KEY
   ADMIN_PASSWORD
+  # SEC-HARD-11 (D-13): the observability Grafana's admin password. Generated
+  # once and never rotated by the installer; like the k3s path it does not
+  # retroactively change an existing `admin` account (the container passes it as
+  # GF_SECURITY_ADMIN_PASSWORD, which Grafana honours only while the account is
+  # still the image default). An existing .env gains the key through
+  # append_missing_grafana_password() below.
+  GRAFANA_ADMIN_PASSWORD
 )
 SECRET_PLACEHOLDER="CHANGE_ME"
 
@@ -95,7 +102,10 @@ generate_secret_value() {  # generate_secret_value [hex|admin|opensearch] — ec
     # shell strings and embedded in `-u user:pass`, so `$`, backtick, quotes,
     # backslash, `:`, `@`, `#`, `!`, `&`, `;`, `*`, `?`, whitespace and the
     # base64 characters `+`/`/`/`=` are all excluded; `_` alone satisfies the
-    # plugin's non-alphanumeric class.
+    # plugin's non-alphanumeric class. `.` joined the allowlist on request
+    # (2026-11-25): it is inert in all four layers — Compose interpolation, the
+    # shell strings, `-u user:pass` and the YAML of internal_users.yml — so it
+    # costs nothing to admit. The GENERATED value still uses `_` only.
     opensearch) printf 'Aa1_%s' "$(openssl rand -base64 48 | tr -dc 'A-Za-z0-9' | cut -c1-48)" ;;
     *) die "secrets" "unknown secret kind '${1}'" ;;
   esac
@@ -106,7 +116,8 @@ generate_secret_value() {  # generate_secret_value [hex|admin|opensearch] — ec
 # (docs.opensearch.org, "Setting up a demo configuration"): 8-100 characters, at
 # least one uppercase, one lowercase, one digit and one special character, drawn
 # only from the characters that survive Compose interpolation, the shell
-# expansions above and `-u user:pass` — `[A-Za-z0-9_-]`. A carried-over value
+# expansions above and `-u user:pass` — `[A-Za-z0-9_.-]` (`.` admitted
+# 2026-11-25: inert in every one of those layers). A carried-over value
 # (for example the developer machine's old 48-hex search password) passes every
 # presence check but makes the search container exit at start; the fail-closed
 # gate in fill_env_placeholders calls this for OPENSEARCH_PASSWORD, and
@@ -120,7 +131,7 @@ opensearch_password_compliant() {
   printf '%s' "$value" | grep -q '[a-z]' || return 1
   printf '%s' "$value" | grep -q '[0-9]' || return 1
   printf '%s' "$value" | grep -q '[^A-Za-z0-9]' || return 1
-  if printf '%s' "$value" | grep -q '[^A-Za-z0-9_-]'; then
+  if printf '%s' "$value" | grep -q '[^A-Za-z0-9_.-]'; then
     return 1
   fi
   return 0
@@ -181,6 +192,9 @@ _gen_for_key() {  # _gen_for_key <key> — echo a generated value for one secret
     JWT_SECRET_KEY) container_python_value "import secrets; print(secrets.token_urlsafe(32))" ;;
     FERNET_KEY)     container_python_value "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())" ;;
     ADMIN_PASSWORD) generate_secret_value admin ;;
+    # Same alphabet as the administrator password: the value is read from the
+    # installer's report and typed into Grafana's login form.
+    GRAFANA_ADMIN_PASSWORD) generate_secret_value admin ;;
     OPENSEARCH_PASSWORD) generate_secret_value opensearch ;;
     *)              generate_secret_value hex ;;
   esac
@@ -304,7 +318,7 @@ fill_env_placeholders() {  # fill_env_placeholders <env_file>
     # rule would make the search container exit at start, so it is refused here
     # by key name instead (review 2026-10-18, M5).
     if [ "$key" = "OPENSEARCH_PASSWORD" ] && ! opensearch_password_compliant "$value"; then
-      die "secrets" "$key does not satisfy the OpenSearch demo-configuration rule (8-100 characters, at least one uppercase, one lowercase, one digit and one special character, only the characters [A-Za-z0-9_-]) — the search container would exit at start; set a compliant value in $env_file and rerun"
+      die "secrets" "$key does not satisfy the OpenSearch demo-configuration rule (8-100 characters, at least one uppercase, one lowercase, one digit and one special character, only the characters [A-Za-z0-9_.-]) — the search container would exit at start; set a compliant value in $env_file and rerun"
     fi
   done
   return 0
@@ -353,4 +367,89 @@ append_missing_app_db_keys() {
     step "secrets: appended missing ${appended[*]} to $env_file (values not shown)"
   fi
   return 0
+}
+
+# append_missing_grafana_password <env_file>
+# SEC-HARD-11 (D-13): GRAFANA_ADMIN_PASSWORD joined the fail-closed
+# ENV_SECRET_KEYS loop, and that loop refuses a key the env file does not carry.
+# An existing 1.0.1 .env cannot name the key — the template carries it as a
+# comment only, because every active assignment there is a required schema key
+# for a k3s install — so its first rerun would abort in the fill. This helper
+# appends the missing key with a generated value first, the same pre-fill append
+# pattern as append_missing_app_db_keys. An assignment that already exists is
+# never rewritten (the persisted Grafana password must keep matching the
+# grafana_data volume), even when its value is empty: that is the operator's
+# explicit choice, and the container-side guard reports it. The appended key name
+# is reported; the value never is.
+append_missing_grafana_password() {
+  local env_file="${1:?env file required}"
+  local value
+
+  [ -f "$env_file" ] || die "secrets" "environment file missing: $env_file"
+  if grep -qE "^[[:space:]]*GRAFANA_ADMIN_PASSWORD=" "$env_file"; then
+    return 0
+  fi
+  value="$(_gen_for_key GRAFANA_ADMIN_PASSWORD)"
+  [ -n "$value" ] || die "secrets" "secret generation produced no value for GRAFANA_ADMIN_PASSWORD"
+  # A subshell so the restrictive umask never leaks into the caller.
+  (
+    umask 077
+    if [ -s "$env_file" ] && [ -n "$(tail -c1 "$env_file")" ]; then
+      printf '\n' >> "$env_file"
+    fi
+    printf 'GRAFANA_ADMIN_PASSWORD=%s\n' "$value" >> "$env_file"
+  ) || die "secrets" "could not append GRAFANA_ADMIN_PASSWORD to $env_file"
+  step "secrets: appended missing GRAFANA_ADMIN_PASSWORD to $env_file (value not shown)"
+  return 0
+}
+
+# append_missing_schema_defaults <env_file> <schema_file>
+# D-24 upgrade comfort: validate_env_schema refuses an existing .env that lacks
+# a key the template declares, which turned "rerun the installer" into a hand
+# edit for every settings-only key a release adds (measured: the two Valkey pool
+# keys of 331.2 — a 1.0.1 .env never carried them and the k3s installer stopped
+# on both). A key whose template line is an ACTIVE, non-empty, non-placeholder
+# assignment is not a guess: it is the documented default of a value the file
+# cannot carry yet, and appending it leaves behaviour identical to the module
+# default the stack would otherwise use.
+# Never appended, because each of these IS a decision:
+#   * a COMMENTED template line — the template's deliberate "leave it to the
+#     module default"; materializing it would change behaviour.
+#   * an empty value or the CHANGE_ME placeholder — a missing secret stays a
+#     hard stop (its own helper or the fill owns it).
+#   * a value carrying a ${...} reference — resolving it is the operator's call.
+#   * a key the file already carries, even with an empty value.
+append_missing_schema_defaults() {
+  local env_file="${1:?env file required}" schema_file="${2:?schema file required}"
+  local key value
+  local -a lines=() names=()
+
+  [ -f "$env_file" ] || die "secrets" "environment file missing: $env_file"
+  [ -f "$schema_file" ] || die "secrets" "schema file missing: $schema_file"
+
+  while IFS= read -r key; do
+    [ -n "$key" ] || continue
+    _is_env_secret_key "$key" && continue
+    # Read the template value inline rather than through dotenv_value(): that
+    # helper lives in the k3s library, and this shared function must stay
+    # callable from either installer.
+    value="$(grep -E "^[[:space:]]*${key}=" "$schema_file" | head -n1 | cut -d= -f2- || true)"
+    [ -n "$value" ] || continue
+    [ "$value" = "$SECRET_PLACEHOLDER" ] && continue
+    case "$value" in *'${'*) continue ;; esac
+    grep -qE "^[[:space:]]*${key}=" "$env_file" && continue
+    lines+=("${key}=${value}")
+    names+=("$key")
+  done < <(dotenv_keys "$schema_file")
+
+  [ "${#lines[@]}" -gt 0 ] || return 0
+
+  (
+    umask 077
+    if [ -s "$env_file" ] && [ -n "$(tail -c1 "$env_file")" ]; then
+      printf '\n' >> "$env_file"
+    fi
+    printf '%s\n' "${lines[@]}" >> "$env_file"
+  ) || die "secrets" "could not append missing schema defaults to $env_file"
+  step "secrets: appended missing schema default(s) to $env_file: ${names[*]}"
 }

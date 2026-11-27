@@ -1,8 +1,7 @@
 import math
 import uuid
 from fastapi import APIRouter, Depends, Query, status
-from sqlalchemy import select, func, or_, and_, cast
-from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+from sqlalchemy import select, func, or_, and_
 from sqlalchemy.orm import aliased
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -58,34 +57,14 @@ async def list_audit_logs(
     seeded in init_service.py and would 403 every non-superuser role.
     """
     # Base query: LEFT JOIN on users table and user_profiles for actor name resolution (D-06)
-    # Attribute name resolution has three paths: the audit row's own
+    # Attribute name resolution has two paths: the audit row's own
     # object_type_attribute_id (works even after the ObjectValue itself is
-    # later deleted), for older rows written before that column existed a
-    # fallback through the still-live ObjectValue row (entity_id) to its
-    # current attribute — recovers the name as long as the value row itself
-    # hasn't since been deleted too — and, for `object_refs` rows, the stored
-    # (object_type_id, from_attribute_name) pair in the `changes` payload.
-    # `object_refs` rows carry no object_type_attribute_id and are not
-    # `object_values`, so without the third path both record arms below miss
-    # them and a hidden or attribute-type-DENIED reference attribute leaks its
-    # name (and the whole `changes` payload) to a restricted caller (WR-01).
+    # later deleted, and covers `object_refs` rows since their write sites
+    # store the declaring attribute's id), and, for older value rows written
+    # before that column existed, a fallback through the still-live
+    # ObjectValue row (entity_id) to its current attribute — recovers the name
+    # as long as the value row itself hasn't since been deleted too.
     FallbackAttr = aliased(ObjectTypeAttribute)
-    RefAttr = aliased(ObjectTypeAttribute)
-    # CREATE rows store the pair under `new`, DELETE rows under `old`; an
-    # UPDATE row only carries the fields it actually changed.
-    ref_object_type_id = func.coalesce(
-        AuditLog.changes["object_type_id"]["new"].astext,
-        AuditLog.changes["object_type_id"]["old"].astext,
-    )
-    ref_attribute_name = func.coalesce(
-        AuditLog.changes["from_attribute_name"]["new"].astext,
-        AuditLog.changes["from_attribute_name"]["old"].astext,
-    )
-    ref_attribute_join = and_(
-        AuditLog.entity_type == "object_refs",
-        RefAttr.object_type_id == cast(ref_object_type_id, PG_UUID(as_uuid=True)),
-        RefAttr.name == ref_attribute_name,
-    )
     query = (
         select(
             AuditLog,
@@ -104,7 +83,6 @@ async def list_audit_logs(
             AuditLog.entity_id == ObjectValue.id,
         ))
         .outerjoin(FallbackAttr, ObjectValue.object_type_attribute_id == FallbackAttr.id)
-        .outerjoin(RefAttr, ref_attribute_join)
         .order_by(AuditLog.created_at.desc())  # D-08: newest first
     )
 
@@ -202,39 +180,55 @@ async def list_audit_logs(
             is_superuser=False,
             role_ids=role_ids,
         )
+        # Fail closed on a reference row whose stored attribute id does not
+        # resolve: a nameless reference, or a legacy row the backfill could
+        # not prove, names an attribute nobody can show is visible, so it is
+        # hidden from a non-superuser. Scoped to `object_refs` on purpose —
+        # the schema/object-type/attribute-type CRUD rows have no owning
+        # attribute and must stay visible (D-12).
+        ref_row_is_resolvable = or_(
+            AuditLog.entity_type != "object_refs",
+            ObjectTypeAttribute.id.is_not(None),
+        )
         if attr_clause is not None:
             visible_attr_types = select(AttributeType.id).where(attr_clause)
             owner_attr_type = func.coalesce(
                 ObjectTypeAttribute.attribute_type_id,
                 FallbackAttr.attribute_type_id,
-                RefAttr.attribute_type_id,
             )
             # The `is_(None)` arm keeps rows with no resolvable owning
             # attribute (the schema/object-type/attribute-type CRUD rows, D-12).
             conditions.append(
-                or_(
-                    owner_attr_type.is_(None),
-                    owner_attr_type.in_(visible_attr_types),
+                and_(
+                    ref_row_is_resolvable,
+                    or_(
+                        owner_attr_type.is_(None),
+                        owner_attr_type.in_(visible_attr_types),
+                    ),
                 )
             )
 
-        # `is_hidden` for all three name-resolution paths. Deliberately NOT
+        # `is_hidden` for both name-resolution paths. Deliberately NOT
         # `value_visibility._hidden_clause`: its `is_hidden IS FALSE` drops
         # every row that has no owning attribute under these OUTER JOINs, so
-        # the coalesce + "no owning attribute" arm is required here.
+        # the coalesce + "no owning attribute" arm is required here. The
+        # fail-closed conjunct sits on the whole arm because the "no owning
+        # attribute" disjunct and the coalesce's `False` default would both
+        # admit an unresolvable reference row.
         conditions.append(
-            or_(
-                and_(
-                    ObjectTypeAttribute.id.is_(None),
-                    FallbackAttr.id.is_(None),
-                    RefAttr.id.is_(None),
+            and_(
+                ref_row_is_resolvable,
+                or_(
+                    and_(
+                        ObjectTypeAttribute.id.is_(None),
+                        FallbackAttr.id.is_(None),
+                    ),
+                    func.coalesce(
+                        ObjectTypeAttribute.is_hidden,
+                        FallbackAttr.is_hidden,
+                        False,
+                    ).is_(False),
                 ),
-                func.coalesce(
-                    ObjectTypeAttribute.is_hidden,
-                    FallbackAttr.is_hidden,
-                    RefAttr.is_hidden,
-                    False,
-                ).is_(False),
             )
         )
 
@@ -244,10 +238,10 @@ async def list_audit_logs(
 
     # Count total over the SAME statement shape as the page query. Every join
     # must be present: the record-permission conditions reference
-    # `object_type_attributes`, the aliased fallback join and the aliased
-    # reference-attribute join, and an omitted join answers a "missing
-    # FROM-clause entry" 500 for a non-superuser. The count must apply the same
-    # predicates, or `total` keeps counting the rows the page drops (WR-01).
+    # `object_type_attributes` and the aliased fallback join, and an omitted
+    # join answers a "missing FROM-clause entry" 500 for a non-superuser. The
+    # count must apply the same predicates, or `total` keeps counting the rows
+    # the page drops (WR-01).
     count_sql = select(func.count()).select_from(
         select(AuditLog.id)
         .outerjoin(User, AuditLog.actor_id == User.id)
@@ -259,7 +253,6 @@ async def list_audit_logs(
             AuditLog.entity_id == ObjectValue.id,
         ))
         .outerjoin(FallbackAttr, ObjectValue.object_type_attribute_id == FallbackAttr.id)
-        .outerjoin(RefAttr, ref_attribute_join)
         .where(*conditions)
         .subquery()
     )

@@ -103,6 +103,18 @@ async def get_object_type_attribute_route(
     current_user: UserResponse = Depends(require_permission("object-type-attributes", "read")),
     lang: str | None = Query(None, description="Resolve name/description in the given language (falls back to schema default language)"),
 ):
+    # Same container gate as the list and the write routes: an attribute in a
+    # container the caller cannot read is indistinguishable from a missing one.
+    if not current_user.is_superuser:
+        existing = await _load_attribute_or_404(db, attribute_id)
+        await assert_container_access(
+            str(current_user.id),
+            current_user.is_superuser,
+            entity_type="object_type",
+            container_id=existing.object_type_id,
+            action="read",
+            not_found_detail=_MISSING_ATTRIBUTE,
+        )
     attribute = await get_object_type_attribute(db, attribute_id, lang)
     if not attribute:
         raise HTTPException(status_code=404, detail="Object type attribute not found")

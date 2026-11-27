@@ -60,6 +60,13 @@ async def list_object_refs_route(
     response: Response = None,
 ):
     if object_ids:
+        # Unbounded on purpose (PERF-FIX-06): this branch's row set is named by
+        # the client-supplied `object_ids` list. An id list from the request is
+        # never a scope a permission answer is derived from, so the object DENY
+        # set stays a sub-select here and the branch keeps its own hidden and
+        # attribute-type clauses untouched. The single-ref read below
+        # (`object_ref_visible`) is the bounded path: its two ends are known
+        # before the query.
         query = (
             sa_select(ObjectRef)
             .where(ObjectRef.from_object_id.in_(object_ids))

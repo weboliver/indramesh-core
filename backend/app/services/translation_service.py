@@ -1351,6 +1351,13 @@ async def collect_dependent_translation_ids(
     Pure read, and it must run before the delete: ``translations.entity_id`` has
     no foreign key, so afterwards the rows that lead to the ids are gone. A
     schema delete passes no ``source_id``, so source-level reference types stay.
+
+    The scope is exactly the given ids plus the rows of the deleted schemas and
+    source — never a ``parent_id`` walk. No ORM delete path lets the
+    ``parent_id ON DELETE CASCADE`` fire: ``ObjectType.children`` has no delete
+    cascade, so a child type is disassociated (``parent_id`` -> NULL) and
+    survives with its translations, while its own attribute and value scopes
+    still reach every row a reference to the deleted type kills.
     """
     collected: dict[str, set[uuid.UUID]] = {
         "object_type": set(),
@@ -1382,6 +1389,8 @@ async def collect_dependent_translation_ids(
             (await db.execute(select(ReferenceType.id).where(or_(*reference_scope)))).scalars()
         )
 
+    # No parent_id walk: a child type is disassociated and survives, and its
+    # translations must stay — see the docstring.
     types = set(object_type_ids)
     if schemas:
         types.update(
@@ -1391,18 +1400,6 @@ async def collect_dependent_translation_ids(
                 )
             ).scalars()
         )
-    # parent_id is ON DELETE CASCADE and a child may live in another schema.
-    frontier = set(types)
-    while frontier:
-        children = set(
-            (
-                await db.execute(
-                    select(ObjectType.id).where(ObjectType.parent_id == _uuid_any(frontier))
-                )
-            ).scalars()
-        )
-        frontier = children - types
-        types |= frontier
     collected["object_type"] = types
 
     attributes = set(attribute_ids)
