@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
-from sqlalchemy import String, Integer, DateTime, ForeignKey, Text, Boolean
+from sqlalchemy import String, Integer, DateTime, ForeignKey, Index, Text, Boolean, text
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base
@@ -36,10 +36,33 @@ class TaskType(str, enum.Enum):
     IMPORT = "IMPORT"
     EXPORT = "EXPORT"
     REINDEX = "REINDEX"
+    # 331.2-13 (PERF-FIX-08): the container deletes run as a worker task, so the
+    # HTTP request only admits the delete and answers 202. Never creatable
+    # through POST /tasks, never schedulable, never retryable — the delete
+    # routes are the only producer (see app.services.container_delete_service).
+    DELETE = "DELETE"
 
 
 class Task(Base):
     __tablename__ = "tasks"
+
+    # 331.2-13 (PERF-FIX-08): at most one ACTIVE delete per container. The two
+    # target columns carry no FK (see their column comment), so a plain unique
+    # constraint would also have to cover the NULL pairs — the partial predicate
+    # is what makes this "one active delete per target" instead of "one task per
+    # target ever". The losing insert in a concurrent admission re-reads and
+    # returns the winner's task id.
+    __table_args__ = (
+        Index(
+            "uq_tasks_active_container_delete",
+            "target_entity_type",
+            "target_entity_id",
+            unique=True,
+            postgresql_where=text(
+                "tasktype = 'DELETE' AND current_status IN ('PENDING', 'RUNNING')"
+            ),
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
@@ -68,6 +91,17 @@ class Task(Base):
     target_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("targets.id", ondelete="CASCADE"), nullable=True
     )
+    # 331.2-13 (PERF-FIX-08): the container a DELETE task removes. Deliberately
+    # FK-free: every scope FK above carries ON DELETE CASCADE, so a delete task
+    # referencing its target through one of them would be removed by the very
+    # delete it is meant to report on. `target_name` keeps the display name
+    # readable after the target is gone. Only the container delete writes these;
+    # `plugin_parameters` stays reserved for validated plugin start input.
+    target_entity_type: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    target_entity_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), nullable=True
+    )
+    target_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     target: Mapped[Optional["Target"]] = relationship("Target", foreign_keys=[target_id])
     export_definition_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("export_definitions.id", ondelete="SET NULL"), nullable=True
@@ -112,11 +146,20 @@ class Task(Base):
     # stops the run, lets it flush its logs and only then records FAILED. Never
     # settable through TaskCreate/TaskUpdate (both stay extra=forbid).
     cancel_requested_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # 331.2-15 (PERF-FIX-09): liveness of the job that is running this task,
+    # written by the job's cancel monitor every HEARTBEAT_INTERVAL_SECONDS in its
+    # own short session. A container delete must be able to tell a dead worker
+    # (restart, crash, SIGKILL) from a live one, and an age rule cannot: with
+    # more than one worker (TUNE-01) a starting worker would fail a delete that
+    # another worker is running. Nullable with no default — rows written before
+    # this revision, and jobs that never heartbeat, fall back to `started_at`.
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     is_permanent: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     # Phase 247 (UX-04, D-12..D-15): server-observed, worker/service-only
     # progress counters. NULL means unknown/not yet observed; a persisted 0
     # is a real known value distinct from NULL. Only
-    # app.services.task_service.update_task_progress ever writes these —
+    # app.services.task_service.update_task_progress and its explicit
+    # reconcile writer ever write these —
     # the public TaskCreate/TaskUpdate schemas forbid the fields entirely
     # (see app/schemas/crud.py); they are exposed only via TaskResponse.
     processed_objects: Mapped[int | None] = mapped_column(Integer, nullable=True)

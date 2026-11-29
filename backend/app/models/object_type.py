@@ -44,6 +44,10 @@ class ObjectType(Base):
 
     schema: Mapped["Schema"] = relationship("Schema", back_populates="object_types")
     parent: Mapped["ObjectType"] = relationship("ObjectType", remote_side="ObjectType.id", back_populates="children")
+    # `children` deliberately has NO passive_deletes: parent_id is ON DELETE
+    # CASCADE at the DB, so letting the DB cascade here would delete the whole
+    # subtree instead of disassociating it (the delete loads the subtree and
+    # SQLAlchemy sets parent_id = NULL).
     children: Mapped[list["ObjectType"]] = relationship("ObjectType", back_populates="parent")
     attributes: Mapped[list["ObjectTypeAttribute"]] = relationship(
         "ObjectTypeAttribute", 
@@ -51,7 +55,15 @@ class ObjectType(Base):
         foreign_keys="ObjectTypeAttribute.object_type_id",
         cascade="all, delete-orphan"
     )
-    objects: Mapped[list["Object"]] = relationship("Object", back_populates="object_type", cascade="all, delete-orphan")
+    # passive_deletes=True: objects.object_type_id is ON DELETE CASCADE, and the
+    # container deletes remove the type's Objects with a set-based DELETE before
+    # this relationship is consulted (object_delete_service). Without it,
+    # SQLAlchemy loads every Object and every value of the type into the request
+    # process — NEW-A, 331.2-11.
+    objects: Mapped[list["Object"]] = relationship(
+        "Object", back_populates="object_type", cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
     icon: Mapped["Icon"] = relationship("Icon", back_populates="object_types", lazy="selectin")
     label_attribute: Mapped["ObjectTypeAttribute"] = relationship(
         "ObjectTypeAttribute", foreign_keys=[label_attribute_id]

@@ -1,6 +1,7 @@
 import uuid
 from typing import List
 from fastapi import APIRouter, Depends, HTTPException, status, Query, Response
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_db
@@ -11,7 +12,9 @@ from app.schemas.crud import (
     RecordPermissionListResponse,
     EffectivePermissionResponse,
 )
+from app.models.record_permission import RecordPermission
 from app.services.auth_service import require_permission
+from app.services.value_visibility import resolve_principal_roles
 from app.services.record_permission_service import (
     create_record_permission,
     delete_record_permission,
@@ -92,6 +95,25 @@ async def delete_record_permission_route(
     Delete a RecordPermission entry by its primary key (D-07).
     Returns 404 if the entry doesn't exist.
     """
+    # SESS-06: a record DENY bound to one of the actor's own roles restricts the
+    # actor; deleting it would be a self-grant. Only a superuser lifts it.
+    if not current_user.is_superuser:
+        row = (
+            await db.execute(
+                select(RecordPermission.role_id, RecordPermission.is_deny).where(
+                    RecordPermission.id == permission_id
+                )
+            )
+        ).one_or_none()
+        if row is not None and row.is_deny:
+            own_role_ids = await resolve_principal_roles(
+                db, str(current_user.id), False
+            )
+            if row.role_id in set(own_role_ids or ()):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Not authorized. Cannot lift a record denial that applies to you.",
+                )
     deleted = await delete_record_permission(db, permission_id)
     if not deleted:
         raise HTTPException(

@@ -109,8 +109,14 @@ _REF_FNS = ["inR(", "outR("]
 _GENERIC_FIELDS = ["Name", "objectTypeId"]
 
 # Terminals explicitly excluded from suggestion output this plan (deferred /
-# out-of-scope kinds per Pattern 2's table).
-_EXCLUDED_TERMINALS = {"$END", "BOOL", "NUMBER", "ORDER", "BY", "NAME", "ORDER_DIRECTION", "REFTYPE"}
+# out-of-scope kinds per Pattern 2's table). DATE_FN/OFFSET are the relative-
+# date terminals; they do not exist in the grammar yet, and listing them early
+# is harmless because this set is only ever intersected with terminals the
+# interactive parser actually accepts.
+_EXCLUDED_TERMINALS = {
+    "$END", "BOOL", "NUMBER", "ORDER", "BY", "NAME", "ORDER_DIRECTION",
+    "REFTYPE", "DATE_FN", "OFFSET",
+}
 
 # STRING co-accepted with any of these terminals marks a "start of atom"
 # field-name position (Pattern 2, 193-RESEARCH.md — verified empirically).
@@ -369,11 +375,12 @@ def _lex_feed(text: str) -> tuple[str, str, set[str], list]:
     return "boundary", "", set(interactive.accepts()), tokens_fed
 
 
-def _string_position_kind(raw_accepted: set[str]) -> Optional[str]:
+def _string_position_kind(raw_accepted: set[str], tokens_fed: list) -> Optional[str]:
     """Disambiguate what a co-accepted STRING terminal means at this
     position (Pattern 2, 193-RESEARCH.md — verified empirically):
     - "field": STRING co-accepted with a start-of-atom keyword marker
-      (OBJECTTYPE_KW/OBJECTTYPE_AND_CHILDREN_KW/OBJECT/NOT_OP/LPAR).
+      (OBJECTTYPE_KW/OBJECTTYPE_AND_CHILDREN_KW/OBJECT/NOT_OP/LPAR), or the
+      cursor sits on an ORDER BY sort-field position.
     - "objectType-value": STRING is the ONLY accepted terminal (fires after
       OBJECTTYPE_KW+CMP_OP, and inside `IN (`/`objectTypeAndChildren(`).
     - "attr-value": STRING co-accepted with BOOL/NUMBER only (attribute
@@ -381,10 +388,21 @@ def _string_position_kind(raw_accepted: set[str]) -> Optional[str]:
     Must be computed from the RAW (pre-exclusion) accepted set — BOOL/NUMBER
     are stripped by `_EXCLUDED_TERMINALS` before classification, which would
     otherwise make "attr-value" indistinguishable from "objectType-value".
+
+    The ORDER BY field position is recognized from `NAME` being accepted, not
+    from the ORDER/BY tokens: `NAME` occurs in the grammar only inside
+    `order_field`. Measured with the current grammar, `... ORDER BY ` accepts
+    {NAME, STRING} with ORDER, BY last fed, and `... ORDER BY name, ` accepts
+    the same set with NAME, COMMA last fed. Requiring those last-fed tokens
+    keeps a future `NAME`-bearing rule elsewhere from silently re-classifying
+    this position; `objectType IN ("A", ` accepts only STRING and therefore
+    never matches.
     """
     if "STRING" not in raw_accepted:
         return None
     if raw_accepted & _FIELD_POSITION_MARKERS:
+        return "field"
+    if "NAME" in raw_accepted and tokens_fed and tokens_fed[-1].type in ("BY", "COMMA"):
         return "field"
     if raw_accepted - {"STRING"}:
         return "attr-value"
@@ -456,7 +474,7 @@ async def get_suggestions(
     if status == "invalid":
         return []
 
-    string_kind = _string_position_kind(raw_accepted)
+    string_kind = _string_position_kind(raw_accepted, tokens_fed)
 
     accepted = raw_accepted - _EXCLUDED_TERMINALS
 

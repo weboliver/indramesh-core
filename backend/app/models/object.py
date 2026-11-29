@@ -31,15 +31,31 @@ class Object(Base):
 
     schema: Mapped["Schema"] = relationship("Schema", back_populates="objects")
     object_type: Mapped["ObjectType"] = relationship("ObjectType", back_populates="objects")
-    values: Mapped[list["ObjectValue"]] = relationship("ObjectValue", back_populates="object", cascade="all, delete-orphan")
+    # Every collection below mirrors an ON DELETE CASCADE FK on objects.id.
+    # passive_deletes=True keeps the container deletes (ObjectType/Schema/Source)
+    # from loading the tree into the request process — the DB cascade removes the
+    # dependents (NEW-A, 331.2-11). A single Object delete still loads `files`
+    # explicitly for its blob keys; a loaded collection is unaffected.
+    values: Mapped[list["ObjectValue"]] = relationship(
+        "ObjectValue", back_populates="object", cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
     references_from: Mapped[list["ObjectRef"]] = relationship(
-        "ObjectRef", foreign_keys="ObjectRef.from_object_id", back_populates="from_object", cascade="all, delete-orphan"
+        "ObjectRef", foreign_keys="ObjectRef.from_object_id", back_populates="from_object", cascade="all, delete-orphan",
+        passive_deletes=True,
     )
     references_to: Mapped[list["ObjectRef"]] = relationship(
-        "ObjectRef", foreign_keys="ObjectRef.to_object_id", back_populates="to_object", cascade="all, delete-orphan"
+        "ObjectRef", foreign_keys="ObjectRef.to_object_id", back_populates="to_object", cascade="all, delete-orphan",
+        passive_deletes=True,
     )
     # 278-03 (D-12, Pitfall 6): ORM cascade mirrors the DB-level ON DELETE
     # CASCADE so delete_object() can read obj.files (storage_keys) before the
     # rows disappear. Both mechanisms are required together.
-    files: Mapped[list["ObjectFile"]] = relationship("ObjectFile", back_populates="object", cascade="all, delete-orphan")
-    comments: Mapped[list["ObjectComment"]] = relationship("ObjectComment", back_populates="object", cascade="all, delete-orphan")
+    files: Mapped[list["ObjectFile"]] = relationship(
+        "ObjectFile", back_populates="object", cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    comments: Mapped[list["ObjectComment"]] = relationship(
+        "ObjectComment", back_populates="object", cascade="all, delete-orphan",
+        passive_deletes=True,
+    )

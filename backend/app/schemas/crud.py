@@ -506,14 +506,52 @@ class ObjectBase(BaseModel):
     name: EscapedStr = Field(max_length=500)
 
 
+# PERF-FIX-07 (H2/D-08/D-10): one request may carry an Object together with the
+# values it writes, so the edit modal needs one round trip instead of one per
+# attribute. The list is bounded by validation, never by raising the 1 MiB body
+# limit: 201 entries answer 422 before the first write.
+VALUES_PER_REQUEST_LIMIT = 200
+
+
+class ObjectValueUpsert(BaseModel):
+    """One value of an Object write's ``values`` array (an upsert, never a delete).
+
+    Same value columns as ``ObjectValueUpdate`` plus the attribute it belongs to
+    and, optionally, the row it replaces. ``value_id`` is how a caller that
+    already holds the row id (the edit modal, the object table's inline editor)
+    says "update THIS row" instead of "add a value" — without it the cardinality
+    rule decides: a cardinality-1 attribute updates its existing row (creating
+    one when none exists), every other cardinality creates the entry unless the
+    identical value is already stored. The row must belong to the object and the
+    attribute named here; anything else is refused before a write. Removing a
+    value stays ``DELETE /object-values/{id}``.
+    """
+
+    object_type_attribute_id: uuid.UUID
+    value_id: Optional[uuid.UUID] = None
+    value_float: Optional[float] = None
+    value_integer: Optional[int] = None
+    value_boolean: Optional[bool] = None
+    value_simple: Optional[PlainStr] = Field(default=None, max_length=64000)
+    value_datetime: Optional[datetime] = None
+    value_struct: Optional[dict] = None
+
+
 class ObjectCreate(_RetiredCoreInputGuard, ObjectBase, ClassificationCreateFields):
     """Create payload: the shared object fields plus the three label ids (D-07)."""
+
+    values: Optional[List[ObjectValueUpsert]] = Field(
+        default=None, max_length=VALUES_PER_REQUEST_LIMIT
+    )
 
 
 class ObjectUpdate(_RetiredCoreInputGuard, ClassificationUpdateFields):
     schema_id: Optional[uuid.UUID] = None
     object_type_id: Optional[uuid.UUID] = None
     name: Optional[EscapedStr] = Field(default=None, max_length=500)
+    values: Optional[List[ObjectValueUpsert]] = Field(
+        default=None, max_length=VALUES_PER_REQUEST_LIMIT
+    )
 
 
 class ObjectResponse(ClassifiedResponseMixin, ObjectBase):
@@ -529,6 +567,67 @@ class ObjectResponse(ClassifiedResponseMixin, ObjectBase):
     resolved_language: Optional[str] = Field(default=None, max_length=10)
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class ObjectGroupMetric(BaseModel):
+    """One numeric aggregate over the requested metric attribute (D-17/D-19).
+
+    ``value`` is ``null`` when no non-NULL value exists in the scope (or in the
+    bucket); ``value_count`` is the number of non-NULL values behind it, so
+    ``avg == value / value_count``. The JSON type follows the attribute's data
+    type: an INTEGER ``sum``/``min``/``max`` is an ``int`` (exact, even beyond
+    2^31), a DOUBLE aggregate and every ``avg`` are ``float`` — and a cache hit
+    returns the same types as the miss, because the service coerces every
+    aggregate before the payload is stored.
+    """
+
+    name: str
+    value: int | float | None = None
+    value_count: int = 0
+
+
+class ObjectGroupBucket(BaseModel):
+    """One bucket of a group answer (D-10).
+
+    ``value`` is the stable identity the client keys a chart on — option id,
+    status id, target Object id, user/group id, boolean, number, ISO period
+    start or the raw text — and its JSON type follows the attribute's data type
+    (``int`` for INTEGER, ``float`` for DOUBLE, ``bool`` for BOOLEAN, string ids
+    for the reference-like types). ``label`` is the server-resolved display
+    text; for TEXT it is the text itself, for a numeric/boolean bucket it is
+    ``None`` (the client renders the value). The null bucket is
+    ``{"value": null, "label": null}``: Objects without a value (D-11).
+    ``metrics`` carries the requested aggregates for this bucket (empty when
+    the request asked for none); an Object with several group values contributes
+    its metric value to each of its buckets (D-18).
+    """
+
+    value: str | int | float | bool | None = None
+    label: Optional[str] = None
+    count: int
+    metrics: List[ObjectGroupMetric] = Field(default_factory=list)
+
+
+class ObjectGroupResponse(BaseModel):
+    """The whole group answer — the one REST aggregation contract (D-01/D-05).
+
+    ``total`` counts the filtered Objects once each; bucket counts may sum to
+    more than ``total`` for a multi-value attribute (D-11). ``truncated`` is
+    true exactly when the bucket cap cut groups away, and ``bucket_count_total``
+    is the number of distinct groups *before* the cut, so a client can render
+    "showing 100 of 341". ``metrics`` is the **total row**: the requested
+    aggregates over the whole filtered scope, returned only without ``group_by``
+    (empty when ``group_by`` is set or nothing was requested) — the
+    non-overlapping answer D-18 contrasts with the per-bucket overlap.
+    """
+
+    total: int
+    group_by: Optional[str] = None
+    date_unit: Optional[str] = None
+    buckets: List[ObjectGroupBucket] = Field(default_factory=list)
+    truncated: bool = False
+    bucket_count_total: int = 0
+    metrics: List[ObjectGroupMetric] = Field(default_factory=list)
 
 
 class ReferenceTypeNested(BaseModel):
@@ -645,6 +744,19 @@ class ObjectValueResponse(ObjectValueBase):
     model_config = ConfigDict(from_attributes=True)
 
 
+class ObjectWithValuesResponse(ObjectResponse):
+    """The object write's answer: the Object plus the values THIS request wrote.
+
+    Only the write routes answer with it — ``ObjectResponse`` stays free of a
+    ``values`` field, because the list route serialises up to 100 objects per
+    page and its cache would grow with every object's whole value set. The array
+    carries exactly the rows the request wrote (never the object's other
+    values), so no value-visibility rule is bypassed by the write answer.
+    """
+
+    values: List[ObjectValueResponse] = Field(default_factory=list)
+
+
 class ObjectRefBase(BaseModel):
     from_object_id: uuid.UUID
     to_object_id: uuid.UUID
@@ -749,7 +861,9 @@ class ImportBase(BaseModel):
     # PlainStr, not EscapedStr: this field holds a JSON-serialized error report
     # (see import_execution_service.execute_csv_import); html.escape()-ing it
     # would corrupt the JSON (quotes get rewritten to &quot;/&#x27;).
-    error_message: Optional[PlainStr] = Field(default=None, max_length=2000)
+    # Deliberately no max_length: the report carries every failed row, so its
+    # length grows with the run. Only the Text column bounds it.
+    error_message: Optional[PlainStr] = Field(default=None)
     status: EscapedStr = Field(default="pending", max_length=20)
     total_objects: int = 0
     processed_objects: int = 0
@@ -767,7 +881,10 @@ class ImportUpdate(BaseModel):
     object_key: Optional[EscapedStr] = Field(default=None, max_length=255)
     error_code: Optional[EscapedStr] = Field(default=None, max_length=50)
     # PlainStr — see ImportBase.error_message comment above.
-    error_message: Optional[PlainStr] = Field(default=None, max_length=2000)
+    # No max_length here either: a cap in this schema would truncate the report
+    # every write path shares, and ImportResponse inherits from ImportBase, so a
+    # cap on either side would make a long report unreadable.
+    error_message: Optional[PlainStr] = Field(default=None)
     status: Optional[EscapedStr] = Field(default=None, max_length=20)
     total_objects: Optional[int] = None
     processed_objects: Optional[int] = None
@@ -898,6 +1015,12 @@ class TaskBase(BaseModel):
     schema_id: Optional[uuid.UUID] = None
     object_type_id: Optional[uuid.UUID] = None
     target_id: Optional[uuid.UUID] = None
+    # 331.2-13 (PERF-FIX-08): the container a DELETE task removes. FK-free on
+    # purpose (the scope FKs above cascade, and the task must outlive its
+    # target). Only the container-delete admission writes these.
+    target_entity_type: Optional[EscapedStr] = Field(default=None, max_length=50)
+    target_entity_id: Optional[uuid.UUID] = None
+    target_name: Optional[EscapedStr] = Field(default=None, max_length=255)
     # Phase 286 (D-01/D-10, PLUGTASK-01): bounded 255-char strings, not closed
     # enums. A Core request that omits current_step keeps the legacy "SCHEMA"
     # default; an explicit JSON null flows through as None so a plugin Task is
@@ -973,6 +1096,27 @@ class TaskActionResponse(BaseModel):
     """Response for retry action — returns the newly created task."""
     task: TaskResponse
     message: EscapedStr = Field(default="Task retry initiated", max_length=500)
+
+
+class ContainerDeleteResponse(BaseModel):
+    """The 202 body of a container delete (331.2-13, PERF-FIX-08).
+
+    The delete itself runs in the worker; the request only admits it. The route
+    also sets ``Location: /api/v1/tasks/{task_id}`` so a client can follow the
+    run without parsing the body.
+
+    331.2-16 (WR-05): ``watchable`` answers whether this caller may read the
+    task it is handed — the creator and superusers may, everybody else gets an
+    active delete of a container somebody else started. It is the server's own
+    task-visibility rule, so a client that follows ``false`` would poll a
+    ``404`` forever; it must not watch the task, and should refresh the
+    container list instead.
+    """
+
+    task_id: uuid.UUID
+    tasktype: str = "DELETE"
+    message: EscapedStr = Field(default="Delete admitted", max_length=500)
+    watchable: bool
 
 
 class TaskTypeCatalogEntry(BaseModel):
@@ -1338,6 +1482,27 @@ class AQLQuery(BaseModel):
     qlQuery: str = Field(max_length=10000)
     page: int = Field(default=1, ge=1)
     pageSize: int = Field(default=100, ge=1, le=500)
+
+
+class AQLGroupRequest(BaseModel):
+    """Request schema for POST /api/v1/aql/groups.
+
+    The aggregation parameters ride the request body instead of the query
+    string: the AQL grammar keeps no ``GROUP BY`` (D-03), so a saved query's
+    vocabulary does not grow a second dialect. Field names stay camelCase like
+    ``qlQuery``/``pageSize``. The bounds are the REST group route's — ``bucketCap``
+    is ``1..100`` here (FastAPI's standard body 422), while the aggregation
+    service re-validates every semantic token and answers the AQL
+    ``VALIDATION_ERROR`` envelope for a rejected one.
+    """
+
+    qlQuery: str = Field(max_length=10000)
+    groupBy: str | None = None
+    dateUnit: str | None = None
+    metrics: list[str] | None = None
+    metricAttributeId: uuid.UUID | None = None
+    bucketCap: int = Field(default=100, ge=1, le=100)
+
 
 
 class AQLResponse(BaseModel):

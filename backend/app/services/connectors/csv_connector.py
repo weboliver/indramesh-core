@@ -10,6 +10,7 @@ import csv
 import io
 import logging
 import uuid
+from dataclasses import dataclass
 from datetime import datetime
 
 from app.models.attribute_type import AttributeTypeDataType
@@ -74,6 +75,22 @@ class CsvExportResult:
         self.file_path = file_path
 
 
+@dataclass
+class CsvPage:
+    """One keyset page of export rows plus the name lookup it needs.
+
+    ``obj_name_cache`` deliberately carries only **this page's** reference
+    targets: a run-wide cache would have to be filled from every reference of
+    the ObjectType up front, which is exactly the whole-type materialisation
+    the streamed export removes.
+    """
+
+    objects: list[Object]
+    values_by_object: dict[uuid.UUID, list[ObjectValue]]
+    refs_by_object: dict[uuid.UUID, list[ObjectRef]]
+    obj_name_cache: dict[uuid.UUID, str]
+
+
 class CsvExportConnector:
     """Formats Objects to CSV using an ExportDefinition's field mappings.
 
@@ -84,6 +101,144 @@ class CsvExportConnector:
     def __init__(self, delimiter: str = ",", encoding: str = "utf-8"):
         self.delimiter = delimiter
         self.encoding = encoding
+
+    def _make_writer(self, sink):
+        """The one place the CSV dialect is configured.
+
+        ``excel``'s defaults are the wire contract: ``QUOTE_MINIMAL`` quoting
+        and ``\\r\\n`` line endings. Every writer in this module comes from
+        here so the streamed file and the in-memory string cannot drift.
+        """
+        return csv.writer(sink, delimiter=self.delimiter)
+
+    def _prepare_columns(
+        self,
+        field_mappings: list[dict],
+        attr_cache: dict[uuid.UUID, ObjectTypeAttribute],
+        type_cache: dict[uuid.UUID, str],
+    ) -> tuple[list[str], list[dict], list[dict]]:
+        """Resolve the header row once: ``(headers, valid_mappings, skipped)``.
+
+        A mapping whose attribute is not in ``attr_cache`` is skipped and
+        reported; a reference attribute contributes the ``_name``/``_uuid``
+        header pair.
+        """
+        sorted_mappings = sorted(field_mappings, key=lambda m: m["column_order"])
+
+        headers: list[str] = []
+        valid_mappings: list[dict] = []
+        skipped: list[dict] = []
+        for mapping in sorted_mappings:
+            attr_id = uuid.UUID(mapping["attr_id"]) if isinstance(mapping["attr_id"], str) else mapping["attr_id"]
+            attr = attr_cache.get(attr_id)
+            if not attr:
+                skipped.append({"attr_id": str(attr_id), "reason": "Attribute not found or deleted"})
+                logger.warning("skipping attribute %s: not found in ObjectTypeAttribute", attr_id)
+                continue
+            valid_mappings.append(mapping)
+            data_type = type_cache.get(attr_id)
+            if data_type == AttributeTypeDataType.REFERENCE.value:
+                headers.append(f'{mapping["csv_column"]}_name')
+                headers.append(f'{mapping["csv_column"]}_uuid')
+            else:
+                headers.append(mapping["csv_column"])
+
+        return headers, valid_mappings, skipped
+
+    def write_header(self, writer, headers: list[str]) -> None:
+        """Write the header row — the only header write in the module."""
+        writer.writerow(headers)
+
+    def write_rows(
+        self,
+        writer,
+        objects: list[Object],
+        values_by_object: dict[uuid.UUID, list[ObjectValue]],
+        refs_by_object: dict[uuid.UUID, list[ObjectRef]],
+        valid_mappings: list[dict],
+        attr_cache: dict[uuid.UUID, ObjectTypeAttribute],
+        type_cache: dict[uuid.UUID, str],
+        status_cache: dict[uuid.UUID, str],
+        obj_name_cache: dict[uuid.UUID, str],
+        select_cache: dict[uuid.UUID, dict[str, str]] | None = None,
+        user_cache: dict[str, str] | None = None,
+        group_cache: dict[str, str] | None = None,
+    ) -> int:
+        """Write one page's rows; returns how many rows were written.
+
+        The single row loop in the module — both the in-memory string API and
+        the streamed export reach the wire through it.
+        """
+        written = 0
+        for obj in objects:
+            row = self._build_row(
+                obj, values_by_object, refs_by_object,
+                valid_mappings, attr_cache, type_cache, status_cache,
+                select_cache, obj_name_cache, user_cache, group_cache,
+            )
+            writer.writerow(row)
+            written += 1
+        return written
+
+    def write_csv(
+        self,
+        page_iter,
+        *,
+        field_mappings: list[dict],
+        attr_cache: dict[uuid.UUID, ObjectTypeAttribute],
+        type_cache: dict[uuid.UUID, str],
+        status_cache: dict[uuid.UUID, str],
+        select_cache: dict[uuid.UUID, dict[str, str]] | None = None,
+        user_cache: dict[str, str] | None = None,
+        group_cache: dict[str, str] | None = None,
+        sink,
+    ) -> CsvExportResult:
+        """Stream pages of rows into ``sink`` (an open text file or a StringIO).
+
+        No whole-file string is built: the caller owns the sink and closes it.
+        The header is written once, from the same ``_prepare_columns`` the
+        string API uses, and every page's rows go through the same
+        ``write_rows``/``_build_row``/``_make_writer`` — so the streamed bytes
+        are the in-memory bytes by construction.
+
+        ``page_iter`` is a synchronous iterable of :class:`CsvPage`: this module
+        must stay free of async/ORM concerns (see the module docstring), so the
+        async paged caller drives ``write_rows`` per page instead.
+        """
+        headers, valid_mappings, skipped = self._prepare_columns(
+            field_mappings, attr_cache, type_cache
+        )
+        if not valid_mappings:
+            return CsvExportResult(
+                csv_content="", row_count=0, columns=[], columns_skipped=skipped
+            )
+
+        writer = self._make_writer(sink)
+        self.write_header(writer, headers)
+
+        row_count = 0
+        for page in page_iter:
+            row_count += self.write_rows(
+                writer,
+                page.objects,
+                page.values_by_object,
+                page.refs_by_object,
+                valid_mappings,
+                attr_cache,
+                type_cache,
+                status_cache,
+                page.obj_name_cache,
+                select_cache,
+                user_cache,
+                group_cache,
+            )
+
+        return CsvExportResult(
+            csv_content="",
+            row_count=row_count,
+            columns=headers,
+            columns_skipped=skipped,
+        )
 
     def build_csv(
         self,
@@ -106,55 +261,35 @@ class CsvExportConnector:
         type_cache: attr_id -> data_type string (pre-extracted in async context to avoid MissingGreenletError)
 
         Returns CsvExportResult with csv_content string, row_count, columns list.
+        The in-memory wrapper over :meth:`write_csv`: one page, one StringIO
+        sink, exactly the same header/row implementation as the streamed file.
         """
         output = io.StringIO()
-        writer = csv.writer(output, delimiter=self.delimiter)
-
-        # Sort mappings by column_order
-        sorted_mappings = sorted(field_mappings, key=lambda m: m["column_order"])
-
-        # Build header row, tracking which mappings resolve
-        headers: list[str] = []
-        valid_mappings: list[dict] = []
-        skipped: list[dict] = []
-        for mapping in sorted_mappings:
-            attr_id = uuid.UUID(mapping["attr_id"]) if isinstance(mapping["attr_id"], str) else mapping["attr_id"]
-            attr = attr_cache.get(attr_id)
-            if not attr:
-                skipped.append({"attr_id": str(attr_id), "reason": "Attribute not found or deleted"})
-                logger.warning("skipping attribute %s: not found in ObjectTypeAttribute", attr_id)
-                continue
-            valid_mappings.append(mapping)
-            data_type = type_cache.get(attr_id)
-            if data_type == AttributeTypeDataType.REFERENCE.value:
-                headers.append(f'{mapping["csv_column"]}_name')
-                headers.append(f'{mapping["csv_column"]}_uuid')
-            else:
-                headers.append(mapping["csv_column"])
-        if not valid_mappings:
-            output.close()
-            return CsvExportResult(csv_content="", row_count=0, columns=[], columns_skipped=skipped)
-
-        writer.writerow(headers)
-
-        # Build rows
-        for obj in objects:
-            row = self._build_row(
-                obj, values_by_object, refs_by_object,
-                valid_mappings, attr_cache, type_cache, status_cache,
-                select_cache, obj_name_cache, user_cache, group_cache,
+        try:
+            result = self.write_csv(
+                [
+                    CsvPage(
+                        objects=objects,
+                        values_by_object=values_by_object,
+                        refs_by_object=refs_by_object,
+                        obj_name_cache=obj_name_cache,
+                    )
+                ],
+                field_mappings=field_mappings,
+                attr_cache=attr_cache,
+                type_cache=type_cache,
+                status_cache=status_cache,
+                select_cache=select_cache,
+                user_cache=user_cache,
+                group_cache=group_cache,
+                sink=output,
             )
-            writer.writerow(row)
+            csv_string = output.getvalue()
+        finally:
+            output.close()
 
-        csv_string = output.getvalue()
-        output.close()
-
-        return CsvExportResult(
-            csv_content=csv_string,
-            row_count=len(objects),
-            columns=headers,
-            columns_skipped=skipped,
-        )
+        result.csv_content = csv_string
+        return result
 
     def _build_row(
         self,

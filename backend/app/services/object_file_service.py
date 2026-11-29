@@ -10,7 +10,7 @@ UUIDs (D-22) and original filenames are metadata only.
 import codecs
 import logging
 import uuid
-from typing import AsyncIterator, List
+from typing import AsyncIterator, List, Sequence
 
 from fastapi import HTTPException, UploadFile
 from sqlalchemy import delete as sa_delete, select
@@ -436,6 +436,29 @@ async def _store_connector_blob(
             )
         raise
     return storage_key, total, head
+
+
+async def delete_blobs_best_effort(storage_keys: Sequence[str]) -> None:
+    """Delete the blobs of rows a cascade has already removed (D-17).
+
+    The caller has committed the database **before** calling this: the
+    ``ObjectFile`` metadata rows are gone, so a failure here can only leave an
+    orphaned blob behind for the consistency sweep to report — it must never
+    raise out of a delete path and never roll the commit back (D-16). One
+    delete attempt per key, no retry: a retry would double the deadline of a
+    request that has already answered its transaction.
+    """
+    for key in storage_keys:
+        try:
+            await get_storage_client().delete(
+                storage_settings.storage_bucket, key
+            )
+        except Exception:
+            logger.error(
+                "orphan blob after failed delete: %s/%s",
+                storage_settings.storage_bucket,
+                key,
+            )
 
 
 async def _best_effort_delete_blob(storage_key: str) -> None:

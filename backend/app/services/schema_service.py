@@ -7,7 +7,7 @@ from sqlalchemy import select, func, update, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.models import Schema, Source, ObjectType, Object, ObjectTypeAttribute, AttributeType, Icon
+from app.models import Schema, Source, ObjectType, Object, ObjectTypeAttribute, AttributeType, Icon, ObjectFile
 from app.models import Language, SchemaLanguage
 from app.models.index_outbox import IndexOutbox, IndexOutboxStatus
 from app.models.reference_type import ReferenceType
@@ -37,6 +37,8 @@ from app.services.cache_service import (
     CACHE_TTL_ENTITY,
 )
 from app.services.record_permission_service import build_record_permission_filter, delete_dependent_record_permissions
+from app.services.object_delete_service import delete_objects_where
+from app.services.object_file_service import delete_blobs_best_effort
 from app.services.select_option_service import ensure_option_ids
 from app.services.translation_service import delete_dependent_translations
 from app.db.redis import get_arq_pool
@@ -383,25 +385,60 @@ async def invalidate_schema_tree_caches(object_type_ids: List[uuid.UUID]) -> Non
     await purge_public_objecttype_schema_cache([str(type_id) for type_id in object_type_ids])
 
 
-async def delete_schema(db: AsyncSession, schema_id: uuid.UUID, actor_id: uuid.UUID) -> bool:
+async def load_deletable_schema(
+    db: AsyncSession, schema_id: uuid.UUID
+) -> tuple[Schema, list[ObjectType]] | None:
+    """The schema plus its member types, or ``None`` when it does not exist.
+
+    The synchronous half of the delete (331.2-13): existence and the 290 D-15
+    lock check, so the DELETE route can answer 404/409 before it admits the
+    worker task. ``ValueLockConflict`` propagates unchanged.
+    """
     result = await db.execute(select(Schema).where(Schema.id == schema_id))
     schema = result.scalar_one_or_none()
     if not schema:
-        return False
+        return None
     # 290 D-15: a locked member ObjectType protects the whole schema — the
     # fresh persisted markers (FOR SHARE, never the cache) are checked before
     # any audit/purge/delete so a refused delete has zero side effects.
     ot_result = await db.execute(
         select(ObjectType).where(ObjectType.schema_id == schema_id)
     )
-    object_types = ot_result.scalars().all()
+    object_types = list(ot_result.scalars().all())
+    await assert_types_deletable(db, [ot.id for ot in object_types])
+    return schema, object_types
+
+
+async def delete_schema(db: AsyncSession, schema_id: uuid.UUID, actor_id: uuid.UUID) -> bool:
+    loaded = await load_deletable_schema(db, schema_id)
+    if loaded is None:
+        return False
+    schema, object_types = loaded
     object_type_ids = [ot.id for ot in object_types]
-    await assert_types_deletable(db, object_type_ids)
+    # D-17: capture the blobs of exactly the rows this delete removes, before
+    # the deletes. Both removal paths reach the same rows — the explicit
+    # per-ObjectType deletes go through ObjectType.objects and db.delete(schema)
+    # cascades Schema.objects, which selects on this same column — so nothing
+    # outside the removed set is captured and no removed row is missed.
+    # `schema_id` is already a uuid.UUID.
+    storage_keys = list(
+        (
+            await db.execute(
+                select(ObjectFile.storage_key)
+                .join(Object, Object.id == ObjectFile.object_id)
+                .where(Object.schema_id == schema_id)
+            )
+        ).scalars().all()
+    )
     old_values = model_to_dict(schema)
     await audit_log(db, "schemas", schema_id, "DELETE", actor_id,
                     old_values=old_values, new_values=None)
     await delete_dependent_translations(db, schema_ids=[schema_id])
     await delete_dependent_record_permissions(db, schema_ids=[schema_id])
+    # NEW-A (331.2-11): the schema's Objects go set-based before the ObjectType
+    # rows; their values, refs, files and comments follow through the DB's
+    # ON DELETE CASCADE, so no Object or ObjectValue is loaded into this process.
+    await delete_objects_where(db, Object.schema_id == schema_id)
     # D-XX: delete object types in leaf-first order (children before parents) to
     # avoid the CircularDependencyError SQLAlchemy raises when a self-referential
     # parent_id (ondelete=CASCADE) makes the delete graph unorderable. The
@@ -434,6 +471,9 @@ async def delete_schema(db: AsyncSession, schema_id: uuid.UUID, actor_id: uuid.U
     await drop_schema_sequence(db, schema_id)
     await db.delete(schema)
     await db.commit()
+    # D-17: the ObjectFile rows are gone before any blob is touched; a failed
+    # delete only leaves a logged orphan for the consistency sweep (D-16).
+    await delete_blobs_best_effort(storage_keys)
     await enqueue_schema_search_removal(schema_id, object_type_ids)
     # 290 D-15: the cascade removes every contained row, so no tier may keep serving them.
     await invalidate_schema_tree_caches(object_type_ids)

@@ -1,4 +1,4 @@
-FROM valkey/valkey:9.1.1-alpine
+FROM valkey/valkey:9.1.4-alpine
 
 USER root
 RUN apk upgrade --no-cache && chmod -R g=u /data

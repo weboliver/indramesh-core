@@ -24,6 +24,7 @@ from app.graphql.types import (
     UUID,
     Health,
     Object,
+    ObjectGroups,
     ObjectType,
     Schema,
     SearchResults,
@@ -49,6 +50,15 @@ class Query:
 
     object: Optional[Object] = strawberry.field(resolver=root_resolvers.resolve_object)
     objects: List[Object] = strawberry.field(resolver=root_resolvers.resolve_objects)
+
+    # ── Aggregation fields (D-02: additive, `objects` keeps its type) ──
+    # ``objectCount`` is a scalar and ``objectGroups`` a wrapper; the bucket
+    # cap is ``limit`` on ``objectGroups`` and the priced list is
+    # ``ObjectGroups.buckets(limit:)`` (D-06 — see types/object_group.py).
+    object_count: int = strawberry.field(resolver=root_resolvers.resolve_object_count)
+    object_groups: ObjectGroups = strawberry.field(
+        resolver=root_resolvers.resolve_object_groups
+    )
 
     # ── ObjectType fields ────────────────────────────────────────
 

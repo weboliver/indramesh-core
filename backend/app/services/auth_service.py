@@ -17,13 +17,16 @@ import os
 import time
 import uuid
 
-from app.db import async_session_maker
+from starlette.concurrency import run_in_threadpool
+
+from app.db import async_session_maker, get_db
 from app.models import (
     User, UserRole, Role, RolePermission, Permission, ApiClient,
     UserGroup, GroupRole,
 )
 from app.schemas.auth import Token, TokenData, UserResponse
 from sqlalchemy import select, or_, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.redis import get_redis
 from redis.exceptions import RedisError
@@ -45,6 +48,13 @@ ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 15
 TOKEN_BLOCKLIST_PREFIX = "token_blocklist:"
 SESSION_BLOCKLIST_PREFIX = "session_blocklist:"
+
+# SEC-HARD-04 — an access credential must carry the full claim set, or omission
+# becomes the bypass: PyJWT validates exp/iat only when present, a missing
+# jti/sid skips the entire revocation blocklist, and a missing token_version
+# used to read as version 0. Refresh credentials already enforce their set this
+# way (session_service._REQUIRED_CLAIMS); this is the access-token counterpart.
+REQUIRED_ACCESS_CLAIMS = ("exp", "iat", "sub", "jti", "sid", "token_version")
 
 # SESS-03 / D-05 — an unknown username must cost exactly the same bcrypt work as
 # a known one, so the comparison always runs. When no row matched, the submitted
@@ -135,12 +145,35 @@ def get_password_hash(password: str) -> str:
     return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
 
 
+async def verify_password_async(plain_password: str, hashed_password: str) -> bool:
+    """Run one bcrypt comparison on a worker thread, off the event loop.
+
+    A cost-12 check costs hundreds of milliseconds; running it inline in an
+    ``async def`` makes every other request wait for it. This delegates to the
+    module-level ``verify_password`` (looked up at call time), so it stays the
+    one seam a test can patch and a non-request caller can use. Only the two
+    strings cross the thread boundary — never a session, an ORM instance or a
+    lazily-loaded attribute.
+    """
+    return await run_in_threadpool(verify_password, plain_password, hashed_password)
+
+
+async def get_password_hash_async(password: str) -> str:
+    """Run one bcrypt hash on a worker thread; same result as the sync original."""
+    return await run_in_threadpool(get_password_hash, password)
+
+
 def create_access_token(data: dict, expires_delta: timedelta | None = None) -> str:
     to_encode = data.copy()
     to_encode.update({"jti": str(uuid.uuid4())})
     # D-09 — every minted token carries the user's token version (0 when the
     # caller does not know it). get_current_user compares it with the row.
     to_encode.setdefault("token_version", 0)
+    # SEC-HARD-04 — the four scripts/security/it3*.py proofs,
+    # backend/scripts/testenv/token.py and the test fixtures mint with "sub"
+    # alone. The funnel absorbs them so the decode can require "sid";
+    # setdefault keeps the refresh route's real session id.
+    to_encode.setdefault("sid", str(uuid.uuid4()))
     # Add iat and nbf claims (Phase 99 — JWT-02)
     now = int(time.time())
     to_encode.update({"iat": now, "nbf": now})
@@ -187,7 +220,17 @@ async def get_current_user(token: Annotated[str, Depends(oauth2_scheme)]) -> Use
             # options={"leeway": N} entry is silently ignored and would
             # collapse the tolerance to zero.
             leeway=get_clock_skew_tolerance(),
+            # SEC-HARD-04 — a claim the server does not require is a bypass it
+            # accepts by omission.
+            options={"require": list(REQUIRED_ACCESS_CLAIMS)},
         )
+        # SEC-HARD-04 — the require list is PyJWT's check, not ours: a claim
+        # that is present but null must not slip past it into a falsy key (a
+        # null sid skips its blocklist entry). Test `is None`, never
+        # truthiness — token_version is legitimately 0.
+        if any(payload.get(claim) is None for claim in REQUIRED_ACCESS_CLAIMS):
+            mark_token_rejected("invalid")
+            raise credentials_exception
         user_id: str = payload.get("sub")
         username: str = payload.get("username")
         if user_id is None:
@@ -265,10 +308,10 @@ async def get_current_user(token: Annotated[str, Depends(oauth2_scheme)]) -> Use
         raise credentials_exception
 
     # D-09 — "log out everywhere" / password change. The row is already loaded
-    # for the is_active check above, so this comparison costs zero queries. A
-    # token minted before the column existed carries no claim and is treated as
-    # version 0, which is the column default.
-    token_version = payload.get("token_version", 0)
+    # for the is_active check above, so this comparison costs zero queries.
+    # token_version is a required claim: a bearer token minted before 1.0.2
+    # carries none and is refused at decode, so the direct read cannot miss.
+    token_version = payload["token_version"]
     if token_version != user.token_version:
         mark_token_rejected("invalid")
         raise credentials_exception
@@ -317,7 +360,9 @@ async def _authenticate(username: str, password: str) -> AuthAttempt:
         user = result.scalar_one_or_none()
 
     hashed = user.password_hash if user is not None else _DUMMY_PASSWORD_HASH
-    password_matches = verify_password(password, hashed)
+    # H4: bcrypt runs on a worker thread — the comparison is identical, but the
+    # event loop keeps serving every other request while it costs its ~250 ms.
+    password_matches = await verify_password_async(password, hashed)
 
     if user is None:
         # A match against the dummy is impossible with a real hash; should the
@@ -530,28 +575,42 @@ class PermissionMarker:
         return f"{self.resource}:{self.action}"
 
 
+async def assert_permission(
+    current_user: UserResponse, resource: str, action: str
+) -> None:
+    """Refuse the caller unless it holds `{resource}:{action}`.
+
+    The single source of the 403 text and the denial metric: the dependency
+    factories and every route-level part gate raise through here, so a route
+    that splits one payload into several authorities cannot drift from the
+    dependency's answer. A superuser returns with zero DB/cache queries
+    (PERM-05) — the is_superuser check is the first statement.
+    """
+    if current_user.is_superuser: return  # PERM-05: zero DB/cache queries for superusers
+
+    permission_name = f"{resource}:{action}"
+    user_permissions = await resolve_user_permissions(current_user.id)
+    if permission_name not in user_permissions:
+        mark_permission_denied(permission_name)
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Not authorized. Missing permission: {permission_name}."
+        )
+
+
 def require_permission(resource: str, action: str) -> Callable[..., Awaitable[UserResponse]]:
     """FastAPI dependency factory requiring the authenticated user to hold
     the `{resource}:{action}` permission.
 
-    Chains on get_current_user. Superusers bypass with zero DB/cache queries
-    (PERM-05) — the is_superuser check is the first statement in the inner
-    dependency. Non-superusers are checked against resolve_user_permissions().
-    Raises HTTPException 403 if the permission is missing.
+    Chains on get_current_user and delegates the actual check to
+    ``assert_permission`` (one source for the 403 text, the denial metric and
+    the superuser bypass). Raises HTTPException 403 if the permission is
+    missing.
     """
     async def _check(
         current_user: UserResponse = Depends(get_current_user)
     ) -> UserResponse:
-        if current_user.is_superuser: return current_user  # PERM-05: zero DB/cache queries for superusers
-
-        permission_name = f"{resource}:{action}"
-        user_permissions = await resolve_user_permissions(current_user.id)
-        if permission_name not in user_permissions:
-            mark_permission_denied(permission_name)
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Not authorized. Missing permission: {permission_name}."
-            )
+        await assert_permission(current_user, resource, action)
         return current_user
     # SEAM-02: attach the Core-owned, immutable marker. Setting an attribute on
     # the returned callable leaves its identity unchanged, so plugins importing
@@ -582,6 +641,11 @@ def require_record_permission(
 
     The id_param is read from request.path_params (e.g. 'source_id', 'object_id').
 
+    The record-level check runs on the request's own ``get_db`` session (resolved
+    through ``Depends``, so a route that already depends on it shares the same
+    instance and no second connection is checked out). On a cache hit the session
+    is never used, and a superuser still costs zero queries.
+
     require_type_level=False skips step 2 (used for `sources` GET, which is
     intentionally open to every authenticated user — see
     TestRbacSourcesReadWriteSplit in test_rbac.py, "sources" is an
@@ -591,6 +655,7 @@ def require_record_permission(
     async def _check(
         current_user: UserResponse = Depends(get_current_user),
         request: Request = None,
+        db: AsyncSession = Depends(get_db),
     ) -> UserResponse:
         # RLR-05: Superuser bypass — zero DB/cache queries
         if current_user.is_superuser:
@@ -599,13 +664,7 @@ def require_record_permission(
         # D-06: Type-level check first — type-level DENY is final
         permission_name = f"{resource}:{action}"
         if require_type_level:
-            user_permissions = await resolve_user_permissions(current_user.id)
-            if permission_name not in user_permissions:
-                mark_permission_denied(permission_name)
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail=f"Not authorized. Missing permission: {permission_name}."
-                )
+            await assert_permission(current_user, resource, action)
 
         # Resolve entity_id from route path parameters
         try:
@@ -616,12 +675,13 @@ def require_record_permission(
                 detail=f"Invalid or missing path parameter: {id_param}."
             )
 
-        # Record-level check
+        # Record-level check — on the request's own session
         record_result = await resolve_record_permission(
             user_id=current_user.id,
             entity_type=entity_type,
             record_id=entity_id,
             action=action,
+            db=db,
         )
 
         # Interpret result (RLR-04)
@@ -656,8 +716,12 @@ def _is_expired(exp) -> bool:
 # exact-match on the SHA-256 token_hash. After this, the entire existing
 # permission stack (require_permission, resolve_user_permissions, record
 # permission filter, audit actor) works unchanged (D-200-01 bridge).
-async def get_public_api_consumer(
-    credentials: HTTPAuthorizationCredentials | None = Depends(public_bearer_scheme),
+#
+# SEC-HARD-02 (D-01/D-02): the token lookup itself lives in
+# _resolve_public_api_consumer; get_public_api_consumer below puts the two
+# always-on per-IP gates in front of it.
+async def _resolve_public_api_consumer(
+    credentials: HTTPAuthorizationCredentials | None,
 ) -> UserResponse:
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -799,6 +863,56 @@ async def get_public_api_consumer(
         id=str(user.id), username=user.username, email=user.email,
         is_active=user.is_active, is_superuser=user.is_superuser
     )
+
+
+async def get_public_api_consumer(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(public_bearer_scheme),
+) -> UserResponse:
+    """Public-realm auth dependency — two always-on per-IP gates, then resolution.
+
+    SEC-HARD-02 (D-01/D-02). ``request`` comes first and without a default:
+    Python forbids a non-default parameter after a default one, and
+    ``request: Request = None`` would let a direct call skip both gates
+    silently. FastAPI injects ``Request`` by annotation, so the dependency's
+    wire behaviour is unchanged.
+
+    The failed-authentication gate runs BEFORE the token lookup, which is what
+    keeps an invented-token flood cheap. ``/public/api/v1/graphql`` reaches this
+    same dependency through ``require_public_hierarchy_read(...)`` in its
+    context getter, so both gates already cover the public GraphQL path — do
+    NOT add a second call in ``public_api/graphql.py``.
+    """
+    # Function-local import, like get_redis in the resolution body below:
+    # rate_limit imports this module lazily inside get_rate_limit_key, so a
+    # module-level import here would invite a cycle.
+    from app.services.rate_limit import (
+        enforce_public_api_auth_failure_limit,
+        enforce_public_api_ip_limit,
+        record_public_api_auth_failure,
+    )
+
+    await enforce_public_api_ip_limit(request)
+    await enforce_public_api_auth_failure_limit(request)
+
+    try:
+        return await _resolve_public_api_consumer(credentials)
+    except HTTPException as exc:
+        # D-02 counts failed imsh_ authentications only: a request that never
+        # reached the token lookup cannot have caused one. A missing header, a
+        # non-imsh_ token (e.g. a JWT sent to the public realm by mistake) and
+        # any 401 that did not touch the lookup therefore leave the counter
+        # alone — otherwise one misconfigured client behind a shared egress
+        # address would trip the lockout for every other ApiClient behind it.
+        # A 403 from a downstream permission gate happens after resolution and
+        # is never recorded here either.
+        if (
+            exc.status_code == status.HTTP_401_UNAUTHORIZED
+            and credentials is not None
+            and credentials.credentials.startswith("imsh_")
+        ):
+            await record_public_api_auth_failure(request)
+        raise
 
 
 def require_public_object_read(

@@ -1,4 +1,9 @@
 from typing import AsyncGenerator
+import logging
+import time
+
+import sqlalchemy.exc
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase
 import os
@@ -114,12 +119,41 @@ def get_pool_config() -> tuple[int, int, int, bool]:
 
 pool_size, max_overflow, pool_recycle, pool_pre_ping = get_pool_config()
 
+
+def get_pool_timeout() -> int:
+    """Seconds a request waits for a pooled connection before it is refused (D-01).
+
+    Override via ``DB_POOL_TIMEOUT``. Request-side only: ``get_db`` holds one
+    connection per request, so an exhausted pool must answer promptly instead of
+    parking the request for SQLAlchemy's 30 s default. ``app.worker_entry`` pins
+    its own value for the worker process (``WORKER_DB_POOL_TIMEOUT``), because a
+    worker job that waits for a connection must keep waiting.
+    """
+    return int(os.getenv("DB_POOL_TIMEOUT", "5"))
+
+
+#: The bounded request-side pool wait (331.4, PERF-POOL-01, D-01). Used in the
+#: engine's ``pool_timeout`` and quoted in ``note_pool_timeout``'s log line.
+POOL_TIMEOUT_SECONDS = get_pool_timeout()
+
+#: 331.2-13 (PERF-FIX-08, T-331.2-13-04): bounded row-lock wait for REQUEST
+
+#: sessions, in milliseconds. A container delete holds row locks for the whole
+#: transaction (up to 2 067.188 s at 1M in Plan 11), so a write that meets one of
+#: those rows must fail after a few seconds instead of hanging for the delete's
+#: duration. 331.2-16 (WR-04): the bound is applied with ``SET LOCAL`` inside the
+#: request's transaction — never as a session setting. Worker sessions use
+#: ``async_session_maker`` directly and are never bounded by this value — a
+#: worker must keep waiting.
+REQUEST_LOCK_TIMEOUT_MS = 5000
+
 engine = create_async_engine(
     DATABASE_URL,
     pool_size=pool_size,
     max_overflow=max_overflow,
     pool_recycle=pool_recycle,
     pool_pre_ping=pool_pre_ping,
+    pool_timeout=POOL_TIMEOUT_SECONDS,
     echo=False,
     # D-19: bound parameters disappear from StatementError texts.
     hide_parameters=True,
@@ -132,5 +166,128 @@ class Base(DeclarativeBase):
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
+    """The HTTP request session: bounded row-lock wait, then the session.
+
+    ``lock_timeout`` is a PostgreSQL *connection* setting, so where the bound is
+    issued decides what it outlives (331.2-16, WR-04). A plain ``SET`` is only
+    undone when its transaction aborts: a request that commits — every write
+    route, the container-delete admission included through ``create_task`` —
+    returned its connection to the pool with 5 s still set, and the plugin SDK
+    adapters, the auth lookups, the audit-log writer and the log writer all take
+    their connections from that same pool. A plugin or background write that
+    legitimately waited on a lock then died after five seconds with SQLSTATE
+    55P03.
+
+    ``SET LOCAL`` is transaction-scoped instead: it is in effect for the
+    request's work, and commit or rollback ends it before the connection goes
+    back to the pool. ``async_session_maker`` (the worker's maker) never sets it,
+    so a worker job keeps waiting on a lock.
+    """
     async with async_session_maker() as session:
+        # No bind parameter: PostgreSQL's SET does not accept one. The value is
+        # an int constant defined in this module. SET LOCAL needs the autobegin
+        # transaction SQLAlchemy opens for this statement and ends with it.
+        await session.execute(
+            text(f"SET LOCAL lock_timeout = '{REQUEST_LOCK_TIMEOUT_MS}ms'")
+        )
         yield session
+
+
+def is_lock_timeout_error(exc: BaseException) -> bool:
+    """True when ``exc`` is PostgreSQL's ``lock_not_available`` (SQLSTATE 55P03).
+
+    SQLAlchemy wraps the driver error in a ``DBAPIError``, so the check reads
+    ``orig`` first. Matched by class name and SQLSTATE rather than an isinstance
+    against asyncpg so this module keeps no import-time dependency on the driver.
+    """
+    original = getattr(exc, "orig", exc)
+    if type(original).__name__ == "LockNotAvailableError":
+        return True
+    return getattr(original, "sqlstate", None) == "55P03"
+
+
+#: The one wording a bounded lock wait answers with (331.2-13). Names the
+#: situation, never the lock holder, a table name or the SQL.
+LOCK_TIMEOUT_MESSAGE = (
+    "The record is locked or being deleted; retry shortly"
+)
+
+
+def is_pool_timeout_error(exc: BaseException) -> bool:
+    """True when ``exc`` is SQLAlchemy's pool checkout timeout (331.4, D-01).
+
+    Matched by class, never by name: in Python 3.11+ ``asyncio.TimeoutError``
+    *is* the builtin ``TimeoutError``, so a name-based check would also catch
+    unrelated timeouts (an OpenSearch or Valkey read timeout, for example) and
+    answer them with a database-overload message. The SQLSTATE-style ``code``
+    check keeps working if a wrapper forwards the original error.
+    """
+    if isinstance(exc, sqlalchemy.exc.TimeoutError):
+        return True
+    return getattr(exc, "code", None) == "3o7r"
+
+
+#: The one wording an exhausted pool answers with (331.4, D-02/D-03). Names the
+#: situation only: no pool size, no host, no DSN, no principal (T-331.4-02).
+POOL_EXHAUSTED_MESSAGE = "The database is busy; retry in a few seconds"
+
+#: Process-local count of pool timeouts (D-04). The access log and the
+#: Prometheus status label carry every 503 across restarts; this is an aid.
+POOL_TIMEOUT_COUNT = 0
+
+#: At most one pool-timeout WARNING per this many seconds (D-04). The count is
+#: never rate-limited — only the log line.
+POOL_TIMEOUT_LOG_INTERVAL_SECONDS = 30
+
+_pool_timeout_last_log_at = 0.0
+
+_db_logger = logging.getLogger(__name__)
+
+
+def _pool_state() -> tuple[int, int, int]:
+    """``(checked out, pool size, overflow)`` — never raises on a foreign pool."""
+    pool = engine.pool
+    try:
+        return pool.checkedout(), pool.size(), pool.overflow()
+    except Exception:  # pragma: no cover - a non-QueuePool pool cannot report this
+        return -1, -1, -1
+
+
+def note_pool_timeout(route_name: str | None) -> None:
+    """Count one pool timeout and, rate-limited, log it once (331.4, D-04).
+
+    The warning message starts with the literal marker ``pool_timeout_503
+    route=`` so an operator (and the after-round verdict of this phase) can grep
+    it without matching the SQLAlchemy text, which after D-01 only survives
+    inside an unhandled 500. The line carries the route, the configured wait and
+    three pool integers — never a connection string, credentials or a principal
+    (T-331.4-03).
+    """
+    global POOL_TIMEOUT_COUNT, _pool_timeout_last_log_at
+    POOL_TIMEOUT_COUNT += 1
+    now = time.monotonic()
+    if now - _pool_timeout_last_log_at < POOL_TIMEOUT_LOG_INTERVAL_SECONDS:
+        return
+    _pool_timeout_last_log_at = now
+    checkedout, size, overflow = _pool_state()
+    _db_logger.warning(
+        "pool_timeout_503 route=%s timeout=%s checkedout=%s size=%s overflow=%s observed=%s",
+        route_name or "none",
+        POOL_TIMEOUT_SECONDS,
+        checkedout,
+        size,
+        overflow,
+        POOL_TIMEOUT_COUNT,
+    )
+
+
+async def release_request_connection(session: AsyncSession) -> None:
+    """Return this request's pooled connection before an external call (331.4, D-06).
+
+    ``reset()`` ends the request's transaction, so the ``SET LOCAL
+    lock_timeout`` bound that ``get_db`` applied ends with it. Use this only on
+    a read-only path where no row-lock wait can follow — a write that still has
+    a lock wait pending must keep its transaction and its bound. The session
+    stays usable: its next statement checks a connection out again.
+    """
+    await session.reset()

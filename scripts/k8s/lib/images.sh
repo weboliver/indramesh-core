@@ -81,7 +81,13 @@ build_image() {  # build_image <repo> <tag> [--no-cache] [--build-arg K=V...] �
 import_image_stream() {  # import_image_stream <local_ref> — D-16: stream
   # docker image save straight into ctr images import, never a retained tar
   # archive. Fail-fast on either side of the pipe via the caller's pipefail.
-  docker image save "$1" | sudo k3s ctr -n k8s.io images import -
+  # Both sides are silent for minutes on a large image, and every caller handles
+  # the result with `|| exit 1` — so without this line a slow or failed import is
+  # indistinguishable from an installer that stopped for no reason (measured
+  # during the Phase 332.1 UAT).
+  step "images: importing $1 into containerd (docker image save | k3s ctr images import)"
+  docker image save "$1" | sudo k3s ctr -n k8s.io images import - \
+    || { preflight_error "images: import of $1 into containerd failed (D-16)"; return 1; }
 }
 
 containerd_exact_ref() {  # containerd_exact_ref <ref> — D-17 exact-match

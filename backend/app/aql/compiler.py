@@ -18,19 +18,21 @@ OpenSearch: the analyzed-field pre-filter matched whole tokens only and turned
 (AQL-CONTAINS-01).
 """
 import uuid
+from dataclasses import dataclass
 
 from lark import Tree
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.aql.parser import parse
+from app.aql.errors import AQLValidationError
 from app.aql.transformer import (
     transform,
     _tree_to_dict,
     _flatten_tree,
     _collect_conditions,
     _ensure_filter_tree_shape,
-    _extract_order_by,
+    _extract_order_keys,
 )
 from app.aql.resolver import AQLResolver
 from app.aql.schemas import AQLResolvedQuery, AttrCondition, CompileOutput, ObjectTypeCondition
@@ -56,6 +58,78 @@ def _tree_has_or(node: dict) -> bool:
     if node.get("op") == "OR" and (node.get("conditions") or node.get("groups")):
         return True
     return any(_tree_has_or(g) for g in node.get("groups", []))
+
+
+def _collect_object_type_leaves(node: dict) -> list[dict]:
+    """Every positive ``objectType`` leaf anywhere in a flattened branch tree."""
+    if node.get("type") == "objecttype":
+        # A negated objectType is rejected by _collect_conditions; ignore it
+        # here so the sort scope never masks that error.
+        return [] if node.get("negate") else [node]
+    leaves: list[dict] = []
+    for condition in node.get("conditions", []):
+        leaves.extend(_collect_object_type_leaves(condition))
+    for group in node.get("groups", []):
+        leaves.extend(_collect_object_type_leaves(group))
+    return leaves
+
+
+async def _resolve_order_scope_ids(
+    flat: dict, resolver: AQLResolver
+) -> list[uuid.UUID] | None:
+    """Resolve the ObjectTypes named anywhere in the query for ORDER BY scoping.
+
+    On the OR path every branch resolves its own scope, so there is no single
+    ``resolved.object_type_id`` to hand the sort seam. The ``objectType``
+    leaves are the scope the query itself declares; resolving them gives
+    ``resolve_sort`` the same candidate set the branches already use.
+    """
+    ids: dict[uuid.UUID, None] = {}
+    for leaf in _collect_object_type_leaves(flat):
+        if leaf.get("op") == "IN":
+            resolved_ids = await resolver._resolve_object_type_ids(list(leaf["value"]))
+        elif leaf.get("op") == "AND_CHILDREN":
+            resolved_ids = await resolver._resolve_object_type_and_children(
+                leaf["value"]
+            )
+        else:
+            resolved_ids = await resolver._resolve_object_type_ids([leaf["value"]])
+        for ot_id in resolved_ids:
+            ids[ot_id] = None
+    return list(ids) or None
+
+
+async def _resolve_or_order_keys(
+    tree: Tree, flat: dict, resolver: AQLResolver
+) -> list:
+    """Resolve ORDER BY keys on the structural-OR path with the query's scope.
+
+    A scope-less global resolution rejects an attribute name that exists on
+    more than one ObjectType as ambiguous, even when every branch of this
+    query is scoped to one type — the same sort then works without the OR.
+    Resolve globally first (the historical behaviour, and the only option for
+    a query that names no ObjectType at all), then retry with the declared
+    ObjectType candidates when that pass rejects a name.
+    """
+    keys = _extract_order_keys(tree)
+    if not keys:
+        return []
+    try:
+        return await resolver.resolve_order_keys(
+            keys,
+            object_type_id=None,
+            object_type_ids=None,
+        )
+    except AQLValidationError:
+        scope_ids = await _resolve_order_scope_ids(flat, resolver)
+        if not scope_ids:
+            raise
+        return await resolver.resolve_order_keys(
+            keys,
+            object_type_id=None,
+            object_type_ids=None,
+            candidate_object_type_ids=scope_ids,
+        )
 
 
 async def _materialize_pk_set_filtered(db: AsyncSession, filter_tree: dict) -> set[uuid.UUID]:
@@ -93,7 +167,19 @@ async def _resolve_and_materialize_branch(
         else None
     )
 
-    is_global = resolved.candidate_object_type_ids is not None
+    # A branch can be global without attribute conditions: a system_date-only
+    # branch (`OR created >= now(-7d)`) has no candidate types, but its
+    # resolved filter_tree is still a complete predicate on objects. A branch
+    # whose only content is `object HAVING inR/outR(...)` is global for the
+    # same reason — the resolver lifts the having leaf out of filter_tree into
+    # having_pk_filters, so an empty filter_tree does NOT mean "empty branch".
+    # Treating either as "not global" would return the empty set and silently
+    # drop the branch (D-14).
+    is_global = (
+        resolved.candidate_object_type_ids is not None
+        or bool(filter_tree)
+        or bool(resolved.having_pk_filters)
+    )
     pk_filter: list[uuid.UUID] | None = None
 
     # pk_filter is composed only from the having (reference-traversal) anchor
@@ -115,7 +201,7 @@ async def _resolve_and_materialize_branch(
             resolved.object_type_id, filter_tree or {}
         )
     elif resolved.object_type_ids is not None:
-        base_pks = await resolver._materialize_pk_set_multi(resolved.object_type_ids)
+        base_pks = await resolver._materialize_pk_set_multi(resolved.object_type_ids, filter_tree or {})
     elif is_global:
         base_pks = await _materialize_pk_set_filtered(db, filter_tree or {})
     else:
@@ -285,7 +371,7 @@ async def execute_aql(
     # scope (D-01/02/03 global resolution + D-05 ES fan-out), materialized to
     # a PK set; PK sets union at OR boundaries and intersect at AND
     # boundaries, recursively, at any nesting depth.
-    order_by, order_direction = _extract_order_by(tree)
+    order_keys = await _resolve_or_order_keys(tree, probe_flat, resolver)
     root_node = _ensure_filter_tree_shape(probe_flat)
     final_pks = await _resolve_branch(db, root_node, resolver)
 
@@ -297,8 +383,7 @@ async def execute_aql(
         object_type_ids=None,
         filter_tree=None,
         pk_filter=list(final_pks),
-        sort_by=order_by,
-        sort_order=order_direction.lower() if order_direction else None,
+        sort=order_keys,
         user_role=user_role,
         user_id=user_id,
         is_superuser=is_superuser,
@@ -376,13 +461,124 @@ async def _execute_aql_fast_path(
         object_type_ids=resolved.object_type_ids,
         filter_tree=filter_tree,
         pk_filter=pk_filter,
-        sort_by=resolved.order_by,
-        # list_objects() checks lowercase "desc" but the grammar's ORDER_DIRECTION
-        # token is uppercase "ASC"/"DESC" — lowercase it here.
-        sort_order=resolved.order_direction.lower() if resolved.order_direction else None,
+        # The resolved key list already carries each direction; an empty list
+        # behaves exactly like no sort (default name order, QRY-02 edge case).
+        sort=resolved.order_keys,
         user_role=user_role,
         user_id=user_id,
         is_superuser=is_superuser,
     )
 
     return items, total
+
+
+@dataclass
+class AQLScope:
+    """The compiled scope of one AQL query, ready for the aggregation seam.
+
+    This is what a caller needs to ask the *same* question ``execute_aql`` asks
+    without loading a page: either a resolved ``filter_tree`` plus its type
+    scope (the no-OR path), or the materialised PK set the structural-OR
+    branch walker produced. Never both — the OR path hands ``pk_filter`` and
+    leaves the filter tree and type scopes ``None``, exactly as
+    ``execute_aql`` hands ``list_objects`` the PK set and nothing else.
+
+    ``role_ids`` is the principal's resolved role list (``None`` for a
+    superuser, whom the RLR-05 bypass never needs). The route forwards it so one
+    request resolves the uncached UNION exactly once instead of once for the
+    resolver and once for the aggregation service.
+    """
+
+    filter_tree: dict | None
+    object_type_id: uuid.UUID | None
+    object_type_ids: list[uuid.UUID] | None
+    candidate_object_type_ids: list[uuid.UUID] | None
+    pk_filter: list[uuid.UUID] | None
+    role_ids: list[uuid.UUID] | None
+
+
+async def resolve_aql_scope(
+    db: AsyncSession,
+    aql_string: str,
+    *,
+    user_id: str | None,
+    is_superuser: bool = False,
+) -> AQLScope:
+    """Compile an AQL query into the scope the aggregation service consumes.
+
+    Mirrors :func:`execute_aql`'s two paths without calling ``list_objects``:
+    parse once, resolve the principal's roles once, and build one
+    principal-bound :class:`AQLResolver` — so names and record visibility
+    resolve exactly as they do on ``/aql/objects``.
+
+    - **Structural OR anywhere** (top-level or nested): the same recursive
+      branch walker materialises the matching PK set, and that set is the
+      scope. ``filter_tree``/type scopes stay ``None`` because, on this path,
+      ``execute_aql`` passes only ``pk_filter`` to the list. ``ORDER BY`` keys
+      are still resolved first so an invalid key is rejected — bucket order is
+      the aggregation contract's, never the query's, so the resolved keys are
+      discarded.
+    - **No OR**: ``transform()`` + ``resolver.resolve()`` answer the resolved
+      filter tree and type scope. The ``having`` (reference-traversal) anchor
+      sets are composed into one ``pk_filter`` with the same intersection the
+      fast path applies, so a ``HAVING`` query narrows identically here.
+
+    ``execute_aql``, ``_execute_aql_fast_path`` and ``_resolve_branch`` stay
+    untouched: this is a second entry point over the same resolution, not a
+    refactor of the list path.
+    """
+    tree = parse(aql_string)
+
+    role_ids = (
+        await resolve_principal_roles(db, user_id, is_superuser)
+        if user_id is not None
+        else None
+    )
+    resolver = AQLResolver(
+        db, user_id=user_id, is_superuser=is_superuser, role_ids=role_ids
+    )
+
+    probe_flat = _flatten_tree(_tree_to_dict(tree, [False]))
+    if _tree_has_or(probe_flat):
+        # Validation parity only: an invalid ORDER BY key must still answer the
+        # same error it answers on /aql/objects. The keys themselves are not
+        # the bucket order (D-05), so the result is deliberately discarded.
+        await _resolve_or_order_keys(tree, probe_flat, resolver)
+        root_node = _ensure_filter_tree_shape(probe_flat)
+        final_pks = await _resolve_branch(db, root_node, resolver)
+        return AQLScope(
+            filter_tree=None,
+            object_type_id=None,
+            object_type_ids=None,
+            candidate_object_type_ids=None,
+            pk_filter=list(final_pks),
+            role_ids=role_ids,
+        )
+
+    resolved = await resolver.resolve(transform(tree))
+    filter_tree = (
+        resolved.filter_tree
+        if resolved.filter_tree.get("conditions") or resolved.filter_tree.get("groups")
+        else None
+    )
+
+    # The fast path's three having-composition lines, reused: the anchor sets
+    # are an AND, so plain set intersection is the composition.
+    pk_filter: list[uuid.UUID] | None = None
+    if resolved.having_pk_filters:
+        all_pk_sets: list[set[uuid.UUID]] = []
+        all_pk_sets.extend(resolved.having_pk_filters)
+
+        if len(all_pk_sets) == 1:
+            pk_filter = list(all_pk_sets[0])
+        else:
+            pk_filter = list(set.intersection(*all_pk_sets))
+
+    return AQLScope(
+        filter_tree=filter_tree,
+        object_type_id=resolved.object_type_id,
+        object_type_ids=resolved.object_type_ids,
+        candidate_object_type_ids=resolved.candidate_object_type_ids,
+        pk_filter=pk_filter,
+        role_ids=role_ids,
+    )

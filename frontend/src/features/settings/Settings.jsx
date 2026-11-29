@@ -15,6 +15,12 @@ import { usePasswordPolicy } from '../../shared/hooks/use-password-policy'
 import { PASSWORD_MAX_BYTES, PASSWORD_MIN_LENGTH_FLOOR } from '../../shared/lib/password-policy'
 import { interpolateDefault } from '../../shared/lib/i18n-defaults'
 import History from 'lucide-react/dist/esm/icons/history'
+import {
+  IMPORT_JOB_TIMEOUT_DEFAULT_SECONDS,
+  IMPORT_JOB_TIMEOUT_MAX_SECONDS,
+  IMPORT_JOB_TIMEOUT_MIN_SECONDS,
+  parseJobTimeoutSeconds,
+} from './import-job-timeout-state'
 
 
 // D-06: the per-file maximum defaults to 50 MB until an administrator saves
@@ -320,6 +326,14 @@ function SystemSettingsSection() {
         isSettingsError={isError}
         onReloadSettings={() => refetch()}
       />
+
+      <Can resource="settings" action="update">
+        <ImportJobTimeoutCard
+          settings={settings}
+          isSettingsError={isError}
+          onReloadSettings={() => refetch()}
+        />
+      </Can>
     </div>
   )
 }
@@ -441,6 +455,156 @@ function ObjectFileLimitCard({ settings, isSettingsError, onReloadSettings }) {
             data-testid="settings-max-size-save-retry"
           >
             {t('settings.system.object_file.save_retry', 'Save maximum file size again')}
+          </Button>
+        </div>
+      )}
+    </>
+  )
+}
+
+
+// D-14 / IMPORT-PERF-06: the administrator maximum runtime of a CSV import job.
+// The value is read from the same system-settings query as the card above and
+// written through the same useUpdateSetting contract, so no new endpoint
+// exists. The unit is whole seconds everywhere: the input carries a number,
+// the "seconds" label sits next to it, and nothing converts to minutes.
+// The validator is the imported parseJobTimeoutSeconds — this component holds
+// no second copy of the 60..86400 range. Rendered only inside a
+// settings:update gate, and a failed save keeps the attempted value for its
+// own retry.
+function ImportJobTimeoutCard({ settings, isSettingsError, onReloadSettings }) {
+  const { t } = useTranslation()
+  const updateSetting = useUpdateSetting()
+  const persisted = parseJobTimeoutSeconds(settings['import.job_timeout_seconds'])
+  const effectiveValue =
+    persisted !== null ? String(persisted) : String(IMPORT_JOB_TIMEOUT_DEFAULT_SECONDS)
+
+  const [draft, setDraft] = useState(effectiveValue)
+  const [touched, setTouched] = useState(false)
+  const [saveFailed, setSaveFailed] = useState(false)
+  const [failedValue, setFailedValue] = useState(null)
+  const [saved, setSaved] = useState(false)
+
+  // Re-sync the local draft whenever a loaded setting arrives and the user is
+  // not mid-edit — after a successful save the query invalidation feeds the
+  // canonical integer back into the field.
+  useEffect(() => {
+    if (!touched) setDraft(effectiveValue)
+  }, [effectiveValue, touched])
+
+  const draftSeconds = parseJobTimeoutSeconds(draft)
+  const draftInvalid = draftSeconds === null
+
+  const save = (value) => {
+    const seconds = parseJobTimeoutSeconds(value)
+    if (seconds === null) return
+    setSaveFailed(false)
+    setFailedValue(null)
+    setSaved(false)
+    updateSetting.mutate(
+      { key: 'import.job_timeout_seconds', value: seconds },
+      {
+        onSuccess: () => {
+          setSaveFailed(false)
+          setFailedValue(null)
+          setTouched(false)
+          setSaved(true)
+        },
+        onError: () => {
+          // Retain the failed attempt locally with its own retry.
+          setSaveFailed(true)
+          setFailedValue(String(seconds))
+        },
+      }
+    )
+  }
+
+  return (
+    <>
+      <div className="flex flex-wrap items-center gap-4">
+        <label
+          htmlFor="settings-import-job-timeout-input"
+          className="text-sm font-medium text-foreground whitespace-nowrap"
+        >
+          {t('settings.system.import_job.label', 'Maximum runtime of a CSV import job')}
+        </label>
+        <input
+          id="settings-import-job-timeout-input"
+          type="text"
+          inputMode="numeric"
+          value={draft}
+          onChange={(e) => {
+            setDraft(e.target.value)
+            setTouched(true)
+            setSaved(false)
+          }}
+          className="rounded-md border border-input bg-background px-3 py-1.5 text-sm text-foreground w-28"
+          data-testid="settings-import-job-timeout-input"
+        />
+        <span className="text-sm text-muted-foreground">
+          {t('settings.system.import_job.unit', 'seconds')}
+        </span>
+        {updateSetting.isPending && (
+          <span className="text-xs text-muted-foreground" data-testid="settings-import-job-timeout-saving">
+            {t('settings.system.import_job.saving', 'Saving runtime...')}
+          </span>
+        )}
+        {!updateSetting.isPending && saved && (
+          <span className="text-xs text-muted-foreground" data-testid="settings-import-job-timeout-saved" aria-live="polite">
+            {t('settings.system.import_job.saved', 'Saved')}
+          </span>
+        )}
+        <Button
+          type="button"
+          size="sm"
+          onClick={() => save(draft)}
+          disabled={updateSetting.isPending || draftInvalid}
+          data-testid="settings-import-job-timeout-save"
+        >
+          {t('settings.system.import_job.save', 'Save runtime')}
+        </Button>
+      </div>
+
+      <p className="text-xs text-muted-foreground">
+        {t(
+          'settings.system.import_job.help',
+          `Whole seconds between ${IMPORT_JOB_TIMEOUT_MIN_SECONDS} and ${IMPORT_JOB_TIMEOUT_MAX_SECONDS} (24 hours). The default is ${IMPORT_JOB_TIMEOUT_DEFAULT_SECONDS} seconds. The limit applies only to CSV import jobs and is read when a job starts, so a change needs no restart.`
+        )}
+      </p>
+
+      {draftInvalid && (
+        <p className="text-xs text-destructive" data-testid="settings-import-job-timeout-validation">
+          {t(
+            'settings.system.import_job.validation',
+            `Enter a whole number of seconds between ${IMPORT_JOB_TIMEOUT_MIN_SECONDS} and ${IMPORT_JOB_TIMEOUT_MAX_SECONDS}.`
+          )}
+        </p>
+      )}
+
+      {isSettingsError && (
+        <div className="flex items-center gap-2" role="alert">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={onReloadSettings}
+            data-testid="settings-import-job-timeout-load-retry"
+          >
+            {t('settings.system.import_job.load_retry', 'Reload setting')}
+          </Button>
+        </div>
+      )}
+
+      {!isSettingsError && saveFailed && (
+        <div className="flex items-center gap-2" aria-live="polite">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => save(failedValue)}
+            data-testid="settings-import-job-timeout-save-retry"
+          >
+            {t('settings.system.import_job.save_retry', 'Save runtime again')}
           </Button>
         </div>
       )}

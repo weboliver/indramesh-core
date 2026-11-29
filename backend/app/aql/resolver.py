@@ -1,4 +1,8 @@
 import uuid
+from datetime import datetime, timezone
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
 from sqlalchemy import select, and_
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,13 +14,21 @@ from app.models.object_ref import ObjectRef
 from app.models.object_type import ObjectType
 from app.models.object_type_attribute import ObjectTypeAttribute
 from app.models.reference_type import ReferenceType
-from app.aql.schemas import CompileOutput, AQLResolvedQuery, HavingCondition
+from app.aql.date_fns import ResolvedBound, bound_operator, resolve_date_fn
+from app.aql.schemas import CompileOutput, AQLResolvedQuery, HavingCondition, OrderKey
 from app.aql.transformer import _transform_expression
 from app.aql.errors import AQLValidationError
 from app.services.filter_utils import evaluate_filter_tree
 from app.services.object_type_service import get_descendant_type_ids
 from app.services.record_permission_service import build_record_permission_filter
 from app.services.select_option_service import resolve_select_literal
+from app.services.settings_service import get_setting
+from app.services.sort_utils import (
+    SYSTEM_SORT_FIELDS,
+    SortKey,
+    SortValidationError,
+    resolve_sort,
+)
 from app.services.object_ref_service import (
     denied_ref_attribute_clause,
     hidden_ref_clause,
@@ -25,6 +37,11 @@ from app.services.value_visibility import (
     visible_attribute_conditions,
     visible_object_ids_subquery,
 )
+
+
+def _is_date_placeholder(value: Any) -> bool:
+    """True for the transformer's structured ``date_fn`` placeholder."""
+    return isinstance(value, dict) and "_date_fn" in value
 
 
 class AQLResolver:
@@ -45,11 +62,73 @@ class AQLResolver:
         user_id: str | None = None,
         is_superuser: bool = False,
         role_ids: list[uuid.UUID] | None = None,
+        now: datetime | None = None,
+        tz_name: str | None = None,
     ):
         self.db = db
         self.user_id = user_id
         self.is_superuser = is_superuser
         self.role_ids = role_ids
+        # D-13: one clock reading per resolver (= per request). Injecting it is
+        # the only way a test can pin "today"; a naive value is read as UTC.
+        self._now = now
+        # D-11: the boundary time zone, read once from system_settings unless
+        # the caller injects it (tests do, so no DB write is needed there).
+        self._injected_tz_name = tz_name
+        self._tz_name: str | None = None
+        self._clock_cache: tuple[str, datetime] | None = None
+
+    async def _resolve_tz_name(self) -> str:
+        """The configured boundary zone, read exactly once (D-11)."""
+        if self._injected_tz_name:
+            return self._injected_tz_name
+        if self._tz_name is None:
+            self._tz_name = await get_setting(self.db, "default_timezone") or "UTC"
+        return self._tz_name
+
+    async def _clock(self) -> tuple[str, datetime]:
+        """One ``(tz_name, now_local)`` pair per resolver, truncated to the minute.
+
+        Every date function in the same request derives its bound from this one
+        reading (D-13), so two occurrences of `now()` in one query can never
+        differ by a minute.
+        """
+        if self._clock_cache is None:
+            tz_name = await self._resolve_tz_name()
+            try:
+                tz = ZoneInfo(tz_name)
+            except (ZoneInfoNotFoundError, ValueError, KeyError):
+                raise AQLValidationError(
+                    f"Unknown timezone '{tz_name}' configured for relative dates."
+                )
+            if self._now is None:
+                now_local = datetime.now(tz)
+            elif self._now.tzinfo is None:
+                now_local = self._now.replace(tzinfo=timezone.utc).astimezone(tz)
+            else:
+                now_local = self._now.astimezone(tz)
+            self._clock_cache = (
+                tz_name,
+                now_local.replace(second=0, microsecond=0),
+            )
+        return self._clock_cache
+
+    async def _resolve_date_value(
+        self, value: dict
+    ) -> tuple[str, ResolvedBound]:
+        """Resolve one ``date_fn`` placeholder to an absolute naive-UTC ISO string.
+
+        The returned bound also carries ``exclusive_end``, which lets the caller
+        map ``<= endOfX()`` onto ``< next-period-start`` (P-6).
+        """
+        offsets = [
+            (int(pair[0]), str(pair[1])) for pair in (value.get("offsets") or [])
+        ]
+        tz_name, now_local = await self._clock()
+        bound = resolve_date_fn(
+            value.get("_date_fn"), offsets, tz_name, now=now_local
+        )
+        return bound.instant.isoformat(), bound
 
     def _has_principal(self) -> bool:
         """True when the caller's visibility predicate must be applied."""
@@ -119,6 +198,12 @@ class AQLResolver:
            resolved objectType — refType names resolve globally instead
         4. Split conditions into ES-routed (~) and SQL-routed (=, >, etc.)
         5. Recursively resolve having (inR/outR) conditions → having_pk_filters
+        6. Resolve the ORDER BY keys through the same sort seam REST uses
+
+        The ORDER BY resolution sits in this wrapper rather than in
+        ``_resolve_scope`` so every return path of the scope resolution — the
+        regular one and the ambiguous-ObjectType early return — inherits it.
+        There is no path on which an ORDER BY silently disappears.
 
         Args:
             output: CompileOutput to resolve.
@@ -130,15 +215,73 @@ class AQLResolver:
         Raises:
             AQLValidationError: If names cannot be resolved or D-01/D-03 violated
         """
-        # ORDER BY only ever affects ordering for fields list_objects() knows how
-        # to sort by (_SORT_COLUMNS in object_service.py) — reject anything else
-        # instead of silently no-op'ing (falling back to the "name" default) on
-        # an unsupported sort request.
-        if output.order_by is not None and output.order_by not in ("name", "created", "updated"):
-            raise AQLValidationError(
-                f'ORDER BY only supports "name", "created", "updated", got "{output.order_by}"'
-            )
+        resolved = await self._resolve_scope(output, inferred_object_type_id)
+        resolved.order_keys = await self.resolve_order_keys(
+            output.order_keys,
+            object_type_id=resolved.object_type_id,
+            object_type_ids=resolved.object_type_ids,
+            candidate_object_type_ids=resolved.candidate_object_type_ids,
+        )
+        if resolved.order_keys:
+            resolved.order_by = resolved.order_keys[0].field
+            resolved.order_direction = resolved.order_keys[0].direction.upper()
+        return resolved
 
+    async def resolve_order_keys(
+        self,
+        keys: list[OrderKey],
+        *,
+        object_type_id: uuid.UUID | None = None,
+        object_type_ids: list[uuid.UUID] | None = None,
+        schema_id: uuid.UUID | None = None,
+        candidate_object_type_ids: list[uuid.UUID] | None = None,
+    ) -> list[SortKey]:
+        """Translate ORDER BY keys through ``sort_utils.resolve_sort``.
+
+        One name resolution for REST and AQL: a bare unquoted system word keeps
+        its system meaning, every other name — quoted or not — becomes
+        ``attr:<name>`` and is resolved by the same function the REST route
+        calls. ``SortValidationError`` is re-raised as ``AQLValidationError``
+        with the identical message, so an unknown/denied/hidden/ambiguous
+        attribute answers exactly like an unknown name does today.
+
+        An empty key list returns ``[]`` and the caller passes ``sort=[]``,
+        which ``list_objects`` treats like no sort at all.
+        """
+        if not keys:
+            return []
+
+        def _sort_token(key: OrderKey) -> str:
+            if not key.quoted and key.raw in SYSTEM_SORT_FIELDS:
+                return key.raw
+            return f"attr:{key.raw}"
+
+        pairs = [(_sort_token(key), key.direction.lower()) for key in keys]
+        try:
+            return await resolve_sort(
+                db=self.db,
+                user_id=self.user_id,
+                is_superuser=self.is_superuser,
+                raw=pairs,
+                object_type_id=object_type_id,
+                object_type_ids=object_type_ids,
+                schema_id=schema_id,
+                candidate_object_type_ids=candidate_object_type_ids,
+                role_ids=self.role_ids,
+            )
+        except SortValidationError as exc:
+            raise AQLValidationError(str(exc)) from exc
+
+    async def _resolve_scope(
+        self,
+        output: CompileOutput,
+        inferred_object_type_id: uuid.UUID | None = None,
+    ) -> AQLResolvedQuery:
+        """Resolve every name in the query except its ORDER BY keys.
+
+        This is the pre-existing ``resolve()`` body unchanged; ``resolve()``
+        wraps it to attach ``order_keys`` on every return path.
+        """
         object_type_ids: list[uuid.UUID] | None = None
         if output.object_type is not None and output.object_type.names is not None:
             # AQL-09: objectType IN (...) — the transformer already rejects
@@ -329,6 +472,7 @@ class AQLResolver:
         needs a single schema-scoped type, so es_conditions is left empty.
         """
         having_pk_filters: list[set[uuid.UUID]] = []
+        resolved_ft: dict = {"op": "AND", "conditions": [], "groups": []}
 
         if output.conditions:
             attr_names = sorted({c.attr_name for c in output.conditions})
@@ -362,12 +506,20 @@ class AQLResolver:
                 ot_tree = await self._resolve_filter_tree(output.filter_tree, attr_map, ot_id)
                 matched_pks |= await self._materialize_pk_set(ot_id, ot_tree)
             having_pk_filters.append(matched_pks)
+        else:
+            # No attribute conditions, but the tree may still carry a
+            # system_date leaf (`objectType = "X" AND created >= now(-7d)` with
+            # X in two schemas). Resolve it once without an attribute scope so
+            # the date condition is not silently dropped (D-14).
+            resolved_ft = await self._resolve_filter_tree(
+                output.filter_tree, {}, None
+            )
 
         for having in output.having_conditions:
             having_pk_filters.append(await self._resolve_having(having, None))
 
         return AQLResolvedQuery(
-            filter_tree={"op": "AND", "conditions": [], "groups": []},
+            filter_tree=resolved_ft,
             object_type_id=None,
             order_by=output.order_by,
             order_direction=output.order_direction,
@@ -520,6 +672,13 @@ class AQLResolver:
                 # filter_tree conditions read the leaf value via "val" (filter_utils.py),
                 # not "value" (the transformer's intermediate key) — rename here.
                 rc["val"] = rc.pop("value", None)
+                # A relative date value is resolved exactly once, here at the AQL
+                # boundary (D-13), and its operator is mapped when the bound is an
+                # exclusive end (`<= endOfX()` -> `< next-period-start`, P-6).
+                if _is_date_placeholder(rc["val"]):
+                    iso, bound = await self._resolve_date_value(rc["val"])
+                    rc["val"] = iso
+                    rc["op"] = bound_operator(rc["op"], bound)
                 # D-05/D-06: SELECT literals are display strings — resolve to the
                 # canonical option id here, with AQL validation semantics: an
                 # unknown value is a validation error naming attribute + value
@@ -549,6 +708,36 @@ class AQLResolver:
                 # PK-set intersection (having_pk_filters), never left in filter_tree
                 # — mirrors the objecttype skip above.
                 continue
+            elif rc.get("type") == "system_date":
+                # D-14: `created`/`updated` target Object.created_at/updated_at.
+                # Validate before any SQL is built, so a bad input is a 422 and
+                # never a database or Python error (500).
+                field = rc.get("field")
+                aql_op = rc.get("op", "")
+                ft_op = self._map_operator(aql_op)
+                if ft_op not in ("eq", "gt", "lt", "gte", "lte"):
+                    raise AQLValidationError(
+                        f"{field}: operator '{aql_op}' is not supported for dates"
+                    )
+                rc["op"] = ft_op
+                if aql_op == "!=":
+                    rc["negate"] = not rc.get("negate", False)
+                raw_value = rc.pop("value", None)
+                if _is_date_placeholder(raw_value):
+                    iso, bound = await self._resolve_date_value(raw_value)
+                    rc["val"] = iso
+                    rc["op"] = bound_operator(rc["op"], bound)
+                else:
+                    try:
+                        parsed = datetime.fromisoformat(str(raw_value))
+                    except (TypeError, ValueError):
+                        raise AQLValidationError(
+                            f"{field}: invalid date value '{raw_value}'"
+                        )
+                    if parsed.tzinfo is not None:
+                        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+                    rc["val"] = parsed.isoformat()
+                resolved_conditions.append(rc)
             else:
                 resolved_conditions.append(rc)
 
@@ -703,19 +892,41 @@ class AQLResolver:
         return set(result.scalars().all())
 
     async def _materialize_pk_set_multi(
-        self, object_type_ids: list[uuid.UUID]
+        self, object_type_ids: list[uuid.UUID], filter_tree: dict
     ) -> set[uuid.UUID]:
         """Materialize the set of matching Object PKs scoped to MULTIPLE
         ObjectTypes at once (objectType IN (...) / objectTypeAndChildren(...)
-        used inside inR()/outR()). No filter_tree argument — the transformer
-        already rejects combining either multi-type form with attribute
-        conditions, so there is never anything else to filter on here.
+        used inside an OR branch or inR()/outR()).
 
-        Carries the same object-level predicate as ``_materialize_pk_set``.
+        A multi-type scope may carry a ``system_date`` leaf (and nested
+        groups): the transformer rejects only *attribute* conditions for these
+        forms, never dates (D-09). The tree is applied per candidate type and
+        the per-type sets are unioned, so the predicate filters every type
+        instead of being silently dropped.
+
+        Carries the same object-level predicate as ``_materialize_pk_set``:
+        this set is the nested side of a reference traversal and the source of
+        the ``aql_ref_cutoff`` message, so an unfiltered set would widen both.
         """
-        query = select(Object.id).where(Object.object_type_id.in_(object_type_ids))
-        result = await self.db.execute(await self._restrict_object_statement(query))
-        return set(result.scalars().all())
+        clause = None
+        if filter_tree and (
+            filter_tree.get("conditions") or filter_tree.get("groups")
+        ):
+            # Resolve the predicate once, before the per-type loop.
+            clause = await evaluate_filter_tree(filter_tree, self.db)
+
+        matched: set[uuid.UUID] = set()
+        for object_type_id in object_type_ids:
+            query = select(Object.id).where(
+                Object.object_type_id == object_type_id
+            )
+            if clause is not None:
+                query = query.where(clause)
+            result = await self.db.execute(
+                await self._restrict_object_statement(query)
+            )
+            matched |= set(result.scalars().all())
+        return matched
 
     async def _resolve_having(
         self, having: HavingCondition, outer_schema_id: uuid.UUID | None
@@ -778,10 +989,10 @@ class AQLResolver:
                 nested_pks &= inner_pk_set
         elif nested_resolved.object_type_ids is not None:
             # objectType IN (...) / objectTypeAndChildren(...) nested inside
-            # inR()/outR() — the transformer already guarantees no attribute or
-            # further having conditions accompany it, so a plain multi-type PK
-            # scan is the whole story here.
-            nested_pks = await self._materialize_pk_set_multi(nested_resolved.object_type_ids)
+            # inR()/outR() — the transformer rejects only *attribute* or
+            # further having conditions here, so the nested tree may still
+            # carry a system_date leaf (D-09) and must filter the target set.
+            nested_pks = await self._materialize_pk_set_multi(nested_resolved.object_type_ids, nested_resolved.filter_tree or {})
             # An ambiguous `objectType = "X"` carries its attribute/having
             # narrowing as PK sets here (see _resolve_ambiguous_object_type).
             for inner_pk_set in nested_resolved.having_pk_filters:

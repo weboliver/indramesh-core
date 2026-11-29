@@ -57,7 +57,10 @@ from app.public_api.object_read_service import (
 )
 from app.public_api.object_write import AttributeEntry, ObjectAttributeValue, ObjectIn
 from app.schemas.crud import ObjectRefCreate, ObjectUpdate, ObjectValueCreate
-from app.services.cache_service import invalidate_entity_cache
+from app.services.cache_service import (
+    OBJECT_WRITE_CACHE_NAMESPACES,
+    invalidate_entity_cache,
+)
 from app.services.object_ref_service import create_object_ref, delete_object_ref
 from app.services.object_service import (
     _enqueue_index_job,
@@ -139,8 +142,14 @@ async def invalidate_composite_write_caches() -> None:
     This is the tag-based list-cache purge only. ``purge_public_object_cache``
     stays a separate, SCAN-based purge of the ``cache:public:*`` keys, which are
     written without tags and therefore unreachable from here.
+
+    The namespace SET is the one definition in ``cache_service``
+    (``OBJECT_WRITE_CACHE_NAMESPACES``) — the REST value routes purge the same
+    set in one ``invalidate_object_write_caches()`` call. The calls here stay one
+    per namespace because this module's contract test spies on its
+    ``invalidate_entity_cache`` binding; the set never forks.
     """
-    for entity_type in ("object", "object_value", "object_ref", "search"):
+    for entity_type in OBJECT_WRITE_CACHE_NAMESPACES:
         await invalidate_entity_cache(entity_type)
 
 

@@ -1,5 +1,6 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import api from './use-api'
+import { taskPollInterval } from './task-poll-policy'
 
 // --- Reference Types ---
 export function useReferenceTypes(skip = 0, limit = 50, schemaId = null) {
@@ -126,12 +127,16 @@ export function useTask(id) {
     queryFn: () => api.get(`/tasks/${id}`).then(r => r.data),
     enabled: !!id,
     staleTime: 0,
-    refetchInterval: (query) => {
-      const data = query.state.data
-      if (!data) return 2000
-      const running = data.current_status === 'RUNNING' || data.current_status === 'PENDING'
-      return running ? 2000 : false
-    },
+    refetchInterval: (query) => taskPollInterval({
+      // 331.2-16 (WR-05) / 332.2 (D-13): the decision lives in the pure
+      // task-poll-policy module. A 404 stops the poll, while a transient
+      // network/5xx/429 failure continues with a bounded backoff instead of
+      // freezing a running task's detail page until a reload.
+      status: query.state.status,
+      data: query.state.data,
+      error: query.state.error,
+      failureCount: query.state.fetchFailureCount,
+    }),
   })
 }
 
@@ -438,13 +443,14 @@ export function useDeleteImportDefinition() {
 
 // Import run record (Task.import_id) — carries status/error_message/processed_objects
 // for a single import execution, distinct from ImportDefinition (the reusable config).
-// error_message may hold a JSON-serialized per-row error report (see
-// import_execution_service.execute_csv_import).
-export function useImportRecord(id) {
+// error_message may hold the JSON run report (see app/services/import_report.py).
+// `options.enabled` lets a caller hold the request back until it is actually
+// wanted — the detail endpoint returns the complete report, which can be large.
+export function useImportRecord(id, options = {}) {
   return useQuery({
     queryKey: ['imports', id],
     queryFn: () => api.get(`/imports/${id}`).then(r => r.data),
-    enabled: !!id,
+    enabled: !!id && (options.enabled ?? true),
   })
 }
 

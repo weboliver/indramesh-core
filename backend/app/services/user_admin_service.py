@@ -42,7 +42,7 @@ async def create_user(
     db_user = User(
         username=user_data.username,
         email=user_data.email,
-        password_hash=auth_service.get_password_hash(user_data.password),
+        password_hash=await auth_service.get_password_hash_async(user_data.password),
         is_active=user_data.is_active if user_data.is_active is not None else True,
         is_superuser=user_data.is_superuser if user_data.is_superuser is not None else False,
     )
@@ -228,7 +228,7 @@ async def reset_user_password(
     if not user or user.is_service_account:
         return False
     old_values = model_to_dict(user)
-    user.password_hash = auth_service.get_password_hash(new_password)
+    user.password_hash = await auth_service.get_password_hash_async(new_password)
     await db.flush()
     await audit_log(db, "users", user_id, "UPDATE", actor_id,
                     old_values=old_values, new_values=model_to_dict(user))
@@ -420,6 +420,36 @@ def granted_permission_names(roles) -> set[str]:
         for role_permission in role.permissions
         if not role_permission.is_deny
     }
+
+
+async def assert_actor_holds_permissions(
+    db: AsyncSession,
+    permission_names,
+    actor_id: uuid.UUID,
+    *,
+    detail: str,
+) -> None:
+    """SESS-06 ceiling for a single permission grant (role editing).
+
+    Granting a permission to a role, or lifting a DENY from one, changes what
+    every holder of that role may do — including the actor. The same rule as
+    role assignment applies: an actor hands out only what they hold themselves,
+    resolved deny-aware over direct and group-inherited roles. A superuser
+    bypasses the ceiling through their actor row.
+    """
+    wanted = set(permission_names)
+    if not wanted:
+        return
+
+    actor = (
+        await db.execute(select(User).where(User.id == actor_id))
+    ).scalar_one_or_none()
+    if actor is not None and actor.is_superuser:
+        return
+
+    held = await auth_service.resolve_user_permissions(str(actor_id))
+    if wanted - held:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
 
 
 async def assert_actor_may_grant_roles(

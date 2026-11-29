@@ -99,7 +99,7 @@ main() {
   [ "$stray" -eq 0 ] || return 1
   echo "verify: no stray tool-owned images remain — cleanup (D-18) subtracted only the currently-deployed refs"
 
-  for baseline in "docker.io/library/indramesh-backend:phase-257" "docker.io/library/indramesh-frontend-static:phase-257" "docker.io/library/indramesh-stateful-opensearch:3.9.0-r1"; do
+  for baseline in "docker.io/library/indramesh-backend:1.0.2" "docker.io/library/indramesh-frontend-static:1.0.2" "docker.io/library/indramesh-stateful-opensearch:3.10.1-r1"; do
     case "$list_out" in
       *"$baseline"*) echo "verify: baseline $baseline is untouched" ;;
       *) verify_error "baseline image missing from containerd: $baseline"; return 1 ;;

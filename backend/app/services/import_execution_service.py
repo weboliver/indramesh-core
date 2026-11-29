@@ -4,20 +4,33 @@ Queries the ImportDefinition + attribute metadata, reads the uploaded CSV file,
 delegates parsing to the pure CsvImportConnector, then upserts Objects and
 ObjectValues based on the identity attribute matching logic.
 
+The rows are written in blocks: one transaction and one commit per block through
+:mod:`app.services.import_block_writer`. A cancel finishes and commits the running
+block (D-03) and only then stops the run; the import keeps its existing terminal
+state ``failed`` and the report names the last committed block. A failure while
+planning the next block stores the same partial report and re-raises as
+:class:`ImportRunAbortedError`, so the blocks that landed keep their counters.
+
 Mirrors Phase 155's export_execution_service.py pattern.
 """
 
+import asyncio
+import enum
 import json
 import logging
 import os
+import time
 import uuid
 from collections import Counter
-from typing import Any
+from typing import Any, Callable
 
+import asyncpg
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.db import async_session_maker
 from app.models.attribute_type import AttributeTypeDataType
 from app.models.import_definition import ImportDefinition
 from app.models.object import Object
@@ -31,12 +44,11 @@ from app.models.task import Task
 from app.models.user import User
 from app.services.connectors.csv_connector import CsvImportConnector, CsvImportResult, detect_delimiter
 from app.services.hook_origin import MutationOrigin, import_origin
+from app.services.import_job_budget import IMPORT_JOB_TIMEOUT_SETTING
+from app.services import import_job_budget
+from app.services.import_report import build_report, serialize_report
 from app.services.import_service import update_import
-from app.services.object_service import (
-    _new_outbox_entry,
-    _enqueue_index_job,
-    _fire_object_hook,
-)
+from app.db.redis import get_arq_pool
 from app.services.object_value_service import (
     _as_naive_utc,
     _validate_and_sanitize_textarea_value_for_type,
@@ -52,6 +64,37 @@ from app.services.auth_service import resolve_user_permissions
 from app.services.record_permission_service import resolve_record_permission
 
 task_logger = logging.getLogger("task.import")
+
+#: Report text when the run was interrupted without a user cancel request — a
+#: worker shutdown or the outer ARQ bound. The stop entry must not claim a user
+#: cancelled a run that nobody cancelled.
+INTERRUPTED_IMPORT_TEXT = "Run interrupted (worker shutdown or job time limit)"
+
+
+class StopReason(enum.StrEnum):
+    """Why a block loop stopped between two blocks instead of running to the end."""
+
+    TIMEOUT = "timeout"
+    CANCEL = "cancel"
+    ERROR = "error"
+
+
+class ImportRunAbortedError(Exception):
+    """A run that stopped itself after storing its own final Import report (WR-03).
+
+    Raised when planning the next block failed, after the report and counters of
+    the blocks that already committed were written through a session of the run's
+    own (the job session may be the one whose statement failed). The original
+    failure is kept as ``__cause__`` and on ``original``.
+
+    The caller must not replace ``Import.error_message`` for this error: it
+    carries the partial run report, and the only terminal state still owed is the
+    Task's.
+    """
+
+    def __init__(self, original: BaseException) -> None:
+        super().__init__(str(original))
+        self.original = original
 
 
 def _typed_column_for_datatype(dt: str) -> str:
@@ -86,37 +129,6 @@ def _extract_typed_value(entry: dict, data_type: str) -> Any:
     return entry.get(col)
 
 
-_ERROR_MESSAGE_MAX_LEN = 1990  # ImportUpdate.error_message has max_length=2000
-
-
-def _build_error_message_json(error_report: list[dict]) -> str | None:
-    """Serialize error_report to JSON, truncating the *list* (not the string) so
-    the result is always valid, parseable JSON within _ERROR_MESSAGE_MAX_LEN chars.
-
-    WR-08: naively slicing the json.dumps() string mid-structure never produces
-    valid JSON. Instead, drop trailing entries and append a summary sentinel
-    until the serialized list fits the length budget.
-    """
-    if not error_report:
-        return None
-
-    full = json.dumps(error_report)
-    if len(full) <= _ERROR_MESSAGE_MAX_LEN:
-        return full
-
-    kept = list(error_report)
-    while kept:
-        kept.pop()
-        dropped = len(error_report) - len(kept)
-        sentinel = {"row_number": None, "reason": f"{dropped} more error(s) truncated"}
-        candidate = json.dumps(kept + [sentinel])
-        if len(candidate) <= _ERROR_MESSAGE_MAX_LEN:
-            return candidate
-
-    # Pathological case: even a single-entry list + sentinel doesn't fit.
-    return json.dumps([{"row_number": None, "reason": "error report truncated"}])
-
-
 async def _write_object_values(
     db: AsyncSession,
     object_id: uuid.UUID,
@@ -125,7 +137,7 @@ async def _write_object_values(
     actor_id: uuid.UUID | None = None,
     data_type: str | None = None,
     structure: dict | None = None,
-) -> None:
+) -> list[ObjectValue]:
     """Insert ObjectValue rows for a single parsed entry.
 
     Handles single-value and multi-value entries.  Does NOT handle reference
@@ -138,11 +150,15 @@ async def _write_object_values(
     (type_cache / attr_ref_cache) so the textarea write invariants can be
     enforced without touching possibly-expired ORM instances (WR-03 rollback
     hazard) — see _validate_and_sanitize_textarea_value_for_type (WR-01).
+
+    Returns the rows it wrote, so a caller that must report what changed (the CSV
+    block writer's hook payload) does not have to re-read them.
     """
+    written: list[ObjectValue] = []
     if entry is None:
-        return
+        return written
     if "ref_object_ids" in entry:
-        return  # handled by _write_object_refs
+        return written  # handled by _write_object_refs
 
     raw_attr_id: str | uuid.UUID = entry.get("attr_id", str(attr_id))
     parsed_attr_id = uuid.UUID(raw_attr_id) if isinstance(raw_attr_id, str) else raw_attr_id
@@ -174,9 +190,11 @@ async def _write_object_values(
         )
         db.add(ov)
         await db.flush()
+        written.append(ov)
         await audit_log(db, "object_values", ov.id, "CREATE", actor_id,
                         old_values=None, new_values=model_to_dict(ov), object_id=object_id,
                         object_type_attribute_id=parsed_attr_id)
+    return written
 
 
 def _normalized_scalar_entries(
@@ -230,106 +248,6 @@ def _normalized_ref_ids(entry: dict) -> list[uuid.UUID]:
         except (ValueError, TypeError):
             continue
     return ref_ids
-
-
-async def _skip_noop_attrs(
-    db: AsyncSession,
-    *,
-    object_type_id: uuid.UUID,
-    object_id: uuid.UUID | None,
-    object_obj: Object | None,
-    row_data: dict,
-    attr_ref_cache: dict,
-    type_cache: dict,
-) -> set[uuid.UUID]:
-    """D-02/D-05/D-07/D-08 per-row preflight: skip EVERY unchanged attribute.
-
-    Every mapped entry is compared against the persisted, normalized content
-    first (scalar Counter incl. the Name label, ref-target Counter). An entry
-    whose content is already identical is returned as a skip — no delete/insert,
-    no audit, no name mirror, no outbox churn and no hook. This is what makes a
-    re-imported no-op row side-effect-free (D-08) while still leaving real
-    changes to be written.
-
-    Only a REAL change reaches the lock check: a locked real change raises
-    ValueLockConflict, which the row loop turns into a row error and a rollback.
-    Lock reads come fresh from value_lock_service's persisted ``SELECT ...
-    FOR SHARE`` reads taken inside this row's transaction, so they are held
-    through this row's commit and never reused across rows.
-    """
-    skip_attrs: set[uuid.UUID] = set()
-
-    # 290 D-02: the identity match is not type-scoped — an inherited identity
-    # OTA can match Objects of a descendant ObjectType. The lock owner is
-    # therefore the matched Object's own type (fresh persisted read), not the
-    # import definition's type; a new Object uses the definition's type.
-    lock_owner_type_id = (
-        object_obj.object_type_id if object_obj is not None else object_type_id
-    )
-
-    for attr_id_str, entry in row_data.items():
-        if entry is None:
-            continue
-        attr_id = attr_id_str if isinstance(attr_id_str, uuid.UUID) else uuid.UUID(attr_id_str)
-        attr_ref = attr_ref_cache.get(attr_id) or {}
-        attr_name = attr_ref.get("name") or ""
-        data_type = type_cache.get(attr_id)
-        structure = attr_ref.get("structure")
-
-        if isinstance(entry, dict) and "ref_object_ids" in entry:
-            # D-02/D-03/D-05: reference binding preflight — the source object's
-            # own OT OR the resolved attribute by name locks the write; the
-            # normalized target multiset decides whether it is a real change.
-            incoming_refs = Counter(_normalized_ref_ids(entry))
-            persisted_refs: Counter = Counter()
-            if object_id is not None:
-                existing_refs = (await db.execute(
-                    select(ObjectRef).where(
-                        ObjectRef.from_object_id == object_id,
-                        ObjectRef.from_attribute_name == attr_name,
-                    )
-                )).scalars().all()
-                persisted_refs = Counter(ref.to_object_id for ref in existing_refs)
-
-            if incoming_refs == persisted_refs:
-                skip_attrs.add(attr_id)
-            else:
-                await value_lock_service.assert_binding_writable(
-                    db,
-                    object_type_id=lock_owner_type_id,
-                    attribute_name=attr_name,
-                    object_id=object_id,
-                )
-            continue
-
-        incoming_values = Counter(_normalized_scalar_entries(entry, data_type, structure))
-        persisted_values: Counter = Counter()
-        if object_id is not None:
-            persisted_ovs = (await db.execute(
-                select(ObjectValue).where(
-                    ObjectValue.object_id == object_id,
-                    ObjectValue.object_type_attribute_id == attr_id,
-                )
-            )).scalars().all()
-            persisted_values = Counter(_persisted_scalar_entries(persisted_ovs))
-
-        unchanged = incoming_values == persisted_values
-        if unchanged and attr_name == "Name" and object_obj is not None:
-            new_name = _extract_typed_value(entry, data_type)
-            if new_name:
-                unchanged = object_obj.name == str(new_name)
-
-        if unchanged:
-            skip_attrs.add(attr_id)
-        else:
-            await value_lock_service.assert_value_writable(
-                db,
-                object_type_id=lock_owner_type_id,
-                attribute_id=attr_id,
-                object_id=object_id,
-            )
-
-    return skip_attrs
 
 
 async def _resolve_import_principal(
@@ -420,6 +338,338 @@ async def _may_update_object(access: dict, object_id: uuid.UUID) -> bool:
     return True
 
 
+#: ARQ job name of the bundled index job; ``app.worker`` registers it beside
+#: ``index_object_job``. One job carries a whole bundle of staged outbox rows.
+INDEX_BUNDLE_JOB_NAME = "index_objects_bundle_job"
+
+
+async def _enqueue_index_bundles(
+    pairs: list[tuple[uuid.UUID, uuid.UUID]], *, bundle_size: int
+) -> int:
+    """One ARQ job per ``bundle_size`` staged outbox rows; returns the job count.
+
+    The producer keeps one ``IndexOutbox`` row per mutation (D-04) but pays one
+    ``enqueue_job`` per bundle: the block already committed its rows with status
+    ``ENQUEUED`` inside the data transaction, so an enqueue that fails or is
+    deduped by arq loses nothing — ``outbox_sweeper_job`` reaps every row that is
+    still ``PENDING``/``ENQUEUED`` after its cooldown.
+
+    Best-effort like ``_enqueue_index_job``: a Valkey outage must neither abort a
+    run whose blocks are committed nor send it into the row-by-row replay. An
+    empty pair list enqueues nothing; a short final slice is a bundle of its own.
+    """
+    size = max(int(bundle_size), 1)
+    jobs = 0
+    try:
+        arq_pool = await get_arq_pool()
+        for start in range(0, len(pairs), size):
+            chunk = pairs[start:start + size]
+            await arq_pool.enqueue_job(
+                INDEX_BUNDLE_JOB_NAME,
+                [str(object_id) for object_id, _ in chunk],
+                [str(outbox_id) for _, outbox_id in chunk],
+                # The first outbox id is fresh per committed block, so it anchors
+                # a bundle id that no other bundle (and no 24 h result key) shares.
+                _job_id=f"index_bundle_{chunk[0][1]}",
+            )
+            jobs += 1
+    except Exception:
+        task_logger.exception(
+            "failed to enqueue %s for %s staged rows", INDEX_BUNDLE_JOB_NAME, len(pairs)
+        )
+    return jobs
+
+
+#: The driver causes that make a planning failure a *row* error.
+#:
+#: The classification is a positive allow-list on the asyncpg cause, never on the
+#: SQLAlchemy wrapper class: with the asyncpg dialect a client-side bind error
+#: (int32 overflow, a tz-aware value for a naive column) arrives as
+#: ``InterfaceError`` while a server data error, a statement timeout, a deadlock,
+#: an admin shutdown and a lost connection all arrive as a plain ``DBAPIError``.
+#: ``DataError`` and ``OperationalError`` are not produced at all. Only SQLSTATE
+#: class 22 (``asyncpg.exceptions.DataError``) and the client-side bind error — a
+#: ``ValueError`` subclass, so the ``ValueError`` base covers it without a private
+#: driver path — are a row's own value being out of its column's domain.
+#: ``DBAPIError``, ``InterfaceError`` and ``StatementError`` must never enter this
+#: tuple: each would swallow an infrastructure or integrity failure row by row.
+_DRIVER_DATA_ERRORS = (asyncpg.exceptions.DataError, ValueError)
+
+
+def _is_row_data_error(exc: BaseException) -> bool:
+    """Is this planning failure the row's own value, or the infrastructure's?
+
+    Only two causes count as the row's: a driver data error (an out-of-domain
+    value bound into its typed column) and a ``ValueError`` (a value the service's
+    own sanitizer refused). Everything else — a statement timeout, a deadlock, a
+    lost connection, an admin shutdown, an integrity violation, a bug — aborts the
+    run once instead of being retried row by row.
+    """
+    if isinstance(exc, DBAPIError):
+        return isinstance(getattr(exc.orig, "__cause__", None), _DRIVER_DATA_ERRORS)
+    return isinstance(exc, ValueError)
+
+
+async def _write_block_and_commit(
+    db: AsyncSession, context, entries: list[dict], book=None, progress=None
+):
+    """The unit a cancel must not cut: write the block, commit it, book it, enqueue its indexes.
+
+    The commit belongs **inside** this coroutine. If the loop committed after the
+    shield returned, a cancel that arrives between ``write_block`` and ``commit()``
+    would lose a fully written but uncommitted block (D-03).
+
+    The commit is also the branch point between the two failure classes. Booking
+    follows it immediately and only touches in-process counters (WR-05), so a
+    committed block is always counted. The progress write and the bundle enqueue
+    are post-commit side effects: they run inside one best-effort handler, and a
+    failure there is a warning — never a replay of rows that are already
+    committed. The outbox rows are already ``ENQUEUED`` from the data transaction,
+    so the sweeper reaps whatever the missed enqueue leaves behind.
+
+    The index work is enqueued **after** the commit, in bundles (D-04): one ARQ job
+    per ``bundle_size`` staged rows instead of one per Object, with the outbox rows
+    already ``ENQUEUED`` from the data transaction as the sweeper's fallback. The
+    size is read once per block, so an operator's change applies to the next block.
+    """
+    from app.services.import_block_writer import write_block
+    from app.services.index_outbox_settings import resolve_bundle_size
+
+    outcome = await write_block(db, context, entries)
+    await db.commit()
+    if book is not None:
+        book(outcome)
+    try:
+        if progress is not None:
+            await progress()
+        await _enqueue_index_bundles(
+            outcome.outbox, bundle_size=await resolve_bundle_size(db)
+        )
+    except Exception:  # noqa: BLE001 — post-commit bookkeeping is best effort
+        task_logger.warning(
+            "post-commit bookkeeping failed for a block of %s rows; its %s outbox "
+            "rows stay ENQUEUED for the sweeper",
+            len(entries),
+            len(outcome.outbox),
+            exc_info=True,
+        )
+        try:
+            await db.rollback()
+        except Exception:  # noqa: BLE001 — a dead session must not re-raise
+            pass
+    return outcome
+
+
+async def _run_block_shielded(
+    db: AsyncSession, context, entries: list[dict], book=None, progress=None
+) -> tuple[Any, "StopReason | None"]:
+    """Write one block under ``asyncio.shield``; report a cancel without cutting it.
+
+    A cancel delivered while the block writes cancels the *shield*, not the block
+    task: the block is awaited to its own commit and only then reported as
+    stopped. A block that fails on its own is never raised: its exception is
+    carried in ``BlockOutcome.error`` with no stop reason, so the caller rolls the
+    block back and runs its per-row replay unchanged.
+
+    The block is booked inside the shielded coroutine (WR-05), so a committed
+    block is already counted even when a second cancel ends the wait.
+
+    The one mixed case: the block raises **after** the cancel arrived. Then the
+    exception is not re-raised either — a cancel is never replaced by a block
+    failure, or the run would end in the block-error path and ``Import.status``
+    would stay ``processing``. It is carried in ``BlockOutcome.error`` so the stop
+    entry can name it.
+    """
+    from app.services.import_block_writer import BlockOutcome
+
+    block_task = asyncio.ensure_future(
+        _write_block_and_commit(db, context, entries, book=book, progress=progress)
+    )
+    try:
+        outcome = await asyncio.shield(block_task)
+    except asyncio.CancelledError:
+        try:
+            outcome = await block_task
+        except asyncio.CancelledError:
+            raise
+        except Exception as block_error:  # noqa: BLE001 — reported, not raised
+            return BlockOutcome(error=block_error), StopReason.CANCEL
+        return outcome, StopReason.CANCEL
+    except Exception as block_error:  # noqa: BLE001 — the caller replays the block
+        return BlockOutcome(error=block_error), None
+    return outcome, None
+
+
+async def _replay_block_rowwise(
+    db: AsyncSession,
+    context,
+    block: list[tuple[int, dict]],
+    *,
+    book,
+    progress=None,
+    error_report: list[dict],
+    finish,
+) -> None:
+    """Replay one block row by row, with the planning step classified.
+
+    Both failure paths reach this helper: a planning failure (nothing was written)
+    and a write failure (the block was rolled back). Each row goes through the same
+    ``plan_block`` and ``_write_block_and_commit`` the hot path uses, so a replayed
+    create still carries its key and its Key/Name/Created mirrors — there is no
+    second writer.
+
+    The planning step is classified on the driver cause: only the row's own value
+    (a driver data error) or a ``ValueError`` costs that row. Any other planning
+    failure is infrastructure — a dead database must not be swallowed once per
+    row — and ends the run through ``finish`` instead.
+
+    The write step is deliberately **not** classified: any exception from the write
+    or its commit costs only its row (IMPORT-PERF-01).
+    """
+    from app.services.import_block_writer import plan_block
+
+    for row_index, row_data in block:
+        try:
+            entries = await plan_block(db, context, [row_data], start_index=row_index)
+        except asyncio.CancelledError:
+            raise
+        except Exception as plan_exc:  # noqa: BLE001 — classified below
+            if _is_row_data_error(plan_exc):
+                await db.rollback()
+                error_report.append({
+                    "row_number": row_index + 1,
+                    "reason": f"Unexpected error while planning row: {plan_exc}",
+                })
+                continue
+            await finish(StopReason.ERROR, block_error=plan_exc)
+            raise ImportRunAbortedError(plan_exc) from plan_exc
+
+        try:
+            await _write_block_and_commit(
+                db, context, entries, book=book, progress=progress
+            )
+        except Exception as row_exc:  # noqa: BLE001 — the row failed on its own
+            await db.rollback()
+            error_report.append({
+                "row_number": row_index + 1,
+                "reason": f"Unexpected error while writing row: {row_exc}",
+            })
+            continue
+
+
+async def _finish_stopped_run(
+    db: AsyncSession,
+    *,
+    import_id: uuid.UUID,
+    task_id: uuid.UUID | None,
+    reason: StopReason,
+    counts: dict,
+    errors: list[dict],
+    last_committed_rows: int,
+    total_objects: int,
+    import_definition_id: uuid.UUID | None = None,
+    job_timeout_seconds: int | None = None,
+    block_error: BaseException | None = None,
+) -> dict:
+    """Write the report, the counters and ``Import.status = failed`` for a stopped run.
+
+    A timeout is an outcome, not a cancel: it writes through the job's own session
+    and its result is returned to the worker. A cancel or a plan-time error writes
+    through a **fresh** session, because the cancel may have hit a running
+    statement and the error may *be* one, leaving the job session unusable (the
+    rollback here is best effort, never fatal).
+
+    The report is complete for the rows that landed and carries exactly one entry
+    with ``row_number: None`` naming the stop. "Cancelled by user" is only written
+    when the task actually carries a cancel request — the same code path also
+    serves a worker shutdown and the outer ARQ bound. A block that failed after the
+    cancel is named in that entry instead of becoming the end state.
+    """
+    report_counts = dict(counts)
+    report_counts["failed"] = max(total_objects - last_committed_rows, 0)
+    report_errors = list(errors)
+
+    writer = db
+    own_session: AsyncSession | None = None
+    if reason is not StopReason.TIMEOUT:
+        try:
+            await db.rollback()
+        except Exception:  # noqa: BLE001 — a broken session must not stop the report
+            task_logger.warning(
+                "rollback of the interrupted import session failed",
+                extra={"import_id": str(import_id)},
+                exc_info=True,
+            )
+        own_session = async_session_maker()
+        writer = own_session
+
+    try:
+        if reason is StopReason.TIMEOUT:
+            stop_text = (
+                f"Import stopped: the {IMPORT_JOB_TIMEOUT_SETTING} limit of "
+                f"{job_timeout_seconds} s was reached"
+            )
+        elif reason is StopReason.ERROR:
+            stop_text = "Import failed while planning the next block"
+            if block_error is not None:
+                stop_text = f"{stop_text}: {block_error}"
+        else:
+            cancel_requested = None
+            if task_id is not None:
+                cancel_requested = (
+                    await writer.execute(
+                        select(Task.cancel_requested_at).where(Task.id == task_id)
+                    )
+                ).scalar_one_or_none()
+            stop_text = (
+                task_service.USER_CANCEL_MESSAGE
+                if cancel_requested is not None
+                else INTERRUPTED_IMPORT_TEXT
+            )
+            if block_error is not None:
+                stop_text = f"{stop_text} — running block failed: {block_error}"
+        report_errors.append({"row_number": None, "reason": stop_text})
+
+        await update_import(
+            writer,
+            import_id,
+            ImportUpdate(
+                status="failed",
+                total_objects=total_objects,
+                processed_objects=last_committed_rows,
+                error_message=serialize_report(
+                    build_report(report_counts, report_errors)
+                ),
+            ),
+        )
+        if task_id is not None:
+            await task_service.update_task_progress(
+                writer,
+                task_id,
+                processed_objects=last_committed_rows,
+                total_objects=total_objects,
+                force=True,
+            )
+        if last_committed_rows > 0:
+            await invalidate_entity_cache("object")
+            await invalidate_entity_cache("search")
+        return {
+            "success": True,
+            "import_definition_id": (
+                str(import_definition_id) if import_definition_id is not None else None
+            ),
+            "import_id": str(import_id),
+            "row_count": total_objects,
+            "processed_count": last_committed_rows,
+            "error_count": len(report_errors),
+            "stopped": reason.value,
+            "stop_reason": stop_text,
+        }
+    finally:
+        if own_session is not None:
+            await own_session.close()
+
+
 async def execute_csv_import(
     db: AsyncSession,
     import_definition_id: uuid.UUID,
@@ -428,6 +678,10 @@ async def execute_csv_import(
     actor_id: uuid.UUID | None = None,
     task_id: uuid.UUID | None = None,
     principal_id: uuid.UUID | None = None,
+    block_size: int | None = None,
+    job_timeout_seconds: int | None = None,
+    *,
+    _budget_clock: Callable[[], float] | None = None,
 ) -> dict:
     """Orchestrate a CSV import execution — thin wrapper guaranteeing temp-file cleanup.
 
@@ -441,11 +695,23 @@ async def execute_csv_import(
     successful-row counts are published onto the Task via
     `task_service.update_task_progress` — the caller's own Import counters
     are unaffected either way.
+
+    `block_size` is the D-01 batch size: ``None`` takes
+    ``import_block_writer.DEFAULT_IMPORT_BLOCK_SIZE``, ``1`` behaves like the old
+    per-row path, and a row count that is not a multiple yields full blocks plus a
+    shorter remainder.
+
+    `job_timeout_seconds` (D-12/D-13) is the maximum run time: ``None`` reads the
+    ``import.job_timeout_seconds`` system setting once at job start, an explicit
+    value is used **unclamped** so a measurement run can outlive the operator
+    range. `_budget_clock` is the keyword-only time seam for tests; production
+    callers never pass it.
     """
     try:
         return await _execute_csv_import_body(
             db, import_definition_id, import_id, temp_file_path, actor_id=actor_id, task_id=task_id,
-            principal_id=principal_id,
+            principal_id=principal_id, block_size=block_size,
+            job_timeout_seconds=job_timeout_seconds, _budget_clock=_budget_clock,
         )
     finally:
         try:
@@ -462,6 +728,10 @@ async def _execute_csv_import_body(
     actor_id: uuid.UUID | None = None,
     task_id: uuid.UUID | None = None,
     principal_id: uuid.UUID | None = None,
+    block_size: int | None = None,
+    job_timeout_seconds: int | None = None,
+    *,
+    _budget_clock: Callable[[], float] | None = None,
 ) -> dict:
     """Orchestrate a CSV import execution.
 
@@ -469,13 +739,27 @@ async def _execute_csv_import_body(
     2. Load attribute metadata and type caches
     3. Read CSV content from temp file
     4. Delegate to CsvImportConnector.parse_csv() for parsing/coercion
-    5. For each parsed row: identity match -> create or update Object
+    5. For each block of parsed rows: plan identity/permissions/persisted state once,
+       write every Object of the block in one transaction, commit once
     6. Write ObjectValues for attributes in field_mappings only
-    7. Build error report as JSON array in Import.error_message
+    7. Build the run report (counters + complete error list) into Import.error_message
     8. Update Import status with counts
     9. Return result dict with row counts and error info (temp file cleanup is
        handled by the `execute_csv_import` wrapper's finally block)
+
+    The returned dict carries ``"stopped": None | "timeout"`` and
+    ``"stop_reason": str | None``. Only the block-boundary budget stop is a return
+    value; a cancel is never returned — its branch re-raises and the worker
+    monitor reports the cancelled Task itself. A failure while planning a block is
+    never returned either: the partial report is stored first and the original
+    error re-raised inside :class:`ImportRunAbortedError`.
     """
+    if job_timeout_seconds is None:
+        job_timeout_seconds = await import_job_budget.resolve_import_job_timeout(db)
+    budget = import_job_budget.ImportJobBudget(
+        job_timeout_seconds,
+        clock=_budget_clock if _budget_clock is not None else time.monotonic,
+    )
     # ── Step 1: Load ImportDefinition ──────────────────────────────────
     result = await db.execute(
         select(ImportDefinition).where(ImportDefinition.id == import_definition_id)
@@ -655,7 +939,17 @@ async def _execute_csv_import_body(
     if task_id is not None:
         await task_service.update_task_progress(db, task_id, total_objects=parse_result.row_count)
 
-    # ── Step 5: Process each row ──────────────────────────────────────
+    # ── Step 5: Process the rows in blocks ────────────────────────────
+    # D-01: a block is one transaction with one commit. `write_block` writes every
+    # Object of the block (through the single `persist_object_row`), and a failing
+    # block is replayed row by row through the *same* `write_block` with a one-row
+    # block — there is no second writer.
+    from app.services.import_block_writer import (
+        DEFAULT_IMPORT_BLOCK_SIZE,
+        BlockContext,
+        plan_block,
+    )
+
     identity_attr_id = definition.identity_attr_id
     identity_data_type = type_cache.get(identity_attr_id)
     if not identity_data_type:
@@ -664,516 +958,295 @@ async def _execute_csv_import_body(
             "check that the attribute exists"
         )
 
-    successful_rows = 0
-    error_report: list[dict] = []
-    identity_attr_id_str = str(identity_attr_id)
+    # The label mirror follows create_object's rule: a "Name" mirror row is only
+    # written when "Name" is the ObjectType's label.
+    label_is_name = True
+    if object_type.label_attribute_id is not None:
+        label_attribute = await db.get(ObjectTypeAttribute, object_type.label_attribute_id)
+        label_is_name = label_attribute is not None and label_attribute.name == "Name"
 
     # CORESEAM-11 / D-10/D-10a: copy the import definition's name, the concrete
     # task id and the persisted Task creator into plain scalars BEFORE the first
-    # per-row rollback. AsyncSession.rollback() expires every ORM object loaded
-    # in this session (see object_type_id above), so neither `definition.name`
-    # nor a later `Task.creator_id` read can be tolerated inside the row loop.
-    # The hook actor is the persisted Task.creator_id (never the synthetic
-    # worker/system user passed as `actor_id`); audit_log keeps the passed
-    # `actor_id` unchanged. No Task / a creatorless Task => actor_id=None.
+    # block rollback. AsyncSession.rollback() expires every ORM object loaded in
+    # this session, so neither `definition.name` nor a later `Task.creator_id` read
+    # can be tolerated inside the block loop. The hook actor is the persisted
+    # Task.creator_id (never the synthetic worker/system user passed as `actor_id`);
+    # audit_log keeps the passed `actor_id` unchanged. No Task / a creatorless Task
+    # => actor_id=None.
     hook_actor_id: uuid.UUID | None = None
     if task_id is not None:
         hook_actor_id = (await db.execute(
             select(Task.creator_id).where(Task.id == task_id)
         )).scalar_one_or_none()
-    import_mutation_origin: MutationOrigin = import_origin(
-        definition.name, task_id
+    import_mutation_origin: MutationOrigin = import_origin(definition.name, task_id)
+
+    context = BlockContext(
+        object_type_id=object_type_id,
+        schema_id=schema_id,
+        schema_keygen=schema_obj.keygen if schema_obj is not None else None,
+        schema_source_id=schema_source_id,
+        identity_attr_id=identity_attr_id,
+        identity_data_type=identity_data_type,
+        attr_ref_cache=attr_ref_cache,
+        type_cache=type_cache,
+        access=access,
+        actor_id=actor_id,
+        hook_actor_id=hook_actor_id,
+        origin=import_mutation_origin,
+        task_id=task_id,
+        label_is_name=label_is_name,
+        reported_denied_attrs=reported_denied_attrs,
     )
 
-    for row_index, row_data in enumerate(parse_result.rows):
-        # WR-03: any unexpected exception while resolving or writing this row
-        # (identity resolution, lock conflicts, e.g. an IntegrityError from a DB
-        # constraint violation on a single bad row) must not abort the rest of
-        # the CSV — roll back just this row and record it as a row-level error,
-        # matching the feature's "report row-level errors, keep going" contract.
-        try:
-            # 5a: Extract identity value
-            identity_entry = row_data.get(identity_attr_id_str)
-            if not identity_entry:
-                error_report.append({
-                    "row_number": row_index + 1,
-                    "reason": "Missing identity attribute value",
-                })
-                continue
+    counts = {"created": 0, "updated": 0, "unchanged": 0}
+    error_report: list[dict] = []
+    successful_rows = 0
+    block_size = block_size or DEFAULT_IMPORT_BLOCK_SIZE
+    total_rows = parse_result.row_count
+    finalized = False
 
-            # Multi-valued identity attr is inherently ambiguous
-            if "values" in identity_entry:
-                error_report.append({
-                    "row_number": row_index + 1,
-                    "reason": "Identity attribute is multi-valued — ambiguous",
-                })
-                continue
-
-            identity_value = _extract_typed_value(identity_entry, identity_data_type)
-            if identity_value is None:
-                error_report.append({
-                    "row_number": row_index + 1,
-                    "reason": "Missing identity attribute value",
-                })
-                continue
-
-            # WR-04: take a transaction-scoped Postgres advisory lock keyed on the
-            # identity value before the match-or-create sequence, closing the TOCTOU
-            # window between the SELECT below and the Object insert further down —
-            # two concurrent imports (or an import racing a manual create) referencing
-            # the same identity value now serialize instead of both observing "no
-            # match" and creating duplicate Objects. Released automatically at the
-            # per-row db.commit()/db.rollback() that already brackets this row.
-            lock_key = f"{object_type_id}:{identity_attr_id}:{identity_value}"
-            await db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"), {"lock_key": lock_key})
-
-            # 5b: Identity match query — use the correct typed column.
-            typed_col_name = _typed_column_for_datatype(identity_data_type)
-            typed_col = getattr(ObjectValue, typed_col_name)
-            identity_conditions = [
-                ObjectValue.object_type_attribute_id == identity_attr_id,
-                typed_col == identity_value,
-            ]
-            if typed_col_name == "value_simple":
-                # Text identities are additionally matched by md5 so the lookup
-                # can use idx_object_values_attr_text_md5. A plain B-tree on
-                # value_simple would reject TEXTAREA values above the ~2,704-byte
-                # key limit. The exact equality stays as a recheck: the md5
-                # predicate drives the index, and a theoretical collision can
-                # never match the wrong Object.
-                identity_conditions.append(
-                    func.md5(typed_col) == func.md5(str(identity_value))
-                )
-
-            ov_result = await db.execute(
-                select(ObjectValue).where(*identity_conditions)
-            )
-            matching_ovs = ov_result.scalars().all()
-
-            if len(matching_ovs) > 1:
-                # D-07: Ambiguous — skip
-                error_report.append({
-                    "row_number": row_index + 1,
-                    "reason": f"Ambiguous identity match: {len(matching_ovs)} objects share "
-                             f"identity value '{identity_value}'",
-                })
-                continue
-
-            # Resolve the row's target Object before the first possible mutation.
-            if len(matching_ovs) == 0:
-                object_obj = None
-                object_id = None
-            else:
-                object_id = matching_ovs[0].object_id
-                object_obj = await db.get(Object, object_id)
-
-            # TRI317-49: the principal's write permissions, before any mutation.
-            if access is not None:
-                action = "create" if object_id is None else "update"
-                if action == "create" and not access["can_create"]:
-                    reason = "Not permitted to create objects of this ObjectType"
-                elif action == "update" and not await _may_update_object(access, object_id):
-                    reason = "Not permitted to modify the matched object"
-                elif identity_attr_id in access["denied"][action]:
-                    reason = "Not permitted to write the identity attribute"
-                else:
-                    reason = None
-                if reason is not None:
-                    error_report.append({"row_number": row_index + 1, "reason": reason})
+    def _merge_errors(outcome) -> None:
+        for failure in outcome.errors:
+            denied_attr = failure.get("denied_attr")
+            if denied_attr is not None:
+                # D-11: an attribute refused by permission is reported once per RUN,
+                # so a later block that hits it adds no second entry.
+                if denied_attr in context.reported_denied_attrs:
                     continue
-                denied_attrs = access["denied"][action]
-                if denied_attrs:
-                    kept: dict = {}
-                    for aid, entry in row_data.items():
-                        attr_uuid = aid if isinstance(aid, uuid.UUID) else uuid.UUID(aid)
-                        if attr_uuid not in denied_attrs:
-                            kept[aid] = entry
-                        elif attr_uuid not in reported_denied_attrs:
-                            reported_denied_attrs.add(attr_uuid)
-                            error_report.append({
-                                "row_number": row_index + 1,
-                                "reason": f"Attribute '{attr_ref_cache.get(attr_uuid, {}).get('name', attr_uuid)}' "
-                                          "not written: permission denied",
-                            })
-                    row_data = kept
-
-            # 5c: Per-row persisted preflight (290 D-02/D-05/D-07, 291.2 D-08) —
-            # immediately before the row's first possible mutation, resolve the
-            # effective lock from fresh persisted markers inside this row's
-            # transaction and mark every unchanged attribute as a skip. Unchanged
-            # attributes are left untouched; a locked real change raises and
-            # rolls back this row through the handler below.
-            skip_attrs = await _skip_noop_attrs(
-                db,
-                object_type_id=object_type_id,
-                object_id=object_id,
-                object_obj=object_obj,
-                row_data=row_data,
-                attr_ref_cache=attr_ref_cache,
-                type_cache=type_cache,
+                context.reported_denied_attrs.add(denied_attr)
+            error_report.append(
+                {"row_number": failure["row_number"], "reason": failure["reason"]}
             )
 
-            # ── 5c2: Whole-row no-op + old snapshots ───────────────────
-            # A matched row whose every supplied entry is unchanged (and whose
-            # label is unchanged — enforced inside _skip_noop_attrs) has nothing
-            # to write: no replacement rows, no audit, no outbox row and no
-            # hook. It is still a successfully processed row (D-08).
-            non_none_entry_ids = {
-                aid if isinstance(aid, uuid.UUID) else uuid.UUID(aid)
-                for aid, e in row_data.items()
-                if e is not None
-            }
-            is_new_object = len(matching_ovs) == 0
-            if not is_new_object and non_none_entry_ids.issubset(skip_attrs):
-                await db.commit()
-                successful_rows += 1
-                if task_id is not None:
-                    await task_service.update_task_progress(
-                        db, task_id, processed_objects=successful_rows
-                    )
-                continue
+    def _book(outcome) -> None:
+        """Book a landed block: counters and errors, in-process only.
 
-            # D-14: capture the old Object snapshot before the first mutation of
-            # this row so on_object_updated can report old/new Object columns.
-            old_obj_snapshot = (
-                model_to_dict(object_obj) if object_obj is not None else None
-            )
-            old_value_snapshots: dict[uuid.UUID, list[dict]] = {}
+        The booking runs immediately after the block's commit and must never
+        await the database: a failure here would be misread as a write failure
+        and replay rows that are already committed (WR-05).
+        """
+        nonlocal successful_rows
+        counts["created"] += outcome.created
+        counts["updated"] += outcome.updated
+        counts["unchanged"] += outcome.unchanged
+        _merge_errors(outcome)
+        successful_rows += outcome.created + outcome.updated + outcome.unchanged
 
-            # ── 5d: Create or update Object ─────────────────────────────
-            if is_new_object:
-                # D-08: No match — create new Object
-                object_obj = Object(
-                    id=uuid.uuid4(),
-                    schema_id=schema_id,
-                    object_type_id=object_type_id,
-                    name=str(identity_value),
-                )
-                db.add(object_obj)
-                await db.flush()
-                await audit_log(db, "objects", object_obj.id, "CREATE", actor_id,
-                                old_values=None, new_values=model_to_dict(object_obj), object_id=object_obj.id)
-                object_id = object_obj.id
-            else:
-                # D-09: Match found — update existing Object.
-                # Object.name (the label) IS mutable here — see the "Name" attribute
-                # handling in the 5e loop below, which mirrors object_value_service
-                # ._sync_object_name's rule that the "Name" attribute drives the label.
-                # Delete existing ObjectValues for attributes present in this row
-                # (unchanged attributes are skipped so their persisted rows keep
-                # their id, value and audit — D-08). The per-attribute old rows are
-                # captured first, for the D-14 attribute_changes payload.
-                for attr_id_str in row_data:
-                    attr_id = attr_id_str if isinstance(attr_id_str, uuid.UUID) else uuid.UUID(attr_id_str)
-                    entry = row_data[attr_id_str]
-                    if attr_id in skip_attrs or entry is None:
-                        continue
-                    if isinstance(entry, dict) and "ref_object_ids" in entry:
-                        # Reference rows are ObjectRef, not ObjectValue — handled
-                        # in 5e.
-                        continue
-                    del_result = await db.execute(
-                        select(ObjectValue).where(
-                            ObjectValue.object_id == object_id,
-                            ObjectValue.object_type_attribute_id == attr_id,
-                        )
-                    )
-                    ovs_to_del = del_result.scalars().all()
-                    old_value_snapshots[attr_id] = [
-                        model_to_dict(ov) for ov in ovs_to_del
-                    ]
-                    for ov_to_del in ovs_to_del:
-                        await audit_log(db, "object_values", ov_to_del.id, "DELETE", actor_id,
-                                        old_values=model_to_dict(ov_to_del), new_values=None, object_id=object_id,
-                                        object_type_attribute_id=attr_id)
-                        await db.delete(ov_to_del)
-                    await delete_translations_for(db, "object_value", [ov.id for ov in ovs_to_del])
+    async def _progress() -> None:
+        """Publish the booked row count — a post-commit side effect, not a write.
 
-            # ── 5e: Write ObjectValues for all attributes in this row ──
-            for attr_id_str, entry in row_data.items():
-                attr_id = attr_id_str if isinstance(attr_id_str, uuid.UUID) else uuid.UUID(attr_id_str)
-                if attr_id in skip_attrs:
-                    # Unchanged attribute: the persisted row keeps its id, value
-                    # and audit — no delete/rewrite churn (D-08).
-                    continue
-                attr_ref = attr_ref_cache.get(attr_id)
-                data_type = type_cache.get(attr_id)
-
-                if entry is None:
-                    continue
-
-                # Handle references separately
-                if isinstance(entry, dict) and "ref_object_ids" in entry:
-                    # D-09: apply only the actual multiset delta over resolved
-                    # target UUIDs — unchanged bindings keep their ObjectRef id
-                    # and audit, only surplus rows are deleted and only missing
-                    # targets are inserted. Each real delta emits its ref-specific
-                    # hook (never a general on_object_updated, D-03) in this row's
-                    # transaction, before its commit (D-04/D-05).
-                    attr_name = attr_ref["name"] if attr_ref else ""
-                    existing_refs = (await db.execute(
-                        select(ObjectRef).where(
-                            ObjectRef.from_object_id == object_id,
-                            ObjectRef.from_attribute_name == attr_name,
-                        )
-                    )).scalars().all()
-                    existing_by_target: dict[uuid.UUID, list[ObjectRef]] = {}
-                    for existing_ref in existing_refs:
-                        existing_by_target.setdefault(
-                            existing_ref.to_object_id, []
-                        ).append(existing_ref)
-                    incoming_counts = Counter(_normalized_ref_ids(entry))
-
-                    for target_id, target_rows in existing_by_target.items():
-                        keep = incoming_counts.get(target_id, 0)
-                        for ref_to_del in target_rows[keep:]:
-                            old_snapshot = model_to_dict(ref_to_del)
-                            await _fire_object_hook(
-                                "on_object_ref_deleted",
-                                db,
-                                object_id=object_id,
-                                schema_id=object_obj.schema_id,
-                                object_type_id=object_obj.object_type_id,
-                                ref_id=ref_to_del.id,
-                                old_values=old_snapshot,
-                                new_values=None,
-                                actor_id=hook_actor_id,
-                                origin=import_mutation_origin.as_payload(),
-                            )
-                            await db.delete(ref_to_del)
-
-                    ref_type_id = (
-                        attr_ref["referenced_object_type_id"]
-                        if attr_ref and attr_ref["referenced_object_type_id"]
-                        else object_type_id
-                    )
-                    for target_id, incoming_count in incoming_counts.items():
-                        missing = incoming_count - len(
-                            existing_by_target.get(target_id, [])
-                        )
-                        for _ in range(max(missing, 0)):
-                            object_ref = ObjectRef(
-                                id=uuid.uuid4(),
-                                from_object_id=object_id,
-                                to_object_id=target_id,
-                                object_type_id=ref_type_id,
-                                source_id=schema_source_id or uuid.UUID("00000000-0000-0000-0000-000000000000"),
-                                from_attribute_name=attr_name,
-                            )
-                            db.add(object_ref)
-                            new_snapshot = model_to_dict(object_ref)
-                            await audit_log(db, "object_refs", object_ref.id, "CREATE", actor_id,
-                                            old_values=None, new_values=new_snapshot, object_id=object_id)
-                            await _fire_object_hook(
-                                "on_object_ref_created",
-                                db,
-                                object_id=object_id,
-                                schema_id=object_obj.schema_id,
-                                object_type_id=object_obj.object_type_id,
-                                ref_id=object_ref.id,
-                                old_values=None,
-                                new_values=new_snapshot,
-                                actor_id=hook_actor_id,
-                                origin=import_mutation_origin.as_payload(),
-                            )
-                else:
-                    # Regular value (single or multi)
-                    await _write_object_values(
-                        db, object_id, attr_id, entry,
-                        actor_id=actor_id,
-                        data_type=data_type,
-                        structure=(attr_ref or {}).get("structure"),
-                    )
-
-                    # Keep Object.name (the label) in sync with the "Name" attribute's
-                    # value — same rule as object_value_service._sync_object_name, so
-                    # a CSV-driven rename of the "Name" column actually updates the
-                    # label instead of only writing the underlying ObjectValue. Single-
-                    # value entries only, matching _sync_object_name's value_simple check.
-                    attr_name = attr_ref["name"] if attr_ref else None
-                    if (
-                        attr_name == "Name"
-                        and object_obj is not None
-                        and not (isinstance(entry, dict) and "values" in entry)
-                    ):
-                        new_name = _extract_typed_value(entry, data_type)
-                        if new_name and object_obj.name != str(new_name):
-                            object_obj.name = str(new_name)
-
-            # ── 5f: Emit the row's Object event (D-08/D-14) ────────────
-            # Exactly one on_object_created for a new row; for a matched row one
-            # on_object_updated only when the Object columns (label) or a typed
-            # scalar value actually changed. A ref-only row emits no general
-            # Object update (D-03). The hook shares this row's transaction and
-            # fires BEFORE its commit (D-04/D-05).
-            new_obj_snapshot = model_to_dict(object_obj)
-            changed_attribute_ids: list[uuid.UUID] = []
-            attribute_changes: list[dict] = []
-            for attr_id_str, entry in row_data.items():
-                attr_id = attr_id_str if isinstance(attr_id_str, uuid.UUID) else uuid.UUID(attr_id_str)
-                if entry is None or attr_id in skip_attrs:
-                    continue
-                if isinstance(entry, dict) and "ref_object_ids" in entry:
-                    continue
-                persisted_rows = (await db.execute(
-                    select(ObjectValue).where(
-                        ObjectValue.object_id == object_id,
-                        ObjectValue.object_type_attribute_id == attr_id,
-                    )
-                )).scalars().all()
-                changed_attribute_ids.append(attr_id)
-                attribute_changes.append({
-                    "attribute_id": attr_id,
-                    "old": old_value_snapshots.get(attr_id, []),
-                    "new": [model_to_dict(ov) for ov in persisted_rows],
-                })
-
-            if is_new_object:
-                await _fire_object_hook(
-                    "on_object_created",
-                    db,
-                    object_id=object_id,
-                    schema_id=schema_id,
-                    object_type_id=object_type_id,
-                    new_values=new_obj_snapshot,
-                    actor_id=hook_actor_id,
-                    origin=import_mutation_origin.as_payload(),
-                    changed_attribute_ids=changed_attribute_ids,
-                    attribute_changes=attribute_changes,
-                )
-            elif old_obj_snapshot != new_obj_snapshot or changed_attribute_ids:
-                await _fire_object_hook(
-                    "on_object_updated",
-                    db,
-                    object_id=object_id,
-                    schema_id=object_obj.schema_id,
-                    object_type_id=object_obj.object_type_id,
-                    old_values=old_obj_snapshot,
-                    new_values=new_obj_snapshot,
-                    actor_id=hook_actor_id,
-                    origin=import_mutation_origin.as_payload(),
-                    changed_attribute_ids=changed_attribute_ids,
-                    attribute_changes=attribute_changes,
-                )
-
-            # One IndexOutbox entry per row (not per attribute) — reuses the same
-            # helper object_service.create_object/update_object use, instead of
-            # duplicating outbox/index logic here. Scoped to once per row (which
-            # touches at most one Object) so bulk imports don't multiply ARQ
-            # enqueues per attribute. Cache invalidation is NOT done per-row here —
-            # see the single invalidate_entity_cache() calls after the row loop,
-            # which batch it once for the whole import instead of once per row.
-            # CORESEAM-11/D-10/D-10a: the row carries the import origin and the
-            # persisted Task creator as actor (never the synthetic system user),
-            # so the worker's index hooks name the import, not the worker.
-            outbox_entry = _new_outbox_entry(
-                object_id, object_type_id, "index",
-                actor_id=hook_actor_id, origin=import_mutation_origin,
-            )
-            db.add(outbox_entry)
-
-            # Per-row commit (threat model T-156-03-02: prevents OOM on bulk)
-            await db.commit()
-            await _enqueue_index_job(db, object_id, "index_object_job", outbox_id=outbox_entry.id)
-            successful_rows += 1
-            # Phase 247 (D-12): only successfully completed rows advance
-            # processed_objects — a row-level failure (caught below) never
-            # increments this. Bounded by update_task_progress's own
-            # 100-object/2-second write policy, so this is safe to call
-            # every successful row without amplifying writes.
-            if task_id is not None:
-                await task_service.update_task_progress(db, task_id, processed_objects=successful_rows)
-        except Exception as row_exc:
-            await db.rollback()
-            error_report.append({
-                "row_number": row_index + 1,
-                "reason": f"Unexpected error while writing row: {row_exc}",
-            })
-            continue
-
-    # Invalidate the object/search Redis cache once for the whole import instead
-    # of once per row — every row already gets its own IndexOutbox entry + ARQ
-    # index job above (that part must stay per-object), but the cache only needs
-    # purging once the whole batch is done, not thousands of times for a
-    # thousand-row CSV.
-    if successful_rows > 0:
-        await invalidate_entity_cache("object")
-        await invalidate_entity_cache("search")
-
-    # ── Step 6: Build error report ─────────────────────────────────────
-    # Collect connector-level parse errors
-    for parse_error in (parse_result.errors or []):
-        error_report.append({
-            "row_number": parse_error.row_number,
-            "reason": parse_error.reason,
-        })
-
-    # Column-mapping mismatches (e.g. wrong delimiter, renamed/typo'd headers) never
-    # produce row-level errors above — fold them in explicitly so a totally-failed
-    # parse (row_count == 0) still carries a diagnostic instead of error_message=None.
-    for column_skip in (parse_result.columns_skipped or []):
-        skip_attr_id = column_skip.get("attr_id")
-        prefix = f"Column mapping skipped for attribute {skip_attr_id}: " if skip_attr_id else ""
-        error_report.append({
-            "row_number": None,
-            "reason": f"{prefix}{column_skip.get('reason')}",
-        })
-
-    # ── Step 7: Update Import status (D-13) ────────────────────────────
-    if successful_rows > 0:
-        status = "completed"
-    else:
-        status = "failed"
-
-    error_message_str = _build_error_message_json(error_report)
-
-    # Always log the full, untruncated error_report — Import.error_message has a
-    # 2000-char budget (_ERROR_MESSAGE_MAX_LEN) and _build_error_message_json can
-    # collapse the entire list down to a single "N more error(s) truncated"
-    # sentinel when individual reasons are long, silently discarding every real
-    # per-row reason with no way to recover them afterwards (they only ever
-    # existed in this in-memory list). Chunked records keep every reason
-    # recoverable via task logs even when the DB column couldn't hold them.
-    if error_report:
-        chunk_size = 25
-        total_chunks = (len(error_report) + chunk_size - 1) // chunk_size
-        for index in range(0, len(error_report), chunk_size):
-            task_logger.warning(
-                "import row errors",
-                extra={
-                    "import_id": str(import_id),
-                    "error_count": len(error_report),
-                    "chunk": f"{index // chunk_size + 1}/{total_chunks}",
-                    "errors": error_report[index:index + chunk_size],
-                },
+        A failure here is caught by ``_write_block_and_commit``'s best-effort
+        handler and logged; it never reaches the block's replay path.
+        """
+        if task_id is not None:
+            await task_service.update_task_progress(
+                db, task_id, processed_objects=successful_rows
             )
 
-    import_update = ImportUpdate(
-        status=status,
-        total_objects=parse_result.row_count,
-        processed_objects=successful_rows,
-        error_message=error_message_str,
-    )
-    await update_import(db, import_id, import_update)
-
-    # Phase 247 (D-12/D-13): force the exact final successful/total pair
-    # onto the Task before the caller's own terminal Task status update —
-    # bypasses the write-threshold so the last few rows' progress is never
-    # silently dropped.
-    if task_id is not None:
-        await task_service.update_task_progress(
-            db, task_id, processed_objects=successful_rows, total_objects=parse_result.row_count, force=True
+    async def _finish(reason: StopReason, block_error: BaseException | None = None):
+        """Finalize the stopped import exactly once (the outer handler may follow)."""
+        nonlocal finalized
+        if finalized:
+            return None
+        finalized = True
+        return await _finish_stopped_run(
+            db,
+            import_id=import_id,
+            import_definition_id=import_definition_id,
+            task_id=task_id,
+            reason=reason,
+            counts=counts,
+            errors=error_report,
+            last_committed_rows=successful_rows,
+            total_objects=total_rows,
+            job_timeout_seconds=job_timeout_seconds,
+            block_error=block_error,
         )
 
-    # Temp file cleanup is handled by the execute_csv_import wrapper's finally
-    # block (WR-01) — not here, so cleanup also runs on exceptions raised above.
+    def _budget_spent(block_index: int) -> bool:
+        """Is the time budget spent at this block boundary (A2)?
 
-    # ── Step 9: Return result ──────────────────────────────────────────
-    return {
-        "success": True,
-        "import_definition_id": str(import_definition_id),
-        "import_id": str(import_id),
-        "row_count": parse_result.row_count,
-        "processed_count": successful_rows,
-        "error_count": len(error_report),
-    }
+        Checked after the block's commit and before the next ``plan_block``, which
+        is the only point where stopping loses no written work. The boundary after
+        the final block is not a stop point: the run has no work left, so the
+        complete report beats a timeout report.
+        """
+        return block_index + 1 < len(blocks) and budget.expired()
+
+    parsed_rows = list(enumerate(parse_result.rows))
+    blocks = [
+        parsed_rows[start:start + block_size]
+        for start in range(0, len(parsed_rows), block_size)
+    ]
+    try:
+        for block_index, block in enumerate(blocks):
+            try:
+                entries = await plan_block(
+                    db, context, [row_data for _, row_data in block],
+                    start_index=block[0][0],
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as block_error:  # noqa: BLE001 — classified below
+                # WR-03: the planning half gets the writing half's failure shape.
+                # The blocks that already committed keep their report and counters,
+                # written through a session of its own, and the Import reaches a
+                # terminal status even when this session's statement is what failed.
+                if not _is_row_data_error(block_error):
+                    await _finish(StopReason.ERROR, block_error=block_error)
+                    raise ImportRunAbortedError(block_error) from block_error
+                # The block's own values were outside their column's domain (the
+                # identity prefetch binds them before any row is written). Nothing
+                # was written, so roll the failed statement back and replay the
+                # block row by row; the helper classifies each row's planning in
+                # turn and lands the rows whose values the driver accepts.
+                await db.rollback()
+                await _replay_block_rowwise(
+                    db, context, block,
+                    book=_book, progress=_progress,
+                    error_report=error_report, finish=_finish,
+                )
+                if _budget_spent(block_index):
+                    return await _finish(StopReason.TIMEOUT)
+                continue
+            outcome, stop_reason = await _run_block_shielded(
+                db, context, entries, book=_book, progress=_progress
+            )
+
+            if stop_reason is StopReason.CANCEL:
+                # D-03: the block that was running when the cancel arrived is
+                # committed and already booked inside the shield (WR-05). Write the
+                # report of that last committed block and re-raise — the task's
+                # terminal FAILED belongs to the monitor.
+                await _finish(StopReason.CANCEL, block_error=outcome.error)
+                raise asyncio.CancelledError()
+
+            if outcome.error is None:
+                if _budget_spent(block_index):
+                    return await _finish(StopReason.TIMEOUT)
+                continue
+
+            await db.rollback()
+
+            # D-01: replay exactly this block, one top-level transaction per row.
+            # Both paths go through `write_block`, so a replayed create carries the
+            # same key and the same Key/Name/Created mirrors a block create carries.
+            await _replay_block_rowwise(
+                db, context, block,
+                book=_book, progress=_progress,
+                error_report=error_report, finish=_finish,
+            )
+
+            if _budget_spent(block_index):
+                return await _finish(StopReason.TIMEOUT)
+
+        # Invalidate the object/search Redis cache once for the whole import instead
+        # of once per row — every row already gets its own IndexOutbox entry + ARQ
+        # index job at its block's commit (that part must stay per-object), but the
+        # cache only needs purging once the whole batch is done, not thousands of
+        # times for a thousand-row CSV.
+        if successful_rows > 0:
+            await invalidate_entity_cache("object")
+            await invalidate_entity_cache("search")
+
+        # ── Step 6: Build error report ─────────────────────────────────
+        # Collect connector-level parse errors
+        for parse_error in (parse_result.errors or []):
+            error_report.append({
+                "row_number": parse_error.row_number,
+                "reason": parse_error.reason,
+            })
+
+        # Column-mapping mismatches (e.g. wrong delimiter, renamed/typo'd headers)
+        # never produce row-level errors above — fold them in explicitly so a
+        # totally-failed parse (row_count == 0) still carries a diagnostic instead
+        # of error_message=None.
+        for column_skip in (parse_result.columns_skipped or []):
+            skip_attr_id = column_skip.get("attr_id")
+            prefix = f"Column mapping skipped for attribute {skip_attr_id}: " if skip_attr_id else ""
+            error_report.append({
+                "row_number": None,
+                "reason": f"{prefix}{column_skip.get('reason')}",
+            })
+
+        # ── Step 7: Update Import status (D-13) ────────────────────────
+        if successful_rows > 0:
+            status = "completed"
+        else:
+            status = "failed"
+
+        # counts.failed counts the rows that did NOT land — never the entries that
+        # merely carry a row number: a denied attribute reports an entry with a row
+        # number while its row is written (D-11).
+        counts["failed"] = total_rows - successful_rows
+        error_message_str = serialize_report(build_report(counts, error_report))
+
+        # Always log the full, untruncated error_report. The stored report is
+        # complete too — the old 2 000-character budget and its truncation sentinel
+        # are gone — so this is the operator's live view during a long run, not the
+        # only surviving copy.
+        if error_report:
+            chunk_size = 25
+            total_chunks = (len(error_report) + chunk_size - 1) // chunk_size
+            for index in range(0, len(error_report), chunk_size):
+                task_logger.warning(
+                    "import row errors",
+                    extra={
+                        "import_id": str(import_id),
+                        "error_count": len(error_report),
+                        "chunk": f"{index // chunk_size + 1}/{total_chunks}",
+                        "errors": error_report[index:index + chunk_size],
+                    },
+                )
+
+        # The report is one JSON object in Import.error_message (D-08/D-09) and is
+        # stored complete: the old 2 000-character cap and its truncation sentinel
+        # are gone, so every failure of the run is readable afterwards.
+        import_update = ImportUpdate(
+            status=status,
+            total_objects=parse_result.row_count,
+            processed_objects=successful_rows,
+            error_message=error_message_str,
+        )
+        await update_import(db, import_id, import_update)
+
+        # Phase 247 (D-12/D-13): force the exact final successful/total pair
+        # onto the Task before the caller's own terminal Task status update —
+        # bypasses the write-threshold so the last few rows' progress is never
+        # silently dropped.
+        if task_id is not None:
+            await task_service.update_task_progress(
+                db, task_id, processed_objects=successful_rows, total_objects=parse_result.row_count, force=True
+            )
+
+        # Temp file cleanup is handled by the execute_csv_import wrapper's finally
+        # block (WR-01) — not here, so cleanup also runs on exceptions raised above.
+
+        # ── Step 9: Return result ──────────────────────────────────────
+        return {
+            "success": True,
+            "import_definition_id": str(import_definition_id),
+            "import_id": str(import_id),
+            "row_count": parse_result.row_count,
+            "processed_count": successful_rows,
+            "error_count": len(error_report),
+            "stopped": None,
+            "stop_reason": None,
+        }
+    except asyncio.CancelledError:
+        # D-03: the whole loop is covered, so a cancel that arrives *between* two
+        # blocks (in plan_block, at the lock, in the enqueue or in the progress
+        # write) still writes the report of the last committed block. Without this
+        # branch the Import row would stay `processing` without a report — the
+        # wrapper only unlinks the temp file, and the monitor finalizes only the Task.
+        # `finalized` keeps a shielded block's stop entry from being written twice.
+        if not finalized:
+            try:
+                await _finish(StopReason.CANCEL)
+            except Exception:  # noqa: BLE001 — the cancel must still propagate
+                task_logger.exception(
+                    "failed to write the stopped import report",
+                    extra={"import_id": str(import_id)},
+                )
+        raise
+

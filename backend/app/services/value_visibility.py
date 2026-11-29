@@ -43,6 +43,7 @@ from app.models import AttributeType, Object, ObjectTypeAttribute, ObjectValue
 from app.services.record_permission_service import (
     _resolve_user_role_ids,
     build_record_permission_filter,
+    resolve_object_deny_set,
     resolve_record_permission,
 )
 
@@ -147,16 +148,33 @@ async def visible_value_conditions(
     object_alias: str | None = None,
     ota_alias: str = "object_type_attributes",
     role_ids: list[uuid.UUID] | None = None,
+    object_ids: list[uuid.UUID] | None = None,
 ) -> list:
     """WHERE-clauses restricting ObjectValue rows to what this principal may see.
 
     Superuser (RLR-05) -> ``[]`` — no clause and no database query.
     ``role_ids`` may be supplied by a caller that resolved the roles once.
+
+    PERF-FIX-06: ``object_ids`` is the reachable object set of the statement
+    that consumes these clauses (the single-object values branch: exactly the
+    requested object). When it is given the object DENY set is resolved once
+    with that bound and the object-level clause carries it as an array; the
+    attribute-type clause is untouched, because an attribute type is not an
+    object and has no scope here. Without it the call stays byte-for-byte
+    today's.
     """
     if is_superuser:
         return []
 
     clauses: list = [_hidden_clause(ota_alias)]
+
+    denied_object_ids = None
+    if object_ids is not None:
+        if role_ids is None:
+            role_ids = await _resolve_user_role_ids(db, user_id)
+        denied_object_ids = await resolve_object_deny_set(
+            db, user_id, role_ids=role_ids, object_ids=object_ids
+        )
 
     object_clause = await build_record_permission_filter(
         db,
@@ -165,6 +183,7 @@ async def visible_value_conditions(
         is_superuser=False,
         alias=object_alias,
         role_ids=role_ids,
+        denied_object_ids=denied_object_ids,
     )
     if object_clause is not None:
         clauses.append(object_clause)
@@ -301,17 +320,44 @@ async def visible_object_ids_subquery(
     is_superuser: bool,
     *,
     role_ids: list[uuid.UUID] | None = None,
+    object_ids: list[uuid.UUID] | None = None,
+    object_type_ids: list[uuid.UUID] | None = None,
+    schema_id: uuid.UUID | None = None,
 ):
     """``select(objects.id)`` narrowed by the object-level predicate.
 
     For ``IN (subquery)`` consumers (export row selection, AQL anchors, the
     system-binding synthesis guard). Superusers get the unfiltered select.
+
+    PERF-FIX-06: when the caller can prove its row set is inside a scope, it
+    passes exactly that scope (``object_ids`` for a single object or a known
+    pair, ``object_type_ids`` / ``schema_id`` for a container) and the object
+    DENY set is resolved once, before the statement, and bound as an array.
+    Without any bound the call stays byte-for-byte today's: an unscoped export,
+    an AQL anchor or any wider caller is never narrowed by a guess.
     """
     stmt = select(Object.id)
     if is_superuser:
         return stmt
+    denied_object_ids = None
+    if object_ids is not None or object_type_ids is not None or schema_id is not None:
+        if role_ids is None:
+            role_ids = await _resolve_user_role_ids(db, user_id)
+        denied_object_ids = await resolve_object_deny_set(
+            db,
+            user_id,
+            role_ids=role_ids,
+            object_ids=object_ids,
+            object_type_ids=object_type_ids,
+            schema_id=schema_id,
+        )
     object_clause = await build_record_permission_filter(
-        db, user_id, "object", is_superuser=False, role_ids=role_ids
+        db,
+        user_id,
+        "object",
+        is_superuser=False,
+        role_ids=role_ids,
+        denied_object_ids=denied_object_ids,
     )
     if object_clause is not None:
         stmt = stmt.where(object_clause)

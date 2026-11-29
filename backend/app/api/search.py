@@ -168,10 +168,10 @@ async def reindex_route(
             str(new_task.id),
             # Scoped to new_task.id (fresh per call, like reindex_schema_{task.id}
             # / reindex_all_{task.id} below), not object_type_id alone — a purely
-            # entity-scoped _job_id gets silently deduped by ARQ against its own
-            # completed-job result cache (keep_result=86400) for any later
-            # reindex trigger within 24h of the first, leaving a Task stuck at
-            # PENDING forever with no indication the job never ran.
+            # entity-scoped _job_id would collapse against an earlier trigger's
+            # job while it is still queued or in progress (ARQ dedups on that
+            # hash only; keep_result = 0 leaves no result key), leaving a Task
+            # stuck at PENDING with no indication the job never ran.
             _job_id=f"reindex_{new_task.id}",
         )
     except Exception as e:

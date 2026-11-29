@@ -145,21 +145,42 @@ ORPHANED_TRANSLATION_BUDGET_REACHED = (
 
 # One statement per page: a translation commits with or after its owner, so one
 # snapshot that sees the translation also sees the owner. No OFFSET, because
-# deleted rows leave the result set.
-_DELETE_ORPHANED_TRANSLATIONS_SQL = """
+# deleted rows leave the result set. FROM and WHERE are module fragments because
+# the report-only count reuses the exact same predicate (D-15).
+_ORPHANED_TRANSLATION_FROM = """
+FROM public.translations t
+JOIN public.translation_types tt ON tt.id = t.translation_type_id
+"""
+
+_ORPHANED_TRANSLATION_WHERE = """
+WHERE tt.code = :code
+  AND NOT EXISTS (
+      SELECT 1 FROM public.{owner_table} owner_row WHERE owner_row.id = t.entity_id
+  )
+"""
+
+_DELETE_ORPHANED_TRANSLATIONS_SQL = (
+    """
 DELETE FROM public.translations
 WHERE id IN (
     SELECT t.id
-    FROM public.translations t
-    JOIN public.translation_types tt ON tt.id = t.translation_type_id
-    WHERE tt.code = :code
-      AND NOT EXISTS (
-          SELECT 1 FROM public.{owner_table} owner_row WHERE owner_row.id = t.entity_id
-      )
+"""
+    + _ORPHANED_TRANSLATION_FROM
+    + _ORPHANED_TRANSLATION_WHERE
+    + """
     LIMIT :batch_size
 )
 RETURNING id
 """
+)
+
+_COUNT_ORPHANED_TRANSLATIONS_SQL = (
+    """
+SELECT count(*)
+"""
+    + _ORPHANED_TRANSLATION_FROM
+    + _ORPHANED_TRANSLATION_WHERE
+)
 
 _SELECT_OPTION_CANDIDATES_SQL = """
 SELECT t.id, t.entity_id
@@ -183,16 +204,11 @@ WHERE id = ANY(CAST(:ids AS uuid[]))
 RETURNING id
 """
 
-# One statement finds a page of orphans. The single statement is the correctness
-# argument: `create_schema` commits a schema row and its sequence in the same
-# transaction, so one snapshot sees both or neither and a schema created while
-# the cleanup runs is never reported as an orphan. `ORDER BY` keeps the paging
-# deterministic and there is deliberately no OFFSET — dropped rows leave the
-# result set, so every page starts at the top again.
-_SELECT_ORPHANED_SEQUENCES_SQL = """
-SELECT c.relname
-FROM pg_class c
-JOIN pg_namespace n ON n.oid = c.relnamespace
+# One WHERE fragment holds the orphan predicate. The paging SELECT and the
+# per-name re-check that the sweep's repair runs inside its own drop transaction
+# are both built from it, so the listing and the drop cannot drift apart into two
+# predicates (D-15: one query path).
+_ORPHANED_SEQUENCE_WHERE = """
 WHERE n.nspname = 'public'
   AND c.relkind = 'S'
   AND c.relname ~ :pattern
@@ -200,9 +216,43 @@ WHERE n.nspname = 'public'
     SELECT 1 FROM public.schemas s
     WHERE c.relname = 'keygen_seq_' || replace(s.id::text, '-', '')
   )
+"""
+
+# One statement finds a page of orphans. The single statement is the correctness
+# argument for the DEPLOY call: `create_schema` commits a schema row and its
+# sequence in the same transaction, so one snapshot sees both or neither and a
+# schema created while the cleanup runs is never reported as an orphan. The
+# sweep's repair lists and drops in two transactions, so it re-checks the same
+# predicate for exactly the listed names inside the drop transaction instead.
+# `ORDER BY` keeps the paging deterministic and there is deliberately no OFFSET —
+# dropped rows leave the result set, so every page starts at the top again.
+_SELECT_ORPHANED_SEQUENCES_SQL = (
+    """
+SELECT c.relname
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+"""
+    + _ORPHANED_SEQUENCE_WHERE
+    + """
 ORDER BY c.relname
 LIMIT :batch_size
 """
+)
+
+# The re-check: the same orphan predicate narrowed to the names a repair intends
+# to drop, evaluated inside the repair's drop transaction.
+_SELECT_ORPHANED_SEQUENCES_BY_NAME_SQL = (
+    """
+SELECT c.relname
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+"""
+    + _ORPHANED_SEQUENCE_WHERE
+    + """
+  AND c.relname = ANY(CAST(:names AS text[]))
+ORDER BY c.relname
+"""
+)
 
 # The password is never interpolated into a client-side SQL string. `ALTER ROLE
 # ... PASSWORD` accepts no bind parameters, so both values are handed to the
@@ -670,6 +720,73 @@ async def verify_app_role(conn, *, role_name: str) -> None:
             raise AppRolePrivilegeError(APP_ROLE_PRIVILEGE_DRIFT)
 
 
+async def _list_orphaned_sequences_page(conn) -> list[str]:
+    """One page of orphaned keygen-sequence names, read-only.
+
+    Runs on the connection it is given, so the deploy step's paging SELECT and
+    the sweep's report share one statement. It builds no engine and drops
+    nothing.
+    """
+    result = await conn.execute(
+        text(_SELECT_ORPHANED_SEQUENCES_SQL),
+        {
+            "pattern": ORPHANED_SEQUENCE_NAME_PATTERN,
+            "batch_size": ORPHANED_SEQUENCE_BATCH_SIZE,
+        },
+    )
+    return [row[0] for row in result.all()]
+
+
+async def list_orphaned_keygen_sequences(engine, *, limit: int | None = None) -> list[str]:
+    """List orphaned keygen sequences on the given engine; never drop, never raise.
+
+    The engine is the CALLER's — the consistency sweep passes the runtime engine
+    of its application session (`pg_class` and `public.schemas` are readable by
+    the runtime role), so inventorying never builds the owner engine and the
+    daily worker job stays free of ``get_maintenance_database_url()`` (Phase 322
+    D-08, ``app/db/__init__.py``). The caller decides what a raised exception
+    means; this function adds no error handling of its own.
+    """
+    batch_size = ORPHANED_SEQUENCE_BATCH_SIZE if limit is None else limit
+    async with engine.connect() as conn:
+        result = await conn.execute(
+            text(_SELECT_ORPHANED_SEQUENCES_SQL),
+            {
+                "pattern": ORPHANED_SEQUENCE_NAME_PATTERN,
+                "batch_size": batch_size,
+            },
+        )
+        return [row[0] for row in result.all()]
+
+
+async def drop_keygen_sequences(conn, names: list[str]) -> list[str]:
+    """Drop the given sequences that are STILL orphans, inside the caller's txn.
+
+    Listing (inventory) and dropping (repair) are two transactions, so the
+    single-statement argument of ``_SELECT_ORPHANED_SEQUENCES_SQL`` no longer
+    covers the pair by itself: a schema created between the two would make its
+    sequence live, and dropping it blind would destroy a live keygen sequence.
+    The re-check narrows the SAME orphan predicate to exactly the listed names,
+    and only the names it returns are dropped. Returns the names actually
+    dropped (the ones that were confirmed orphaned).
+    """
+    if not names:
+        return []
+    result = await conn.execute(
+        text(_SELECT_ORPHANED_SEQUENCES_BY_NAME_SQL),
+        {
+            "pattern": ORPHANED_SEQUENCE_NAME_PATTERN,
+            "names": list(names),
+        },
+    )
+    confirmed = [row[0] for row in result.all()]
+    for name in confirmed:
+        await conn.execute(
+            text(f"DROP SEQUENCE IF EXISTS public.{_quote_identifier(name)}")
+        )
+    return confirmed
+
+
 async def _drop_orphaned_sequences_page(engine) -> list[str]:
     """Drop one page of orphaned keygen sequences and commit it.
 
@@ -678,26 +795,17 @@ async def _drop_orphaned_sequences_page(engine) -> list[str]:
     over the whole backlog would exhaust. The transaction-local ``lock_timeout``
     covers exactly this page, so a lock held elsewhere aborts it instead of
     stalling the deploy chain. Names come from the catalog and are quoted; the
-    page size is read from the module global at call time.
+    page size is read from the module global at call time. Listing and dropping
+    share this one transaction, so the per-name re-check returns exactly the
+    listed names and the deploy behaviour is unchanged.
     """
     async with engine.begin() as conn:
         await conn.execute(
             text("SELECT set_config('lock_timeout', :timeout, true)"),
             {"timeout": ORPHANED_SEQUENCE_LOCK_TIMEOUT},
         )
-        result = await conn.execute(
-            text(_SELECT_ORPHANED_SEQUENCES_SQL),
-            {
-                "pattern": ORPHANED_SEQUENCE_NAME_PATTERN,
-                "batch_size": ORPHANED_SEQUENCE_BATCH_SIZE,
-            },
-        )
-        names = [row[0] for row in result.all()]
-        for name in names:
-            await conn.execute(
-                text(f"DROP SEQUENCE IF EXISTS public.{_quote_identifier(name)}")
-            )
-    return names
+        names = await _list_orphaned_sequences_page(conn)
+        return await drop_keygen_sequences(conn, names)
 
 
 async def drop_orphaned_keygen_sequences() -> int:
@@ -890,6 +998,53 @@ async def delete_orphaned_translations() -> int:
                 logger.warning(ORPHANED_TRANSLATION_CLEANUP_FAILED)
     logger.info(ORPHANED_TRANSLATION_CLEANUP_DELETED, deleted)
     return deleted
+
+
+async def count_orphaned_translations(engine) -> dict[str, int | None]:
+    """Count orphaned translations per code on the given engine; delete nothing.
+
+    The engine is the CALLER's (the sweep passes the runtime engine): the
+    runtime role holds ``SELECT`` on every application table, so a read needs no
+    owner identity. Both statements are built from the same
+    ``_ORPHANED_TRANSLATION_FROM``/``_ORPHANED_TRANSLATION_WHERE`` fragments the
+    delete uses, so the report can never describe a different predicate than the
+    deploy step deletes.
+
+    ``select_option`` reuses the delete path's candidate/live-option pair. Any
+    doubt about that read keeps the key with ``None`` — never a silent zero, and
+    never an absent key a consumer could read as "nothing found" — and logs the
+    same fixed warning the deploy step logs. The deploy step still skips the
+    whole path on that doubt (it deletes less); a report rendering the mapping
+    must turn the ``None`` into ``unreadable`` instead of ``clean``.
+    """
+    counts: dict[str, int | None] = {}
+    async with engine.connect() as conn:
+        for code, owner_table in ORPHANED_TRANSLATION_OWNER_TABLES.items():
+            statement = _COUNT_ORPHANED_TRANSLATIONS_SQL.format(
+                owner_table=_quote_identifier(owner_table)
+            )
+            result = await conn.execute(text(statement), {"code": code})
+            counts[code] = int(result.scalar_one())
+    try:
+        counts["select_option"] = await _count_orphaned_option_translations(engine)
+    except Exception:
+        counts["select_option"] = None
+        logger.warning(ORPHANED_OPTION_TRANSLATIONS_SKIPPED)
+    return counts
+
+
+async def _count_orphaned_option_translations(engine) -> int:
+    """Orphaned ``select_option`` translations: candidates whose option is gone.
+
+    The same pair the delete consumes: a translation can only be written once
+    its option is committed, so every candidate's option is visible to the
+    later live read unless it was really removed.
+    """
+    candidates = await _read_select_option_candidates(engine)
+    live_ids = await _read_live_option_ids(engine)
+    return sum(
+        1 for _translation_id, entity_id in candidates if entity_id not in live_ids
+    )
 
 
 def ensure_scheduler_table(sync_engine) -> None:

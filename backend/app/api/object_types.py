@@ -5,7 +5,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_db
 from app.schemas.crud import (
-    ObjectTypeCreate, ObjectTypeUpdate, ObjectTypeResponse, GraphResponse
+    ObjectTypeCreate, ObjectTypeUpdate, ObjectTypeResponse, GraphResponse,
+    ContainerDeleteResponse,
 )
 from app.schemas.auth import UserResponse
 from app.services.auth_service import get_current_user, require_permission, require_record_permission
@@ -13,7 +14,11 @@ from app.services.value_visibility import assert_container_access
 from app.api.pagination import REFERENCE_DEFAULT_LIMIT, MAX_LIMIT
 from app.services.object_type_service import (
     create_object_type, list_object_types, get_object_type,
-    update_object_type, delete_object_type, ObjectTypeNameConflict,
+    update_object_type, load_deletable_object_type, ObjectTypeNameConflict,
+)
+from app.services.container_delete_service import (
+    TARGET_OBJECT_TYPE, admit_container_delete, assert_no_ancestor_type_delete,
+    assert_scope_not_under_deletion, delete_task_watchable,
 )
 from app.services.translation_service import SchemaNotMultilingual
 from app.services.value_lock_service import ValueLockConflict
@@ -154,16 +159,57 @@ async def update_object_type_route(
     return object_type
 
 
-@router.delete("/{object_type_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/{object_type_id}",
+    response_model=ContainerDeleteResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
 async def delete_object_type_route(
     object_type_id: uuid.UUID,
+    response: Response = None,
     db: AsyncSession = Depends(get_db),
     current_user: UserResponse = Depends(require_record_permission("object-types", "delete", "object_type", "object_type_id"))
 ):
+    """Admit the delete as a worker task and answer 202 (331.2-13, PERF-FIX-08).
+
+    The checks the request can answer stay synchronous and keep their codes:
+    404 when the type is missing, 403/record DENY through the dependency, 409 on
+    a value lock (``assert_types_deletable``), 409 while an ancestor type's
+    delete is active, and 409 while this type's schema or source is being
+    deleted (331.2-16). The delete itself runs in the worker, so the request no
+    longer waits on Postgres' cascade.
+    """
     try:
-        deleted = await delete_object_type(db, object_type_id, current_user.id)
+        loaded = await load_deletable_object_type(db, object_type_id)
     except ValueLockConflict as e:
         raise HTTPException(status_code=409, detail=str(e))
-    if not deleted:
+    if loaded is None:
         raise HTTPException(status_code=404, detail="Object type not found")
-    return None
+    object_type, _descendant_type_ids = loaded
+
+    await assert_no_ancestor_type_delete(db, object_type_id)
+    # 331.2-16 (WR-06): a delete of this type's schema or source removes the
+    # type with it. The type's own active delete is excluded — a repeated
+    # DELETE of this very type stays idempotent (202, same task id).
+    await assert_scope_not_under_deletion(
+        db,
+        object_type_id=object_type_id,
+        exclude_target=(TARGET_OBJECT_TYPE, object_type_id),
+    )
+
+    task = await admit_container_delete(
+        db,
+        entity_type=TARGET_OBJECT_TYPE,
+        entity_id=object_type_id,
+        display_name=object_type.name,
+        actor_id=current_user.id,
+    )
+    response.headers["Location"] = f"/api/v1/tasks/{task.id}"
+    return ContainerDeleteResponse(
+        task_id=task.id,
+        watchable=delete_task_watchable(
+            task,
+            actor_id=current_user.id,
+            is_superuser=current_user.is_superuser,
+        ),
+    )

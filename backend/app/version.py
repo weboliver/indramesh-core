@@ -20,4 +20,4 @@ distinct from ``app.plugin_system.versioning.CORE_API_VERSION``, which is the
 plugin API contract version and is never changed by a release.
 """
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"

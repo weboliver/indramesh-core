@@ -194,99 +194,36 @@ export default function EditObjectModal({ object, attributes: typeAttributes, la
       cachedSourceId = res.data.source_id
       return cachedSourceId
     }
+    // One write request carries every value this save creates or updates: the
+    // object route upserts the `values` array in the same transaction as the
+    // object fields, so a partial save can no longer half-write. What stays a
+    // separate request is what the contract deliberately leaves out — a
+    // deletion (cleared value, deselected option) is still DELETE
+    // /object-values/{id}, and a reference attribute keeps its object-refs
+    // calls (the values contract covers values, not refs).
+    const valueWrites = []
+    const valueDeletes = []
     try {
-      if (isCreate) {
-        const res = await api.post('/objects/', {
-          schema_id: schemaId,
-          object_type_id: object.object_type_id,
-           name: derivedName || t('browse.objects.new_object', 'New Object'),
-        })
-        objId = res.data.id
-      } else {
-        const objectPayload = {}
-        if (!nameFieldLocked && derivedName && derivedName !== object?.name) objectPayload.name = derivedName
-        if (Object.keys(objectPayload).length > 0) {
-          await api.patch(`/objects/${objId}`, objectPayload)
-        }
-      }
-
-      // 290 D-05/D-08: locked attributes never reach a write payload — only the
-      // unlocked subset is processed, so mixed-locked types stay saveable.
+      // Build the payload BEFORE the object request so a validation error
+      // aborts with nothing written at all.
       for (const attr of unlockedEditableAttributes) {
+        if (isReferenceAttr(attr)) continue
         const val = formValues[attr.id]
-
-        if (isReferenceAttr(attr)) {
-          const existingRefs = refs.filter((r) => r.from_attribute_name === attr.name)
-          const mc = attr.maximum_cardinality ?? -1
-          const isMultiRef = mc < 0 || mc > 1
-
-          if (isMultiRef) {
-            const newIds = new Set((Array.isArray(val) ? val : []).filter(Boolean))
-            const existingIds = new Set(existingRefs.map((r) => r.to_object_id))
-            for (const er of existingRefs) {
-              if (!newIds.has(er.to_object_id)) {
-                await api.delete(`/object-refs/${er.id}`).catch(() => {})
-              }
-            }
-            for (const newId of newIds) {
-              if (!existingIds.has(newId)) {
-                await api.post('/object-refs/', {
-                  from_object_id: objId,
-                  to_object_id: newId,
-                  object_type_id: object.object_type_id,
-                  source_id: await resolveSourceId(),
-                  from_attribute_name: attr.name,
-                })
-              }
-            }
-          } else {
-            const currentVal = existingRefs[0]?.to_object_id ?? null
-            if (val === currentVal) continue
-            if (val) {
-              if (existingRefs.length > 0) {
-                await api.patch(`/object-refs/${existingRefs[0].id}`, { to_object_id: val })
-                for (const dup of existingRefs.slice(1)) {
-                  await api.delete(`/object-refs/${dup.id}`).catch(() => {})
-                }
-              } else {
-                await api.post('/object-refs/', {
-                  from_object_id: objId,
-                  to_object_id: val,
-                  object_type_id: object.object_type_id,
-                  source_id: await resolveSourceId(),
-                  from_attribute_name: attr.name,
-                })
-              }
-            } else {
-              for (const r of existingRefs) {
-                await api.delete(`/object-refs/${r.id}`).catch(() => {})
-              }
-            }
-          }
-          continue
-        }
-
         const type = typeMap[attr.attribute_type_id] || attr.type || 'text'
 
-        // Multi-value: save each selected option as a separate object-value
+        // Multi-value: every newly selected option becomes one `values` entry,
+        // every deselected one a DELETE (the array never deletes by itself).
         if (type === 'select' && (attr.maximum_cardinality < 0 || attr.maximum_cardinality > 1) && Array.isArray(val)) {
           const existingVals = values.filter((v) => v.object_type_attribute_id === attr.id)
           const valSet = new Set(val.filter(Boolean).map(String))
+          const storedSet = new Set(existingVals.map((ev) => ev.value_simple))
 
           for (const ev of existingVals) {
-            const evSimple = ev.value_simple
-            if (!valSet.has(evSimple)) {
-              await api.delete(`/object-values/${ev.id}`).catch(() => {})
-            }
+            if (!valSet.has(ev.value_simple)) valueDeletes.push(ev.id)
           }
           for (const vStr of valSet) {
-            const exists = existingVals.find((ev) => ev.value_simple === vStr)
-            if (!exists) {
-              await api.post('/object-values/', {
-                object_id: objId,
-                object_type_attribute_id: attr.id,
-                value_simple: vStr,
-              })
+            if (!storedSet.has(vStr)) {
+              valueWrites.push({ object_type_attribute_id: attr.id, value_simple: vStr })
             }
           }
           continue
@@ -316,31 +253,93 @@ export default function EditObjectModal({ object, attributes: typeAttributes, la
         const initialVal = existing ? extractTypedValue(existing, type) : null
         if (valuesEqual(val, initialVal)) continue
 
-        if (existing) {
-          if (val === null || val === undefined || val === '') {
-            await api.delete(`/object-values/${existing.id}`).catch(() => {})
-          } else {
-            const payload = buildValuePayload(typeMap[attr.attribute_type_id] || attr.type || 'text', val)
-            await api.patch(`/object-values/${existing.id}`, payload)
-          }
-        } else if (val !== null && val !== undefined && val !== '') {
-          try {
-            const res = await api.get('/object-values/', { params: { object_id: objId } })
-            const all = Array.isArray(res.data) ? res.data : []
-            const match = all.find((v) => v.object_type_attribute_id === attr.id)
-            if (match) {
-              await api.patch(`/object-values/${match.id}`, buildValuePayload(typeMap[attr.attribute_type_id] || attr.type || 'text', val))
-              for (const dup of all.filter((v) => v.object_type_attribute_id === attr.id).slice(1)) {
-                await api.delete(`/object-values/${dup.id}`).catch(() => {})
-              }
-              continue
-            }
-          } catch {}
-          await api.post('/object-values/', {
-            object_id: objId,
+        if (val === null || val === undefined || val === '') {
+          if (existing) valueDeletes.push(existing.id)
+        } else {
+          valueWrites.push({
             object_type_attribute_id: attr.id,
-            ...buildValuePayload(typeMap[attr.attribute_type_id] || attr.type || 'text', val),
+            // The modal edits the row it loaded — naming it keeps an edit an
+            // edit, even on an attribute whose cardinality allows many rows.
+            ...(existing ? { value_id: existing.id } : {}),
+            ...buildValuePayload(type, val),
           })
+        }
+      }
+
+      if (isCreate) {
+        const res = await api.post('/objects/', {
+          schema_id: schemaId,
+          object_type_id: object.object_type_id,
+           name: derivedName || t('browse.objects.new_object', 'New Object'),
+          ...(valueWrites.length > 0 ? { values: valueWrites } : {}),
+        })
+        objId = res.data.id
+      } else {
+        const objectPayload = {}
+        if (!nameFieldLocked && derivedName && derivedName !== object?.name) objectPayload.name = derivedName
+        if (Object.keys(objectPayload).length > 0 || valueWrites.length > 0) {
+          await api.patch(`/objects/${objId}`, {
+            ...objectPayload,
+            ...(valueWrites.length > 0 ? { values: valueWrites } : {}),
+          })
+        }
+      }
+
+      for (const valueId of valueDeletes) {
+        await api.delete(`/object-values/${valueId}`).catch(() => {})
+      }
+
+      // 290 D-05/D-08: locked attributes never reach a write payload — only the
+      // unlocked subset is processed, so mixed-locked types stay saveable.
+      for (const attr of unlockedEditableAttributes) {
+        if (!isReferenceAttr(attr)) continue
+        const val = formValues[attr.id]
+        const existingRefs = refs.filter((r) => r.from_attribute_name === attr.name)
+        const mc = attr.maximum_cardinality ?? -1
+        const isMultiRef = mc < 0 || mc > 1
+
+        if (isMultiRef) {
+          const newIds = new Set((Array.isArray(val) ? val : []).filter(Boolean))
+          const existingIds = new Set(existingRefs.map((r) => r.to_object_id))
+          for (const er of existingRefs) {
+            if (!newIds.has(er.to_object_id)) {
+              await api.delete(`/object-refs/${er.id}`).catch(() => {})
+            }
+          }
+          for (const newId of newIds) {
+            if (!existingIds.has(newId)) {
+              await api.post('/object-refs/', {
+                from_object_id: objId,
+                to_object_id: newId,
+                object_type_id: object.object_type_id,
+                source_id: await resolveSourceId(),
+                from_attribute_name: attr.name,
+              })
+            }
+          }
+        } else {
+          const currentVal = existingRefs[0]?.to_object_id ?? null
+          if (val === currentVal) continue
+          if (val) {
+            if (existingRefs.length > 0) {
+              await api.patch(`/object-refs/${existingRefs[0].id}`, { to_object_id: val })
+              for (const dup of existingRefs.slice(1)) {
+                await api.delete(`/object-refs/${dup.id}`).catch(() => {})
+              }
+            } else {
+              await api.post('/object-refs/', {
+                from_object_id: objId,
+                to_object_id: val,
+                object_type_id: object.object_type_id,
+                source_id: await resolveSourceId(),
+                from_attribute_name: attr.name,
+              })
+            }
+          } else {
+            for (const r of existingRefs) {
+              await api.delete(`/object-refs/${r.id}`).catch(() => {})
+            }
+          }
         }
       }
 

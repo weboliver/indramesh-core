@@ -767,7 +767,7 @@
   {
     "key": "aql.order_by_description",
     "namespace": "aql",
-    "default_text": "Sort results with ORDER BY, followed by name, created, or updated, and an optional ASC or DESC direction (default ASC)."
+    "default_text": "Sort results with ORDER BY, followed by an attribute name (quote names that contain spaces) or one of name, created, or updated, and an optional ASC or DESC direction per field. Separate several fields with commas; the first field wins. Relative dates such as startOfDay() or now(-7d) use the instance time zone (UTC by default) and start the week on ISO Monday."
   },
   {
     "key": "aql.reference_traversal",
@@ -2223,6 +2223,11 @@
     "key": "common.delete",
     "namespace": "common",
     "default_text": "Delete"
+  },
+  {
+    "key": "common.delete_already_running",
+    "namespace": "common",
+    "default_text": "A delete of this container is already running — the list refreshes when it finishes."
   },
   {
     "key": "common.delete_confirm",
@@ -4602,7 +4607,7 @@
   {
     "key": "settings.schema.confirm_delete_object_type",
     "namespace": "settings",
-    "default_text": "Delete object type?"
+    "default_text": "Delete object type \"{{name}}\"? Objects to remove: {{count}}."
   },
   {
     "key": "settings.schema.confirm_delete_reference",
@@ -4812,7 +4817,7 @@
   {
     "key": "settings.schemas.confirm_delete",
     "namespace": "settings",
-    "default_text": "Delete schema?"
+    "default_text": "Delete schema \"{{name}}\"? Objects to remove: {{count}}."
   },
   {
     "key": "settings.schemas.creation_failed",
@@ -5027,7 +5032,7 @@
   {
     "key": "settings.sources.confirm_delete",
     "namespace": "settings",
-    "default_text": "Delete this source? This action cannot be undone."
+    "default_text": "Delete source \"{{name}}\"? Objects to remove: {{count}}. This action cannot be undone."
   },
   {
     "key": "settings.sources.create_title",
@@ -5138,6 +5143,51 @@
     "key": "settings.system.default_timezone",
     "namespace": "settings",
     "default_text": "Default Timezone"
+  },
+  {
+    "key": "settings.system.import_job.help",
+    "namespace": "settings",
+    "default_text": "Whole seconds between 60 and 86400 (24 hours). The default is 1800 seconds. The limit applies only to CSV import jobs and is read when a job starts, so a change needs no restart."
+  },
+  {
+    "key": "settings.system.import_job.label",
+    "namespace": "settings",
+    "default_text": "Maximum runtime of a CSV import job"
+  },
+  {
+    "key": "settings.system.import_job.load_retry",
+    "namespace": "settings",
+    "default_text": "Reload setting"
+  },
+  {
+    "key": "settings.system.import_job.save",
+    "namespace": "settings",
+    "default_text": "Save runtime"
+  },
+  {
+    "key": "settings.system.import_job.save_retry",
+    "namespace": "settings",
+    "default_text": "Save runtime again"
+  },
+  {
+    "key": "settings.system.import_job.saved",
+    "namespace": "settings",
+    "default_text": "Saved"
+  },
+  {
+    "key": "settings.system.import_job.saving",
+    "namespace": "settings",
+    "default_text": "Saving runtime..."
+  },
+  {
+    "key": "settings.system.import_job.unit",
+    "namespace": "settings",
+    "default_text": "seconds"
+  },
+  {
+    "key": "settings.system.import_job.validation",
+    "namespace": "settings",
+    "default_text": "Enter a whole number of seconds between 60 and 86400."
   },
   {
     "key": "settings.system.object_file.load_retry",
@@ -7402,5 +7452,29 @@
   {"key": "nav.mobile_menu", "namespace": "nav", "default_text": "Navigation menu"},
   {"key": "settings.schemas.view", "namespace": "settings", "default_text": "View"},
   {"key": "sidebar.expand_type", "namespace": "sidebar", "default_text": "Expand {{name}}"},
-  {"key": "sidebar.collapse_type", "namespace": "sidebar", "default_text": "Collapse {{name}}"}
+  {"key": "sidebar.collapse_type", "namespace": "sidebar", "default_text": "Collapse {{name}}"},
+  {"key": "settings.import.report.counts.created", "namespace": "settings", "default_text": "Created"},
+  {"key": "settings.import.report.counts.updated", "namespace": "settings", "default_text": "Updated"},
+  {"key": "settings.import.report.counts.unchanged", "namespace": "settings", "default_text": "Unchanged"},
+  {"key": "settings.import.report.counts.failed", "namespace": "settings", "default_text": "Failed"},
+  {"key": "settings.import.report.errors.title", "namespace": "settings", "default_text": "Errors"},
+  {"key": "settings.import.report.errors.more", "namespace": "settings", "default_text": "{{count}} more"},
+  {"key": "settings.import.report.errors.copy", "namespace": "settings", "default_text": "Copy"},
+  {"key": "settings.import.report.errors.copied", "namespace": "settings", "default_text": "Copied"},
+  {"key": "settings.import.report.errors.download", "namespace": "settings", "default_text": "Download"},
+  {"key": "settings.import.report.errors.empty", "namespace": "settings", "default_text": "No errors recorded for this run."},
+  {"key": "settings.import.report.errors.show", "namespace": "settings", "default_text": "Show errors"},
+  {"key": "settings.import.report.errors.hide", "namespace": "settings", "default_text": "Hide errors"},
+  {"key": "settings.import.report.legacy.raw", "namespace": "settings", "default_text": "This run reported its errors in an older format."},
+  {"key": "settings.import.report.open", "namespace": "settings", "default_text": "Show report"},
+  {"key": "common.deleting", "namespace": "common", "default_text": "Deleting…"},
+  {"key": "common.delete_started", "namespace": "common", "default_text": "Deletion started — the task runs in the background."},
+  {"key": "common.view_task", "namespace": "common", "default_text": "View task"},
+  {"key": "common.confirm_delete_named", "namespace": "common", "default_text": "Delete \"{{name}}\"? This cannot be undone."},
+  {"key": "toasts.object_types.deleted", "namespace": "toasts", "default_text": "Object type \"{{name}}\" deleted."},
+  {"key": "toasts.object_types.delete_failed", "namespace": "toasts", "default_text": "Failed to delete object type."},
+  {"key": "toasts.sources.deleted", "namespace": "toasts", "default_text": "Source \"{{name}}\" deleted."},
+  {"key": "toasts.sources.delete_failed", "namespace": "toasts", "default_text": "Failed to delete source."},
+  {"key": "tasks.type.delete", "namespace": "tasks", "default_text": "DELETE"},
+  {"key": "settings.schema.overview.deleting_description", "namespace": "settings", "default_text": "The delete task is running; this schema disappears when it ends."}
 ]

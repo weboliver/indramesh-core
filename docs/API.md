@@ -177,8 +177,8 @@ server-side proxy can start rendering it again without a data migration.
 | `GET` | `/roles/{role_id}` | `roles:read` | Fetch one role. |
 | `PATCH` | `/roles/{role_id}` | `roles:update` | Partial update. |
 | `DELETE` | `/roles/{role_id}` | `roles:delete` | `403` if the role is a system role (`Role.is_system == true`) — system roles cannot be deleted. |
-| `POST` | `/roles/{role_id}/permissions` | `roles:manage` | Body: `RolePermissionAssign` (`permission_id`, `is_deny`). Assigns (or denies) a permission on the role. |
-| `DELETE` | `/roles/{role_id}/permissions/{permission_id}` | `roles:manage` | Removes a role-permission assignment. `404` if not found. |
+| `POST` | `/roles/{role_id}/permissions` | `roles:manage` | Body: `RolePermissionAssign` (`permission_id`, `is_deny`). Assigns (or denies) a permission on the role. A non-superuser may grant only a permission they hold themselves (`403` otherwise); writing a deny is not restricted. |
+| `DELETE` | `/roles/{role_id}/permissions/{permission_id}` | `roles:manage` | Removes a role-permission assignment. `404` if not found. Removing a deny entry counts as a grant: a non-superuser needs to hold that permission (`403` otherwise). |
 | `GET` | `/roles/{role_id}/groups` | `roles:read` | List groups assigned to the role. |
 
 ### Groups — `/groups` (`app/api/groups.py`)
@@ -199,7 +199,7 @@ union of their own direct roles plus every role granted through group membership
 | `POST` | `/groups/{group_id}/members/{user_id}` | `groups:manage` | Add a user to the group. `409` on duplicate membership. |
 | `DELETE` | `/groups/{group_id}/members/{user_id}` | `groups:manage` | Remove a user from the group. Self-lockout guard: a non-superuser removing their own membership gets `403` if it would leave them with zero effective roles. |
 | `GET` | `/groups/{group_id}/roles` | `roles:read` | List the roles assigned to a group (`List[RoleListResponse]`). `skip`/`limit` pagination. |
-| `POST` | `/groups/{group_id}/roles/{role_id}` | `roles:manage` | Assign a role to a group (`groups_roles`). `409` on duplicate assignment. Invalidates every member's cached permission set. |
+| `POST` | `/groups/{group_id}/roles/{role_id}` | `roles:manage` | Assign a role to a group (`groups_roles`). `409` on duplicate assignment. A non-superuser may attach only a role whose granted permissions they hold themselves (`403` otherwise). Invalidates every member's cached permission set. |
 | `DELETE` | `/groups/{group_id}/roles/{role_id}` | `roles:manage` | Remove a role from a group. Invalidates every member's cached permission set. Self-lockout guard: simulates losing just this one role (not the group's entire contribution) — a non-superuser member gets `403` only if this specific role removal would leave them with zero effective roles. |
 
 Note the asymmetric gating: membership changes (`POST`/`DELETE /groups/{id}/members/{user_id}`) require
@@ -221,7 +221,7 @@ Per-record RBAC overrides on top of the type-level `Permission` catalog above, c
 |---|---|---|
 | `POST` | `/record-permissions/` | Body: `RecordPermissionCreate` (`role_id`, `record_entity_type`, `record_id`, `action`, `is_deny`). Creates a single record-level grant/deny entry. One entry per request — no bulk creation. |
 | `GET` | `/record-permissions/` | List entries, filterable by `role_id` and/or by `record_entity_type` + `record_id` (must be supplied together — `422` if only one is set). `skip`/`limit` pagination, `X-Total-Count` header. |
-| `DELETE` | `/record-permissions/{permission_id}` | Delete by primary key. `404` if not found. |
+| `DELETE` | `/record-permissions/{permission_id}` | Delete by primary key. `404` if not found. A non-superuser cannot delete a deny entry bound to one of their own roles (`403`). |
 | `GET` | `/record-permissions/effective?record_entity_type=...&record_id=...` | Returns the resolved (inheritance-aware) effective permissions for one record across **all** roles (not scoped to the caller's own roles), distinguishing direct vs. inherited grants. `record_entity_type` must be one of `source`, `schema`, `object_type`, `attribute_type`, `object`. `400` on an unrecognized entity type. |
 
 ## Principal Resource Families
@@ -256,7 +256,7 @@ Specialized validation, permissions and side effects still differ by resource:
 | `GET` | `/{resource}/` | `200` | List, paginated. Returns `List[XxxResponse]`, total count in `X-Total-Count` response header. |
 | `GET` | `/{resource}/{id}` | `200` / `404` | Fetch one by UUID. |
 | `PATCH` | `/{resource}/{id}` | `200` / `404` | Partial update. Body is the resource's `XxxUpdate` schema (all fields optional). |
-| `DELETE` | `/{resource}/{id}` | `204` / `404` | Delete. Cascades along the hierarchy per the `ON DELETE CASCADE` rules in [Architecture — Asset Data Model](ARCHITECTURE.md#asset-data-model). |
+| `DELETE` | `/{resource}/{id}` | `204` / `404` | Delete. Cascades along the hierarchy per the `ON DELETE CASCADE` rules in [Architecture — Asset Data Model](ARCHITECTURE.md#asset-data-model). **Exception — the three container deletes** (`/object-types/{id}`, `/schemas/{id}`, `/sources/{id}`) answer `202 Accepted` with `{"task_id": …}` and a `Location: /api/v1/tasks/{id}` header instead: the delete runs as a `DELETE` task in the worker, so a large container delete no longer ends in a gateway timeout. `404`/`403`/`409` keep their meaning; see [Container Deletes](#container-deletes). |
 
 **Common list-endpoint query parameters** (present on every `GET /{resource}/`, unless noted):
 - `skip` (int, default `0`, `>= 0`) — pagination offset.
@@ -285,7 +285,7 @@ Specialized validation, permissions and side effects still differ by resource:
 | Export | `/exports` | `app/api/exports.py` | — | `require_permission("exports", <action>)`; `POST` also creates a `Task` and enqueues `process_export` |
 | ImportStatus | `/import-statuses` | `app/api/import_statuses.py` | — | `require_permission("imports", <action>)` |
 | ExportStatus | `/export-statuses` | `app/api/export_statuses.py` | — | `require_permission("exports", <action>)`; the list and by-id routes additionally stay inside the caller's own exports (`visible_export_ids_select`), and a superuser is unrestricted |
-| Task | `/tasks` | `app/api/tasks.py` | `task_type`, `current_status`, `schedule_id_null`, `is_permanent` | `require_permission("tasks", <action>)`; plus `/types`, `/retry` and `/cancel` (below) |
+| Task | `/tasks` | `app/api/tasks.py` | `task_type`, `current_status`, `schedule_id_null`, `is_permanent`, `target_entity_type`, `target_entity_id` | `require_permission("tasks", <action>)`; plus `/types`, `/retry` and `/cancel` (below) |
 | Target | `/targets` | `app/api/targets.py` | — | `require_permission("targets", <action>)` |
 | ServiceAccount | `/service-accounts` | `app/api/service_accounts.py` | `source_id` | `require_permission("service-accounts", <action>)` |
 | Icon | `/icons` | `app/api/icons.py` | — | `require_permission("icons", <action>)` |
@@ -322,8 +322,18 @@ standard `object_type_id`/`skip`/`limit`, implemented in `app/api/objects.py` +
 `app/services/filter_utils.py`:
 
 - `q` (string) — case-insensitive substring match on `Object.name`.
-- `sort_by` / `sort_order` — `sort_by` currently only accepts `name`; `sort_order` accepts `asc`
-  or `desc`. Any other value returns `422`.
+- `sort_by` / `sort_order` — both are repeatable and paired positionally: the first `sort_by` takes
+  the first `sort_order`, the second takes the second, and so on. `sort_by` accepts `name`,
+  `created`, `updated`, `attr:<uuid>` and `attr:<name>`; a key without a direction sorts `asc`.
+  More directions than keys, the same key twice, and more than five keys each return `422`.
+  `sort_order` without any `sort_by` still applies to the default `name` field (unchanged behaviour
+  from 1.0.1). `attr:<name>` is resolved with the AQL scope rules; a name that matches more than one
+  attribute in the request scope is a `422`. An unknown attribute, a type the caller may not read
+  (read DENY), an `is_hidden` attribute and a JSON attribute all answer with the **same** `422` for
+  the **same** token — the message quotes the raw token the caller sent, never a resolved name.
+  Empty values sort last in both directions and `Object.id` ascending is the final tie-breaker.
+  With `?lang=`, text attributes sort by their translated value; the `name` key and the attribute
+  named `Name` stay in the base language.
 - `filter_tree` (JSON string, URL-encoded) — a recursive AND/OR filter tree:
   ```json
   {
@@ -346,6 +356,122 @@ standard `object_type_id`/`skip`/`limit`, implemented in `app/api/objects.py` +
 `GET /objects/counts` — batch object-count lookup: `object_type_ids` (repeated query param,
 required) returns `{"<object_type_id>": <count>, ...}` in one call, avoiding N separate
 `limit=1` list requests.
+
+## Object Groups — Counts and Value Buckets
+
+`GET /objects/groups` (`app/api/objects.py` → `app/services/object_group_service.py`) answers the
+total of a filtered object set and, when a group key is given, the value → count buckets of that
+set. It takes the **same** filter inputs as `GET /objects/` and composes the same `WHERE` — the
+scope clauses are one shared definition, so a group's `total` always equals the list's
+`X-Total-Count` for the same inputs.
+
+| Parameter | Meaning |
+|---|---|
+| `group_by` | `name`, `created`, `updated`, `attr:<attribute id>` or `attr:<attribute name>`. Omit it for the total only — there is no separate count route. |
+| `date_unit` | `day`, `week` or `month`; required for a date key (`created`, `updated`, a DATE/DATETIME attribute) and forbidden for every other key. `year` and `quarter` are rejected. |
+| `bucket_cap` | Maximum number of buckets returned, `1`–`100` (default `100`). A value outside the bound is a `422`. |
+| `metrics` | Repeatable: any of `sum`, `min`, `max`, `avg`. No duplicates; requires `metric_attribute_id`. |
+| `metric_attribute_id` | One visible INTEGER or DOUBLE attribute, as the attribute **id** (UUID) — a name answers FastAPI's `uuid_parsing` 422, not the service's `unknown attribute` body. Required when `metrics` is present and vice versa. |
+| `object_type_id`, `schema_id`, `q`, `filter_tree`, `attr_filters`, `lang` | Exactly the list's inputs, including the filter-tree/`attr_filters` precedence, the `attr:<name>` scoping rules and the `?lang=` translation gate. |
+
+Response:
+
+```json
+{
+  "total": 341,
+  "group_by": "attr:<uuid>",
+  "date_unit": null,
+  "buckets": [{"value": "<option id>", "label": "Rot", "count": 128, "metrics": []}],
+  "truncated": false,
+  "bucket_count_total": 4
+}
+```
+
+`total` counts each Object **once**; `bucket_count_total` is the number of distinct groups before
+the cap, and `truncated` is true exactly when the cap cut groups away — a client can render
+"showing 100 of 341" from the two numbers. The cut is hard: there is no synthetic `other` bucket,
+so bucket counts stay honest.
+
+**Bucket identity per data type** (`value` is the stable key, `label` the server-resolved text):
+
+| Data type | `value` | `label` |
+|---|---|---|
+| TEXT, TEXTAREA, URL, EMAIL, VERSION, JIRA, CONFLUENCE | the stored text (with `?lang=`, the translated text) | the same text |
+| INTEGER, DOUBLE | the number | `null` (the client renders it) |
+| BOOLEAN | `true` / `false` | `null` |
+| SELECT | the option id | the option label (translated with `?lang=`); a stored id no longer in the structure keeps its raw string |
+| STATUS | the status id | the status name |
+| REFERENCE | the target Object id | the **target** Object's name |
+| USER | the user id | the display name (`first_name last_name`, else the username) |
+| GROUP | the group id, or a legacy plain name | the group name, else the stored plain name |
+
+**Date histograms.** A DATE or DATETIME attribute, `created` or `updated` with `date_unit` buckets
+by period in `system_settings.default_timezone` (falling back to `UTC` when the setting is missing
+or not a valid IANA zone). The bucket `value` and `label` are the period start as `YYYY-MM-DD`:
+`day` is the local calendar day, `week` starts on the ISO Monday, `month` is the local month's
+first day. Conversion happens in SQL (`AT TIME ZONE 'UTC' AT TIME ZONE '<zone>'`), so a value
+stored as `2024-03-07T23:30:00` UTC lands in the `2024-03-08` bucket under `Europe/Berlin`. The
+histogram is sparse: only periods with at least one Object appear, and an Object without a date
+appears in the `null` bucket. The resolved zone is part of the cache key, so two deployments with
+different `default_timezone` never share an answer. `year`, `quarter`, a missing `date_unit` on a
+date key and a `date_unit` on a non-date key are all `422` before any SQL runs.
+
+**Numeric metrics.** `metrics=sum&metrics=avg&metric_attribute_id=<attr>` adds a `metrics` array
+to every bucket and, without `group_by`, one total row in the response's own `metrics` array.
+Each entry is `{"name": "sum", "value": <number|null>, "value_count": <int>}`:
+
+- `sum` is an integer for an INTEGER attribute (exact past 2^31) and a float for DOUBLE; `min` and
+  `max` keep the attribute type; `avg` is a float computed as `sum / value_count`.
+- `value_count` is the number of **non-NULL** values; NULL metric values are ignored while the
+  Object still counts in its bucket.
+- An Object with several group values contributes its metric value to each of its buckets, exactly
+  like its count, so bucket metrics overlap. The total row without `group_by` is the
+  non-overlapping answer over the same scope.
+- An all-NULL metric answers `{"value": null, "value_count": 0}`. An empty set answers no metric
+  row at all.
+- Values are coerced to native int/float before the payload is cached, so a cache hit returns the
+  same JSON types as a cache miss — never a string. There is no server-side rounding.
+- A JSON metric attribute answers the byte-equal
+  `{"detail": "metric_attribute_id: unknown attribute '<token>'"}` body (JSON is not aggregatable);
+  every other visible non-numeric type answers the distinct not-numeric message.
+
+**Ordering and the cut.** Buckets are ordered by `count` descending, then `label` ascending
+(`NULLS LAST`), then `value` ascending (`NULLS LAST`) — all in SQL, so a capped answer is
+reproducible run to run. Consequence for SELECT buckets: the tie order follows the option
+**labels** the response carries (and the translated labels with `?lang=`), not the raw option ids,
+so a client must not assume alphabetical order of `value`. Exactly 100 groups is under the cap;
+the 101st group is cut.
+
+**Multi-value attributes.** An Object with several values counts once in each of its buckets while
+`total` counts it once, so the bucket counts may sum to more than `total`. That overlap is the
+documented semantic, not a rounding error.
+
+**No value.** An Object without a value for the group attribute appears in the bucket
+`{"value": null, "label": null, "count": N}`, so the distribution is complete.
+
+**Denied records and denied reference targets.** The record-permission predicate filters `total`
+and every bucket exactly as it filters the list. A REFERENCE value whose target the caller may not
+read counts as absent: it yields no bucket row, contributes the target neither as `value` nor as
+`label`, and an Object with only such values lands in the `null` bucket.
+
+**One 422 for every unresolvable key.** An unknown attribute name, a read-DENY'd attribute, an
+`is_hidden` attribute, a JSON attribute and an ambiguous name all answer the **same** body built
+from the raw caller token: `{"detail": "group_by: unknown attribute '<token>'"}` — the sort's
+message template with the parameter that carried the token as prefix. The sort's own
+`sort_by: unknown attribute '<token>'` text is unchanged. A group request is therefore never an
+oracle for "does this attribute exist".
+
+**Caching.** The whole answer is cached under `cache:object_group:list:<hash>` with tag
+`tag:object` and the list's `60 s` TTL (`CACHE_TTL_LIST`; the D-07 wording's "30 s" is a deviation
+recorded in the service — the list path itself uses 60 s, and groups expire with the list they
+describe). The key carries the canonical group key, every aggregation parameter (including the
+ordered metric list and the resolved `default_timezone`), the AQL PK-set identity and the
+principal signature (user id plus the resolved role digest), so two callers never share a
+DENY-scoped answer. Any Object write invalidates it through the existing object tag.
+
+**Known gap.** The REST group route arms no `statement_timeout` — only the GraphQL path does
+(`5000 ms`). The `bucket_cap` (`1..100`, enforced by the Query bound and again in the service) and
+the grouped statement's `LIMIT` are the REST bound.
 
 ## Object Values — Distinct Values
 
@@ -406,6 +532,82 @@ Retry and cancel require `tasks:create`. Cancel returns `TaskResponse`, while re
 against the task declaration: missing permission gives `403`, invalid type/parameters `422`,
 and unavailable runtime or admission rejection `409`. Creating a plugin task also enqueues it;
 enqueue failure is not silently swallowed.
+
+## Container Deletes
+
+`DELETE /object-types/{id}`, `DELETE /schemas/{id}` and `DELETE /sources/{id}` admit the delete
+as a task and answer `202 Accepted` within the request:
+
+```json
+{ "task_id": "<uuid>", "tasktype": "DELETE", "message": "Delete admitted", "watchable": true }
+```
+
+The response also carries `Location: /api/v1/tasks/<task_id>`. `watchable` says whether this
+caller may read the returned task: a delete task is visible to its creator and to superusers
+only, so a second `DELETE` of the same container by anybody else answers `202` with the running
+task's id and `watchable: false`. A client that receives `false` must not follow the task — its
+`GET /tasks/{id}` answers `404` — and should refresh the container list instead; the delete still
+runs and removes the container. The task runs in the worker in one
+transaction — either the container and everything below it is gone, or nothing is — and the
+post-commit side effects (blob removal, search-index removal, cache invalidation) run after that
+commit. A container delete is measured in minutes at scale (211.7 s at 100k Objects, 2 067.2 s at
+1M in the 1.0.2 measurements); the request no longer waits for it, so the gateway's 60 s
+`proxy_read_timeout` on `/api/` no longer applies.
+
+Everything the request can decide stays synchronous and keeps its status code:
+
+| Status | When |
+|---|---|
+| `404` | The container does not exist or is not visible to the caller. |
+| `403` | The caller lacks the resource's `delete` permission, or a record-level DENY applies. |
+| `409` | The container (or a descendant ObjectType) is value-locked (`externally_readonly`), or an ancestor container's delete is active — or, for `DELETE /sources/{id}`, a schema or ObjectType of that source is being deleted. |
+| `202` | Admitted. A second `DELETE` while the delete is `PENDING` or `RUNNING` answers `202` with the **same** task id — also under two concurrent requests (a partial unique index decides). A `RUNNING` delete task whose worker is gone (no heartbeat for 120 s) is failed first, and the answer carries a **new** task id. |
+
+The `DELETE` task type is Core, **not schedulable**, and hidden from the generic Create Task
+dialog (`catalog_visible=false`). It has exactly one producer: the three routes above. `POST
+/tasks/` with `tasktype: "DELETE"` answers `422`, `PATCH /tasks/{id}` refuses a change to or from
+the type (`422`) and refuses any `current_status` write on a delete task (`422`; its status is
+written by its worker), and `POST /tasks/{id}/retry` refuses it (`409` — start the delete again). A
+delete task is visible to, and cancellable by, its creator and superusers only, because it names a
+container other task readers may be DENY'd from. Cancelling it rolls the transaction back and ends
+the task `FAILED` with `Cancelled by user`; nothing is deleted.
+
+**An interrupted delete does not block its container.** The running job writes a heartbeat every
+15 seconds. If the worker stops or crashes mid-delete — a restart, a `SIGKILL`, a database restart —
+the transaction rolls back, so the container and everything below it stays exactly as it was, and
+its delete task ends `FAILED`:
+
+```
+Delete interrupted (worker stopped) — nothing was deleted; start the delete again
+```
+
+A `RUNNING` delete task that has written no heartbeat for 120 seconds is declared interrupted, at
+the latest when the worker starts again or when the next `DELETE` or admission check meets it. The
+task that started the run writes that status itself when the worker is stopped gracefully (for
+example on a deployment restart); the heartbeat rule covers the cases where it cannot. A
+`PENDING` delete task is judged by the queue instead: the worker runs up to ten jobs at once, so a
+delete may legitimately wait for hours behind long imports or connector syncs, and only a task
+whose ARQ job `container_delete_<task_id>` no longer exists — and that is at least an hour old —
+is failed with the same message. Either way a
+new `DELETE` then admits a **new** task (`202`, a new task id) and runs normally, and imports,
+exports and reindexes into the container are no longer refused. Liveness is the heartbeat, never
+the task's age: starting a second worker does not fail a delete that is still running.
+
+The task list can ask "is this container being deleted?" with `GET
+/tasks/?task_type=DELETE&current_status=PENDING&target_entity_type=object_type&target_entity_id=<uuid>`
+(or `current_status=RUNNING`). The target columns (`target_entity_type`, `target_entity_id`,
+`target_name`) are part of `TaskResponse`; they carry no foreign key, so the task outlives its
+target.
+
+Starting other work that targets a container under deletion is refused with `409` at task
+admission: an import or export into it, a reindex of it, and a delete of a descendant container.
+A write that meets a row the delete has locked fails after a bounded wait with `409` and the
+message `The record is locked or being deleted; retry shortly`. The 5 s bound is set with
+`SET LOCAL` inside the request's own transaction: it covers that request's work and ends when the
+transaction commits or rolls back, so a connection returned to the pool carries no `lock_timeout`
+and the background and plugin writes that share the pool keep waiting as before. The worker never
+sets the bound. A write to an Object the delete has not reached yet succeeds and is removed with
+the container.
 
 Catalog fields are `name`, `label`, `source` (`core`/`plugin`), `plugin_name`, `schedulable`,
 `scope_requirements`, `parameter_schema`, `dispatchable`, and `unavailable_reason`.
@@ -1036,10 +1238,10 @@ On a production instance `/api/v1/graphql` answers only once the GraphQL Studio 
   so the visible object's own value can be interpreted. Icons have no record model. (Quick
   261011-tgu/261011-tv1/261011-wfr, closing the earlier accepted risk T-182-04.)
 - **Schema root fields** (`app/graphql/resolvers/query.py`): `health`, `object(id)`,
-  `objects(objectTypeId, schemaId, limit, offset, filters, filter, ...)`, `objectType(id)`,
-  `objectTypes(...)`, `schema(id)`, `schemas(...)`, `source(id)`, `sources(...)`, and
-  `search(...)`. Field names are Strawberry's auto-camelCased Python arg names (e.g.
-  `object_type_id` → `objectTypeId`).
+  `objects(objectTypeId, schemaId, limit, offset, filters, filter, ...)`,
+  `objectCount(...)`, `objectGroups(...)`, `objectType(id)`, `objectTypes(...)`, `schema(id)`,
+  `schemas(...)`, `source(id)`, `sources(...)`, and `search(...)`. Field names are Strawberry's
+  auto-camelCased Python arg names (e.g. `object_type_id` → `objectTypeId`).
 - **Query depth limit**: `QueryDepthLimiter(max_depth=settings.graphql_max_depth)` — env-configurable
   via `GRAPHQL_MAX_DEPTH` (default `15`, `app/config.py`).
 - **Introspection**: not disabled — gated by the same auth dependency as every other field, since
@@ -1061,6 +1263,66 @@ On a production instance `/api/v1/graphql` answers only once the GraphQL Studio 
   query per page (no per-attribute lookup), and `inheritedAttributes` reports the **defining** row's
   classification. The label type is `ClassificationLabel`. Classification is read-only in GraphQL.
 
+### Aggregation fields — `objectCount` and `objectGroups`
+
+Both fields are additive: `objects` keeps its return type and no connection wrapper was
+introduced. They read the same aggregation service as `GET /objects/groups`
+(`app/services/object_group_service.py`), so a GraphQL answer and a REST answer for the same
+arguments are the same numbers, the same bucket order and the same JSON types — not a second
+implementation.
+
+| Field | Arguments |
+|---|---|
+| `objectCount` | `objectTypeId`, `schemaId`, `q`, `attributeFilters` → `Int!` |
+| `objectGroups` | `groupBy`, `dateUnit`, `metrics`, `metricAttributeId`, `objectTypeId`, `schemaId`, `q`, `attributeFilters`, `limit` → `ObjectGroups!` |
+
+`objectCount` takes only the filters — a count has no bucket shape to choose — and answers the
+list's `X-Total-Count` and the group route's `total` for the same inputs. `objectGroups` mirrors the
+REST payload: `total`, `truncated`, `bucketCountTotal`, `groupBy`, `dateUnit`, the wrapper
+`metrics` (the total row, when `groupBy` is omitted) and `buckets`.
+
+```graphql
+{
+  objectGroups(objectTypeId: "...", groupBy: "attr:<uuid>", limit: 100) {
+    total
+    truncated
+    bucketCountTotal
+    buckets(limit: 100) {
+      value
+      label
+      count
+      metrics { name value valueCount }
+    }
+  }
+}
+```
+
+- `ObjectGroupBucket` is the REST bucket (`value`, `label`, `count`, `metrics`) and
+  `ObjectGroupMetric` the REST metric (`name`, `value`, `valueCount`). `value` is the `JSON`
+  scalar, so an INTEGER `sum` arrives as a JSON integer and an `avg`/DOUBLE as a float — the same
+  native types the REST payload carries, on a cache hit as on a miss.
+- **Two names for the bucket cap.** `objectGroups(limit:)` is the server-side cap: default and
+  hard maximum `100` (`1`–`100`), rejected outside that range with the service's own
+  `bucket_cap: must be between 1 and 100 (got …)` text. `bucket_cap` is the REST spelling of the
+  same cap; the asymmetry is deliberate — GraphQL uses `limit` because that is the argument name
+  the cost estimator prices, so the cap needs no second mechanism.
+- **`buckets(limit:)` is the priced list.** It slices the already-capped buckets for presentation
+  and exists so the cost model charges the list by its size instead of the flat nested-list
+  weight. A value outside `1..100` is rejected (`limit: must be between 1 and 100 (got …)`)
+  instead of sliced — a negative value would otherwise drop buckets from the end.
+- **Cost.** The existing type-derived estimator is unchanged: `objectCount` costs `1` unit and
+  relies on the GraphQL `statement_timeout` (`5000 ms`) for runtime; `buckets` costs
+  `limit × (1 + selected fields)` and the bucket `metrics` list costs the nested-list weight `5`,
+  so a 100-bucket document selecting `metrics { name value valueCount }` measures `2402` units. The
+  usual `QUERY_TOO_COMPLEX` payload rejects an over-budget document, and `X-GraphQL-Cost` reports
+  the same number for an accepted one.
+- **Unresolvable tokens.** An unknown, read-denied, hidden, JSON or ambiguous
+  `groupBy`/`metricAttributeId` answers the REST error text verbatim (`group_by: unknown attribute
+  '<token>'`): the resolver does not catch the service's validation error, so the two surfaces
+  cannot drift apart.
+- The public GraphQL schema (`/public/api/v1/graphql`) is unchanged — aggregation is an internal
+  surface only in this release.
+
 **Example query:**
 ```graphql
 query {
@@ -1071,6 +1333,7 @@ query {
   }
 }
 ```
+
 ```bash
 curl -X POST http://localhost:8000/api/v1/graphql \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
@@ -1085,9 +1348,31 @@ the `filter_tree`/`attr_filters` mechanism on `GET /objects/`. It supports attri
 (`attr_condition`), `objectType = "..."` / `objectType IN (...)` / `objectTypeAndChildren("...")`
 (hierarchy expansion) conditions, boolean `AND`/`OR`/`NOT` combinators with parentheses, reference
 traversal (`object HAVING inR(...)`, optionally scoped by `refType IN (...)`), and an optional
-`ORDER BY <attribute> [ASC|DESC]` clause. Keywords are case-insensitive; queries are capped at
-2048 characters, nesting depth 10, and 50 total conditions (`app/aql/parser.py`) — violations raise
-a `422` (internal REST) / `400` (public REST) validation error before any DB query runs.
+`ORDER BY <field> [ASC|DESC] [, <field> [ASC|DESC]]*` clause. Keywords are case-insensitive; queries
+are capped at 2048 characters, nesting depth 10, and 50 total conditions (`app/aql/parser.py`) —
+violations raise a `422` (internal REST) / `400` (public REST) validation error before any DB query
+runs.
+
+**Sorting (`ORDER BY`).** The list order is the priority: each key carries its own direction, so
+`ORDER BY "Serial Number" DESC, created` means "serial number descending, then creation time
+ascending". A bare `name`, `created` or `updated` is the system field; the same word quoted
+(`ORDER BY "name"`) is an attribute of that name, and an attribute name containing spaces must be
+quoted (`ORDER BY "Serial Number"`). Every key is resolved by the same resolver as
+`GET /objects/?sort_by=...`, so an unknown, read-DENY'd, hidden, JSON or ambiguous name answers with
+that route's `422` text. In the public AQL envelope, `orderWay` reports the direction of the
+**first** key; the remaining keys are applied to the result but not aggregated into the envelope.
+
+**Relative dates.** A condition value accepts one of nine functions — `now`, `startOfDay`,
+`endOfDay`, `startOfWeek`, `endOfWeek`, `startOfMonth`, `endOfMonth`, `startOfYear`, `endOfYear` —
+optionally followed by offsets in `m` (minutes), `h` (hours), `d` (days) or `w` (weeks), e.g.
+`"Warranty End" >= startOfDay()` or `created >= now(-30d)`. `created` and `updated` are condition
+keywords that point at the object's own columns, so `created >= now(-7d)` needs no attribute.
+Each offset term carries its own sign and an unsigned term is positive: `now(-2h -15m)` is
+2 h 15 min in the past, while `now(-2h 15m)` is 1 h 45 min in the past. Period boundaries are
+computed in the instance time zone, `system_settings.default_timezone` (default `UTC`), and weeks
+start on ISO Monday. `endOf*` is the exclusive start of the following period — `<= endOfMonth()` is
+rewritten to `< startOfNextMonth()`, so the inclusive spelling and the strict spelling select the
+identical set. Bounds tick in whole minutes.
 
 **Pipeline** (`app/aql/`): `parser.py` (Lark grammar → `Tree`) → `transformer.py` (tree →
 unresolved `CompileOutput`) → `resolver.py` (`AQLResolver`, resolves names to concrete
@@ -1102,7 +1387,20 @@ selectivity-cutoff fallback to pure Postgres for low-selectivity queries, then
 | Method | Path | Status | Description |
 |---|---|---|---|
 | `POST` | `/aql/objects` | `200` / `422` | Body: `AQLQuery` (`qlQuery`, `page` default `1`, `pageSize` default `100`, max `500`). Returns `AQLResponse` (`items: [ObjectResponse]`, `total`, `page`, `page_size`). Parse errors return `422` with `{"error": {"code": "PARSE_ERROR", "message", "line", "column"}}`; validation errors (limits exceeded, type mismatches) return `422` with `{"error": {"code": "VALIDATION_ERROR", "message"}}`. |
+| `POST` | `/aql/groups` | `200` / `422` | Body: `AQLGroupRequest` (`qlQuery`, `groupBy`, `dateUnit`, `metrics`, `metricAttributeId`, `bucketCap` default `100` and at most `100`). Returns the `ObjectGroupResponse` shape documented under [Object Groups — Counts and Value Buckets](#object-groups--counts-and-value-buckets). The two error envelopes above are unchanged. |
 | `POST` | `/aql/suggest` | `200` | Body: `AQLSuggestRequest` (`qlQuery`, `cursorPos`). Returns classified next-token autocomplete suggestions (`AQLSuggestResponse`). Read-only and advisory-only — a structurally invalid prefix returns an empty `suggestions` list, never a `422`. No dedicated rate-limit override; sits behind the standard global limiter. |
+
+**Aggregation (`POST /aql/groups`).** The grammar keeps no `GROUP BY` (D-03): the query compiles
+exactly as `/aql/objects` compiles it, and the aggregation parameters ride the request body, so saved
+queries keep their vocabulary. The endpoint answers the same bucket payload as the REST group route —
+the bucket, cap and metric contract is documented once under
+[Object Groups — Counts and Value Buckets](#object-groups--counts-and-value-buckets) and is not
+restated here. Two AQL-specific rules: `ORDER BY` does not change the bucket order (the aggregation
+order wins), but an invalid key is still rejected; and a structural `OR` anywhere in the query is
+supported, because grouping runs through the same materialised PK set `/aql/objects` uses — the
+group `total` therefore equals that route's `total` for the same query. A rejected `groupBy` or
+`metrics` token answers the `VALIDATION_ERROR` envelope whose `message` is the same text REST puts in
+`detail` (`group_by: unknown attribute '<token>'`). The public AQL endpoint is unchanged (D-04).
 
 **Public API endpoint** — `GET /public/api/v1/aql/objects` (`app/public_api/aql.py`),
 `require_public_hierarchy_read("objects")` — a Jira-IQL-compatible envelope, not the internal
@@ -1288,9 +1586,10 @@ A `429` response includes `X-RateLimit-*` and `Retry-After` headers and body
 
 ## Request Size Limits
 
-`MaximumContentLengthMiddleware` (`app/main.py`) rejects any request with `Content-Length` greater
-than 1 MiB (1,048,576 bytes) with `413 {"detail": "Request body too large"}`, before routing,
-**except** the exact `POST` paths in `_BODY_LIMIT_EXEMPT_POST_PATHS`:
+`MaximumBodySizeMiddleware` (`backend/app/middleware/body_limit.py`) rejects any request
+whose received body exceeds 1 MiB (1,048,576 bytes) with
+`413 {"detail": "Request body too large"}`, before routing, **except** the exact `POST`
+paths in `_BODY_LIMIT_EXEMPT_POST_PATHS`:
 
 - `POST /api/v1/objects/{object_id}/files/upload` — a streamed per-file counter with the
   `object_file_max_size_mb` setting (default `50`, maximum `2048` MB) is the authoritative limit.
@@ -1298,13 +1597,19 @@ than 1 MiB (1,048,576 bytes) with `413 {"detail": "Request body too large"}`, be
   — both stream into the handler, whose own `IMPORT_MAX_FILE_SIZE` check (default 50 MiB) is the
   authoritative limit and answers its own `413 {"detail": "File exceeds maximum size of <n> bytes"}`.
 
+The ceiling counts the bytes the middleware actually receives, not a declared `Content-Length`:
+a chunked body and a body with no `Content-Length` header are bounded by the same 1 MiB limit and
+answer the same `413`. A `Content-Length` value that is not ASCII digits answers
+`400 {"detail": "Invalid Content-Length"}` instead of a 500.
+
 The exemption is per anchored path and `POST`-only — never a prefix and never method-agnostic, so
 `GET`/`PATCH`/`DELETE` on `/api/v1/imports/*` and every other route keep the 1 MiB ceiling.
 A body between 1 MiB and 50 MiB posted to either import upload therefore reaches the route instead
 of being refused at the gate.
 
-Requests without a `Content-Length` header (e.g. chunked transfer) are not caught here — Nginx's
-`client_max_body_size` is the backstop for that case in front of the `backend` service. For the two
+Nginx's `client_max_body_size` is a twin limit at the edge, not the authoritative one: the
+middleware counts the bytes it receives on every non-exempt request, so a direct backend call is
+bounded too. For the two
 import uploads Nginx sets a bounded `64 MiB` ceiling (identical blocks in `nginx/nginx.conf` and
 `deploy/helm/indramesh/nginx.conf`, which the chart embeds verbatim), deliberately above the 50 MiB
 handler default and deliberately not unbounded; raising `IMPORT_MAX_FILE_SIZE` past 64 MiB means

@@ -1,7 +1,7 @@
 import logging
 import os
 import uuid
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.exc import IntegrityError
 
 from app.db import async_session_maker
@@ -1057,14 +1057,44 @@ async def seed_audit_log_config() -> None:
             await session.commit()
 
 
+#: Fixed bigint key of the startup-seeding lock (CR-01). Distinct from
+#: ``scheduler_leader.SCHEDULER_LEADER_LOCK_KEY`` (0x494E44525343484C,
+#: "INDRSCHL") and ``PLUGIN_MIGRATION_LOCK_KEY``: the bigint/int key spaces of
+#: ``pg_advisory_lock`` do not overlap, and no ``hashtext`` family can collide
+#: with either constant.
+_INIT_ADVISORY_LOCK_KEY = 0x494E4452494E4954  # "INDRINIT"
+
+
 async def init_db_on_startup():
-    await run_init()
-    await seed_starter_templates()
-    await seed_languages()
-    await seed_translation_types()
-    await seed_classification_catalog()  # 317.1 — seed the classification label catalogue
-    await seed_canonical_attribute_types()  # Phase 245 — seed canonical attribute_types catalog (D-11/D-14)
-    await seed_ui_catalog()  # Phase 230/231 — seed UI registry and English systemui rows
-    await seed_default_permissions()  # Phase 120 — seed permissions
-    await seed_default_roles()        # Phase 126 — seed default roles and their RolePermission grants
-    await seed_audit_log_config()     # Phase 166 — seed audit log config rows
+    """Seed the reference data once, even when N Uvicorn processes start together.
+
+    TUNE-01/CR-01: every Uvicorn process runs this from the lifespan, and the
+    seeders are check-then-insert without ``ON CONFLICT``. On a fresh database
+    the losers raise ``IntegrityError`` out of the lifespan (their Uvicorn child
+    exits), and ``schema_templates.name`` has no unique constraint at all, so a
+    losing template seeder duplicates rows. A fixed-key PostgreSQL **session**
+    advisory lock serializes the whole pass: the first process seeds, the others
+    block here and then find the rows, so every seeder becomes a no-op. The lock
+    is held on its own pooled connection for the seeding only and released in
+    ``finally`` — a failed startup leaves no lock behind in this process.
+    """
+    async with async_session_maker() as lock_session:
+        await lock_session.execute(
+            text("SELECT pg_advisory_lock(:key)"), {"key": _INIT_ADVISORY_LOCK_KEY}
+        )
+        try:
+            await run_init()
+            await seed_starter_templates()
+            await seed_languages()
+            await seed_translation_types()
+            await seed_classification_catalog()  # 317.1 — seed the classification label catalogue
+            await seed_canonical_attribute_types()  # Phase 245 — seed canonical attribute_types catalog (D-11/D-14)
+            await seed_ui_catalog()  # Phase 230/231 — seed UI registry and English systemui rows
+            await seed_default_permissions()  # Phase 120 — seed permissions
+            await seed_default_roles()        # Phase 126 — seed default roles and their RolePermission grants
+            await seed_audit_log_config()     # Phase 166 — seed audit log config rows
+        finally:
+            await lock_session.execute(
+                text("SELECT pg_advisory_unlock(:key)"),
+                {"key": _INIT_ADVISORY_LOCK_KEY},
+            )

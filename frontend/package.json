@@ -1,7 +1,7 @@
 {
   "name": "frontend",
   "private": true,
-  "version": "1.0.1",
+  "version": "1.0.2",
   "license": "AGPL-3.0-or-later",
   "type": "module",
   "scripts": {
@@ -14,7 +14,7 @@
     "build:plugin-ai-schema-wizard": "vite build --config ../plugins/ai-schema-wizard/frontend/vite.config.mjs && node ../plugins/ai-schema-wizard/frontend/verify-bundle.mjs",
     "build:plugin-ai-translation": "vite build --config ../plugins/ai-translation/frontend/vite.config.mjs && node ../plugins/ai-translation/frontend/verify-bundle.mjs",
     "lint": "eslint . --max-warnings 0",
-    "test:plugin-runtime": "node --test src/shared/plugin-runtime/loader.test.js src/shared/plugin-runtime/registry.test.js src/shared/plugin-runtime/contribution-utils.test.js src/shared/plugin-runtime/plugin-styles.test.js src/shared/plugin-runtime/deferred-module.test.js && eslint src/shared/plugin-runtime --max-warnings 0",
+    "test:plugin-runtime": "node --test src/shared/plugin-runtime/loader.test.js src/shared/plugin-runtime/registry.test.js src/shared/plugin-runtime/contribution-utils.test.js src/shared/plugin-runtime/plugin-styles.test.js src/shared/plugin-runtime/deferred-module.test.js ../plugins/*/frontend/*.test.js && eslint src/shared/plugin-runtime --max-warnings 0",
     "preview": "vite preview",
     "i18n:extract": "i18next-cli extract --sync-primary",
     "i18n:lint": "i18next-cli lint"

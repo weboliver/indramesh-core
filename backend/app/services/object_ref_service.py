@@ -33,7 +33,9 @@ from app.services.object_service import (
 from app.services.audit_service import audit_log, model_to_dict
 from app.services.record_permission_service import (
     _level_denied_sql,
+    _resolve_user_role_ids,
     build_record_permission_filter,
+    resolve_object_deny_set,
 )
 from app.services.value_lock_service import assert_binding_writable, resolve_attribute_by_name
 from app.services.value_visibility import (
@@ -93,6 +95,27 @@ async def _assert_reference_attribute(
         )
 
 
+# The distinct from-types present in `object_refs`, as a loose index scan over
+# `ix_object_refs_object_type_id`: Postgres has no skip scan for `DISTINCT` on a
+# single-column index, so the anchor reads the smallest type id and every
+# recursive step the next one. One index step per distinct referencing type, so
+# the cost follows the number of from-types instead of the number of stored
+# references. The recursion's last step answers NULL (there is no greater id);
+# the `INNER JOIN object_types` in `ot_ancestors` drops that row.
+#
+# Both statements below are built from this one fragment, so the hidden and the
+# denied pre-query cannot drift.
+_REF_TYPES_CTE = """ref_types AS (
+        (SELECT object_type_id FROM object_refs ORDER BY object_type_id LIMIT 1)
+        UNION ALL
+        SELECT (SELECT r.object_type_id FROM object_refs r
+                WHERE r.object_type_id > rt.object_type_id
+                ORDER BY r.object_type_id LIMIT 1)
+        FROM ref_types rt
+        WHERE rt.object_type_id IS NOT NULL
+    )"""
+
+
 # One bounded map over the **effective** ancestor chain: for every object type
 # that actually carries refs, the (type id, attribute name) pairs whose nearest
 # resolution is a hidden reference attribute. A plain join on
@@ -101,16 +124,17 @@ async def _assert_reference_attribute(
 # The after-1.0 `from_attribute_id` column turns this into a plain join.
 #
 # `ref_types` bounds the walk to the distinct from-types present in
-# `object_refs` — never a full `object_types` scan — and the ancestor step
+# `object_refs` — the bound is that distinct set, read by a loose index scan over
+# `ix_object_refs_object_type_id`, never a scan over the references themselves
+# and never a full `object_types` scan — and the ancestor step
 # gates on the joined parent's `inherits_attributes`, the same parent-side
 # semantics the existing ancestor-attribute resolution uses (D-06). The
 # `is_hidden DESC` tiebreaker makes an ambiguous same-level name fail closed.
-_HIDDEN_REF_ATTRIBUTES_SQL = text("""
-    WITH RECURSIVE ref_types AS (
-        SELECT DISTINCT object_type_id
-        FROM object_refs
-        WHERE object_type_id IS NOT NULL
-    ),
+_HIDDEN_REF_ATTRIBUTES_SQL = text(
+    """
+    WITH RECURSIVE """
+    + _REF_TYPES_CTE
+    + """,
     ot_ancestors AS (
         SELECT rt.object_type_id AS root_id, ot.id, ot.parent_id,
                ot.inherits_attributes, 0 AS depth
@@ -138,7 +162,8 @@ _HIDDEN_REF_ATTRIBUTES_SQL = text("""
         ORDER BY a.root_id, ota.name, a.depth ASC, ota.is_hidden DESC
     ) resolved
     WHERE resolved.is_hidden = true
-""")
+"""
+)
 
 
 async def hidden_ref_clause(db: AsyncSession):
@@ -194,12 +219,11 @@ async def ref_hidden_by_attribute(db: AsyncSession, ref_id: uuid.UUID) -> bool:
 # Values interpolated into this string come from the module-level action table
 # only (``_level_denied_sql``); the request values (``:data_type``,
 # ``:role_ids``) ride as bind parameters.
-_DENIED_REF_ATTRIBUTES_SQL = """
-    WITH RECURSIVE ref_types AS (
-        SELECT DISTINCT object_type_id
-        FROM object_refs
-        WHERE object_type_id IS NOT NULL
-    ),
+_DENIED_REF_ATTRIBUTES_SQL = (
+    """
+    WITH RECURSIVE """
+    + _REF_TYPES_CTE
+    + """,
     ot_ancestors AS (
         SELECT rt.object_type_id AS root_id, ot.id, ot.parent_id,
                ot.inherits_attributes, 0 AS depth
@@ -228,6 +252,7 @@ _DENIED_REF_ATTRIBUTES_SQL = """
     ) resolved
     WHERE {level_denied}
 """
+)
 
 
 async def denied_ref_attribute_clause(
@@ -311,6 +336,32 @@ async def ref_denied_by_attribute_type(
     return visible is None
 
 
+async def _source_attribute_id(
+    db: AsyncSession, object_type_id: uuid.UUID, attribute_name: str | None
+) -> uuid.UUID | None:
+    """The ObjectTypeAttribute row behind a reference's SOURCE attribute.
+
+    The audit trail keys a reference on the attribute it belongs to, and an
+    inherited name belongs to the declaring ancestor's row — so the row id, not
+    the type id, is what it stores. Resolved through
+    :func:`resolve_attribute_by_name`, the single-type resolver
+    :func:`_assert_reference_attribute` already uses for this exact question.
+
+    A nameless reference belongs to no attribute (the plugin-SDK/Jira-pull
+    shape) and stores no id; an unresolvable or ambiguous name has already
+    answered its named 400 in :func:`_assert_reference_attribute` before this
+    runs, and answers ``None`` here rather than guessing.
+    """
+    if not attribute_name:
+        return None
+    attribute, ambiguous = await resolve_attribute_by_name(
+        db, object_type_id, attribute_name
+    )
+    if ambiguous or attribute is None:
+        return None
+    return attribute.id
+
+
 async def _source_attribute_type_id(
     db: AsyncSession, object_type_id: uuid.UUID, attribute_name: str | None
 ) -> uuid.UUID | None:
@@ -337,11 +388,40 @@ async def _source_attribute_type_id(
     return attribute.attribute_type_id
 
 
-async def _object_filter(db: AsyncSession, user_id: str | None, is_superuser: bool):
-    if user_id is None:
+async def _object_filter(
+    db: AsyncSession,
+    user_id: str | None,
+    is_superuser: bool,
+    *,
+    object_ids: list[uuid.UUID] | None = None,
+):
+    """The object-level read filter, optionally bounded to a reachable id set.
+
+    ``object_ids`` is only for a scope that is a constant of the request — the
+    two ends of one reference. With it the DENY set is resolved once and bound
+    as an array; with ``None`` (the default, and every statement whose row set
+    is only known inside its own snapshot, such as the reference list) the call
+    keeps the in-statement object-level sub-select. A superuser never resolves:
+    the builder answers ``None`` for one.
+    """
+    if user_id is None or is_superuser:
         return None
+    role_ids = None
+    denied_object_ids = None
+    if object_ids is not None:
+        # Resolve the roles here so the resolver and the builder share one UNION
+        # statement instead of running it twice.
+        role_ids = await _resolve_user_role_ids(db, user_id)
+        denied_object_ids = await resolve_object_deny_set(
+            db, user_id, role_ids=role_ids, object_ids=object_ids
+        )
     return await build_record_permission_filter(
-        db, user_id, "object", is_superuser=is_superuser
+        db,
+        user_id,
+        "object",
+        is_superuser=False,
+        role_ids=role_ids,
+        denied_object_ids=denied_object_ids,
     )
 
 
@@ -377,7 +457,12 @@ async def object_ref_visible(
         to_id = uuid.UUID(str(ref["to_object_id"]))
     else:
         from_id, to_id = ref.from_object_id, ref.to_object_id
-    object_filter = await _object_filter(db, user_id, False)
+    # Both ends are known before the query, so the statement's reachable set is
+    # exactly this pair: the DENY set is resolved once with that bound and the
+    # one `IN (both ends)` read carries it as an array.
+    object_filter = await _object_filter(
+        db, user_id, False, object_ids=[from_id, to_id]
+    )
     return await _ends_visible(db, object_filter, from_id, to_id)
 
 
@@ -518,7 +603,10 @@ async def create_object_ref(
     await db.flush()
     new_values = model_to_dict(db_ref)
     await audit_log(db, "object_refs", db_ref.id, "CREATE", actor_id,
-                    old_values=None, new_values=new_values, object_id=ref_data.from_object_id)
+                    old_values=None, new_values=new_values, object_id=ref_data.from_object_id,
+                    object_type_attribute_id=await _source_attribute_id(
+                        db, effective_object_type_id, ref_data.from_attribute_name
+                    ))
     # CORESEAM-11/D-01/D-04: emit the ref-created hook in the SAME transaction as
     # the insert, after audit and BEFORE the first commit (best-effort D-05). The
     # primary object is the source endpoint; the payload carries both endpoint
@@ -584,6 +672,13 @@ async def list_object_refs(
     if to_object_id:
         query = query.where(ObjectRef.to_object_id == to_object_id)
         count_query = count_query.where(ObjectRef.to_object_id == to_object_id)
+    # A pre-bound object DENY set is not snapshot-safe for this read: under READ
+    # COMMITTED every statement gets its own snapshot, so a reference committed
+    # between a counterpart read and this statement could point at a DENY'd
+    # object the bound array never saw. This read therefore keeps the
+    # in-statement object-level sub-select (1.0.0's clause); the bound form is
+    # only for statements whose scope is a constant of the request — the list/
+    # group-by-type/schema container clauses and the single-Object value read.
     object_filter = await _object_filter(db, user_id, is_superuser)
     conditions: list = []
     if object_filter is not None:
@@ -878,7 +973,10 @@ async def update_object_ref(
 
     new_values = model_to_dict(ref)
     await audit_log(db, "object_refs", ref_id, "UPDATE", actor_id,
-                    old_values=old_values, new_values=new_values, object_id=ref.from_object_id)
+                    old_values=old_values, new_values=new_values, object_id=ref.from_object_id,
+                    object_type_attribute_id=await _source_attribute_id(
+                        db, ref.object_type_id, ref.from_attribute_name
+                    ))
     # CORESEAM-11/D-01/D-02/D-03/D-04: exactly ONE ref-update event with the full
     # two-ended snapshots, keyed to the original source object, emitted in the
     # same transaction after audit and before the first commit. A ref change
@@ -989,7 +1087,10 @@ async def delete_object_ref(
         )
     old_values = model_to_dict(ref)
     await audit_log(db, "object_refs", ref_id, "DELETE", actor_id,
-                    old_values=old_values, new_values=None, object_id=from_object_id)
+                    old_values=old_values, new_values=None, object_id=from_object_id,
+                    object_type_attribute_id=await _source_attribute_id(
+                        db, ref.object_type_id, ref.from_attribute_name
+                    ))
     # CORESEAM-11/D-01/D-04/D-06: emit the ref-deleted hook after audit but
     # BEFORE db.delete(ref) (the analogue of on_object_deleted), with the
     # snapshot captured above and a null opposite side. Best-effort before the

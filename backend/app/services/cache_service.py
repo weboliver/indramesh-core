@@ -99,13 +99,26 @@ async def set_cached_with_tags(
     ttl: int | None = None, entity_type: str | None = None,
     is_list: bool = True,
 ):
+    """Cache a value and register it in its tags, never shortening a tag's life.
+
+    A tag must outlive every member it lists (M3): a 30 s member written after a
+    300 s one used to reset the tag to 30 s and leave the live 300 s member
+    unreachable-but-uninvalidatable. The extension is two atomic commands —
+    ``EXPIRE NX`` gives a tag that has no expiry yet the member's TTL, then
+    ``EXPIRE GT`` raises an existing expiry only when the member's TTL is longer.
+    Each command is atomic and monotone on its own, so two writers racing on the
+    same tag cannot shorten it either; there is no read-then-write pair to
+    interleave. After the ``sadd`` the tag always exists, so the "no such key"
+    answer (-2) cannot occur.
+    """
     try:
         resolved_ttl = _resolve_ttl(entity_type, ttl, is_list=is_list)
         await set_cached(key, value, resolved_ttl, entity_type)
         redis = await get_redis()
         for tag in tags:
             await redis.sadd(tag, key)
-            await redis.expire(tag, resolved_ttl)
+            await redis.expire(tag, resolved_ttl, nx=True)
+            await redis.expire(tag, resolved_ttl, gt=True)
     except Exception as e:
         logger.exception("Cache set with tags error for key %s", key)
 
@@ -125,6 +138,29 @@ async def invalidate_by_tags(tags: list[str]):
 
 async def invalidate_entity_cache(entity_type: str):
     await invalidate_by_tags([build_tag_key(entity_type)])
+
+
+# The four list namespaces one Object write can change (H2): the value itself,
+# the Object row (a `Name` write moves `Object.name`), the reference lists and
+# the searchable projection. One write must purge all four through ONE call, so
+# a producer cannot forget a namespace while the others purge theirs.
+OBJECT_WRITE_CACHE_NAMESPACES = ("object", "object_value", "object_ref", "search")
+
+
+async def invalidate_object_write_caches() -> None:
+    """Drop every cache namespace one Object/value write can change, in one call.
+
+    The single entry point for a composite write's post-commit purge (the REST
+    value routes and the object routes' value branch). Implemented as ONE
+    ``invalidate_by_tags`` call over the four tag keys — the per-tag member walk
+    is the same work, but the write has exactly one purge call to make and the
+    "which half of the write changed" question is gone. Fail-open like every
+    other tag invalidation: a Redis outage never turns a committed write into an
+    error.
+    """
+    await invalidate_by_tags(
+        [build_tag_key(entity_type) for entity_type in OBJECT_WRITE_CACHE_NAMESPACES]
+    )
 
 
 async def invalidate_user_permissions_cache(user_ids: list) -> None:

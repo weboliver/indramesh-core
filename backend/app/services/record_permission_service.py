@@ -2,7 +2,7 @@ import re
 import uuid
 from typing import Iterable
 
-from sqlalchemy import text, select, func, bindparam, union, and_, or_, any_, cast
+from sqlalchemy import text, select, func, bindparam, union, and_, or_, any_, cast, exists
 from sqlalchemy import delete as sa_delete
 from sqlalchemy.dialects.postgresql import ARRAY, UUID as PGUUID
 from sqlalchemy.exc import IntegrityError
@@ -23,6 +23,17 @@ from app.schemas.crud import EffectivePermissionItem
 
 CACHE_TTL_RECORD_PERMISSION = 60  # 60s TTL matching user_permissions precedent (D-03/D-06 area)
 VALID_RECORD_ENTITY_TYPES = {e.value for e in RecordEntityType}
+
+# The bound array needs a ceiling. A type-scoped request on a type carrying a
+# million object DENY rows would otherwise pull a million UUIDs into Python and
+# bind them into every statement of the request (three times on the group
+# route); the refs counterpart read of an object with 100k references does the
+# same. Above this count ``resolve_object_deny_set`` answers ``None`` and every
+# caller treats that as "no bound" and keeps the unbounded clause — the safe
+# direction, because that clause evaluates the decided set itself and parity is
+# unaffected. 50 000 keeps the manydeny profile (50 000 object DENYs) on the
+# bound path, so its value is still measured as a bound.
+DENY_SET_BIND_LIMIT = 50_000
 # `_level_denied_sql` accepts only a quoted literal naming a member of the set
 # above; the column-expression form belonged to the removed ancestor CTE.
 _ENTITY_TYPE_LITERAL_RE = re.compile(r"'([a-z_]+)'")
@@ -338,17 +349,25 @@ async def resolve_record_permission(
     entity_type: str,
     record_id: uuid.UUID,
     action: str,
+    *,
+    db: AsyncSession | None = None,
 ) -> bool | None:
     """Resolve effective record-level permission for a user, with caching.
 
     Cache-first (RLR-06):
     1. Build cache key via _build_record_permission_cache_key
     2. Try cache_service.get_cached() — on hit, unwrap and return cached result
-    3. On miss: open DB session, resolve user's role_ids, call
+    3. On miss: resolve the user's role_ids and call
        _resolve_record_permission_from_db()
     4. Write wrapped result ({"result": True/False/None}) to Redis cache with
        60s TTL and tag for targeted invalidation
     5. Return result
+
+    ``db`` is a request session the caller already holds (``require_record_permission``
+    hands it the dependency's session). When it is passed, no second session is
+    opened: the role lookup and the decision run on that session, and the cache
+    write follows the call. Without it, a cache miss opens one short-lived
+    ``async_session_maker()`` session exactly as before.
 
     Returns:
         True  -> explicit ALLOW (most-specific level wins)
@@ -367,25 +386,33 @@ async def resolve_record_permission(
     if cached is not None:
         return cached.get("result")
 
-    # Cache miss: resolve from DB
-    async with async_session_maker() as db:
+    async def _resolve(session: AsyncSession) -> bool | None:
         # Resolve user's role IDs across direct user_roles + group-inherited
         # roles (D-18 correction — record ALLOW/DENY inherits through groups)
-        role_ids = await _resolve_user_role_ids(db, user_id)
+        role_ids = await _resolve_user_role_ids(session, user_id)
 
         if not role_ids:
             # User has no roles — no record permissions can apply
             return None
 
-        resolved = await _resolve_record_permission_from_db(
-            db=db,
+        return await _resolve_record_permission_from_db(
+            db=session,
             role_ids=role_ids,
             entity_type=entity_type,
             record_id=record_id,
             action=action,
         )
 
-    # Cache the wrapped result with tag for targeted invalidation
+    # Cache miss: resolve from DB — on the caller's session when one was passed
+    if db is not None:
+        resolved = await _resolve(db)
+    else:
+        async with async_session_maker() as session:
+            resolved = await _resolve(session)
+
+    # Cache the wrapped result with tag for targeted invalidation. Outside the
+    # session block on purpose: a read path must not lose its cache entry
+    # because the caller's session ended.
     tag = _build_record_permission_tag(entity_type, record_id)
     await cache_service.set_cached_with_tags(
         cache_key,
@@ -552,6 +579,83 @@ _ENTITY_TYPE_TO_MODEL = {
 }
 
 
+async def list_orphaned_record_permissions(
+    db: AsyncSession,
+) -> tuple[list[tuple[str, uuid.UUID]], dict[str, int]]:
+    """The record-permission rows whose record row no longer exists.
+
+    Returns ``(record_entity_type, permission_row_id)`` pairs — the row's own
+    primary key, which is what a repair deletes — plus a ``{value: row_count}``
+    mapping of every unknown ``record_entity_type``.
+
+    One anti-join per known entity type, driven by ``_ENTITY_TYPE_TO_MODEL``:
+    a row is a candidate only when the table its claimed type names has no row
+    with the claimed ``record_id``. The join is per claimed type only — never a
+    cross-type ``EXISTS`` — so a row whose id happens to exist under a *different*
+    type is still an orphan for the type it claims.
+
+    Rows whose ``record_entity_type`` is outside the five known types are
+    returned separately and never as candidates: an unknown type must never
+    reach a ``DELETE``, because deleting a DENY row widens access (D-06).
+    Read-only; nothing is written here.
+    """
+    orphans: list[tuple[str, uuid.UUID]] = []
+    for entity_type, model in _ENTITY_TYPE_TO_MODEL.items():
+        rows = (
+            await db.execute(
+                select(RecordPermission.id).where(
+                    RecordPermission.record_entity_type == entity_type,
+                    ~exists(
+                        select(model.id).where(model.id == RecordPermission.record_id)
+                    ),
+                )
+            )
+        ).scalars().all()
+        orphans.extend((entity_type, permission_id) for permission_id in sorted(rows))
+    unknown_rows = (
+        await db.execute(
+            select(RecordPermission.record_entity_type, func.count())
+            .where(~RecordPermission.record_entity_type.in_(VALID_RECORD_ENTITY_TYPES))
+            .group_by(RecordPermission.record_entity_type)
+        )
+    ).all()
+    return orphans, {value: int(count) for value, count in unknown_rows}
+
+
+async def delete_orphaned_record_permission(
+    db: AsyncSession, entity_type: str, permission_id: uuid.UUID
+) -> bool:
+    """Delete one orphaned record-permission row; ``False`` when nothing matched.
+
+    Two reasons for the guards, both deliberate:
+
+    * an ``entity_type`` outside ``VALID_RECORD_ENTITY_TYPES`` is refused before
+      any SQL, because the per-type ``DELETE`` is the only place that knows
+      which table to anti-join — deleting without it could remove a DENY row
+      whose record still exists and thereby widen access (D-06);
+    * the ``~exists(...)`` predicate stays **inside** the ``DELETE``, so a record
+      committed between inventory and delete keeps its permission row. The
+      predicate is evaluated for the claimed type only.
+
+    Commits on success (the sweep is an operator command, not a caller's
+    transaction) and returns whether a row was deleted.
+    """
+    if entity_type not in VALID_RECORD_ENTITY_TYPES:
+        return False
+    model = _ENTITY_TYPE_TO_MODEL.get(entity_type)
+    if model is None:
+        return False
+    result = await db.execute(
+        sa_delete(RecordPermission).where(
+            RecordPermission.id == permission_id,
+            RecordPermission.record_entity_type == entity_type,
+            ~exists(select(model.id).where(model.id == RecordPermission.record_id)),
+        )
+    )
+    await db.commit()
+    return bool(result.rowcount)
+
+
 async def invalidate_record_permission_cache(entity_type: str, record_id: uuid.UUID) -> None:
     """Invalidate record permission cache tags for a specific record.
 
@@ -658,6 +762,13 @@ async def delete_dependent_record_permissions(
     ``record_id`` has no foreign key, so a deleted record would otherwise leave
     its rows behind. Runs inside the caller's transaction (no commit here) and
     must be called before the delete, while the rows that lead to the ids exist.
+
+    The scope is exactly the given ids plus the rows of the deleted schemas and
+    source — never a ``parent_id`` walk. No ORM delete path lets the
+    ``parent_id ON DELETE CASCADE`` fire: ``ObjectType.children`` has no delete
+    cascade, so a child type is disassociated (``parent_id`` -> NULL) and
+    survives the delete. Purging it would delete the rows of a surviving record,
+    and a deleted DENY row widens access.
     """
     schemas = set(schema_ids)
     if source_id is not None:
@@ -665,6 +776,8 @@ async def delete_dependent_record_permissions(
             (await db.execute(select(Schema.id).where(Schema.source_id == source_id))).scalars()
         )
 
+    # No parent_id walk: a child type is disassociated and survives, so its
+    # rows (DENY included) must stay — see the docstring.
     types = set(object_type_ids)
     if schemas:
         types.update(
@@ -674,18 +787,6 @@ async def delete_dependent_record_permissions(
                 )
             ).scalars()
         )
-    # parent_id is ON DELETE CASCADE and a child may live in another schema.
-    frontier = set(types)
-    while frontier:
-        children = set(
-            (
-                await db.execute(
-                    select(ObjectType.id).where(ObjectType.parent_id == _uuid_any(frontier))
-                )
-            ).scalars()
-        )
-        frontier = children - types
-        types |= frontier
 
     scopes = []
     if source_id is not None:
@@ -1270,6 +1371,96 @@ async def _batch_check_has_record_permission(
     return {str(row[0]) for row in result.all()}
 
 
+async def resolve_object_deny_set(
+    db: AsyncSession,
+    user_id: str,
+    *,
+    role_ids: list[uuid.UUID] | None = None,
+    action: str = "read",
+    object_type_ids: list[uuid.UUID] | None = None,
+    schema_id: uuid.UUID | None = None,
+    object_ids: list[uuid.UUID] | None = None,
+) -> list[uuid.UUID] | None:
+    """The object-level DENY set of one request, resolved **once** and bounded.
+
+    ``_denied_record_ids_sql("object", action)`` is the one decision rule for the
+    object level (explicit masks wildcard, any DENY in the deciding class denies).
+    This helper runs it once for a request and intersects it with the scope the
+    request can reach:
+
+    - ``object_type_ids`` — the objects of those types (a list; an empty list is
+      an empty scope and answers ``[]``),
+    - ``schema_id`` — the objects whose **type** lives in that schema. The chain
+      follows the object type, never ``objects.schema_id``, exactly as the
+      cascade does,
+    - ``object_ids`` — an explicit id set (the single-object and ref paths).
+
+    The bounds are combinable and conjunctive. With no bound at all the whole
+    decided set comes back (still limited, see below).
+
+    Returns ``[]`` for a caller with no roles: the DENY-only model is permissive
+    there, so a bound empty set (``denied_object_ids=[]``) is exactly right.
+    Supersusers are never resolved — every call site skips the helper for one,
+    as ``build_record_permission_filter`` returns ``None`` for one.
+
+    Review correction 1: at most ``DENY_SET_BIND_LIMIT`` ids are read (one over
+    the limit is read back to detect the overflow) and anything larger answers
+    ``None``, which every caller treats as "no bound". Review correction 2: the
+    caller binds the returned list as an array parameter
+    (``CAST(:denied_object_ids AS UUID[])``), never as an inlined literal list —
+    PostgreSQL evaluates ``= ANY(array)`` with a hash table once the array has
+    more than a handful of elements, and the statement text stays constant so the
+    plan cache keeps working.
+
+    An exception raised by the statement propagates. It is never turned into
+    ``[]`` or ``None``: either would widen access.
+    """
+    if object_type_ids is not None and not object_type_ids:
+        return []
+    if object_ids is not None and not object_ids:
+        return []
+
+    if role_ids is None:
+        role_ids = await _resolve_user_role_ids(db, user_id)
+    if not role_ids:
+        return []
+
+    scope_sql: list[str] = []
+    params: dict[str, object] = {
+        "role_ids": role_ids,
+        "bind_limit": DENY_SET_BIND_LIMIT + 1,
+    }
+    if object_type_ids is not None:
+        scope_sql.append(
+            "decided.record_id IN (SELECT scoped.id FROM objects scoped "
+            "WHERE scoped.object_type_id = ANY(CAST(:scope_object_type_ids AS UUID[])))"
+        )
+        params["scope_object_type_ids"] = list(object_type_ids)
+    if schema_id is not None:
+        scope_sql.append(
+            "decided.record_id IN (SELECT scoped.id FROM objects scoped "
+            "JOIN object_types scoped_type ON scoped_type.id = scoped.object_type_id "
+            "WHERE scoped_type.schema_id = CAST(:scope_schema_id AS UUID))"
+        )
+        params["scope_schema_id"] = str(schema_id)
+    if object_ids is not None:
+        scope_sql.append(
+            "decided.record_id = ANY(CAST(:scope_object_ids AS UUID[]))"
+        )
+        params["scope_object_ids"] = list(object_ids)
+
+    where = f" WHERE {' AND '.join(scope_sql)}" if scope_sql else ""
+    statement = (
+        f"SELECT decided.record_id FROM "
+        f"{_denied_record_ids_sql('object', action)} decided{where} "
+        "LIMIT :bind_limit"
+    )
+    rows = (await db.execute(text(statement), params)).scalars().all()
+    if len(rows) > DENY_SET_BIND_LIMIT:
+        return None
+    return list(rows)
+
+
 async def build_record_permission_filter(
     db: AsyncSession,
     user_id: str,
@@ -1278,6 +1469,8 @@ async def build_record_permission_filter(
     alias: str | None = None,
     role_ids: list[uuid.UUID] | None = None,
     action: str = "read",
+    *,
+    denied_object_ids: list[uuid.UUID] | None = None,
 ):
     """Build a SQL WHERE clause that filters to records the user may see.
 
@@ -1316,9 +1509,26 @@ async def build_record_permission_filter(
     list-visibility case). It is expanded through `_expand_action` (D-08), so
     asking for `update` also honours a stored `write` DENY. `delete` stays a
     singleton.
+
+    `denied_object_ids` is the request-scoped object DENY set from
+    :func:`resolve_object_deny_set`, bound as one array parameter. When it is
+    not ``None`` (an empty list included — it means "nothing is denied in this
+    scope") the object level becomes a membership test and the clause carries no
+    object-level ``(SELECT rp.record_id …)`` sub-select. The **container** levels
+    (object_type / schema / source) keep their decided-set sub-selects: they are
+    near-empty in the measured profiles and are not the measured cost, so
+    bounding them would buy nothing and add a second scope to reason about. Pass
+    the set only where the statement's row set is provably inside the scope;
+    every caller without a provable scope passes nothing and gets today's SQL
+    byte-for-byte (``denied_object_ids=None``).
     """
     if entity_type not in VALID_RECORD_ENTITY_TYPES:
         raise ValueError(f"Unsupported entity_type: {entity_type}")
+    if denied_object_ids is not None and entity_type != "object":
+        raise ValueError(
+            "denied_object_ids bounds the object level only "
+            f"(got entity_type={entity_type!r})"
+        )
 
     # RLR-05 parity: superuser bypass — zero DB/cache queries, no filter applied
     if is_superuser:
@@ -1379,6 +1589,23 @@ async def build_record_permission_filter(
         # orders of magnitude. The NULL guard stays mandatory: without it a
         # NULL-extended anchor row would evaluate to NULL and drop out of both
         # this filter and the search inversion.
-        sql = f"""({table_name}.id IS NULL OR NOT ({table_name}.id = ANY {_denied_record_ids_sql("object", action)}))
+        if denied_object_ids is None:
+            object_level = (
+                f"NOT ({table_name}.id = ANY "
+                f"{_denied_record_ids_sql('object', action)})"
+            )
+        else:
+            # The request-scoped set: one evaluation per request, then a bound
+            # array on every statement that embeds this clause.
+            object_level = (
+                f"NOT ({table_name}.id = ANY("
+                "CAST(:denied_object_ids AS UUID[])))"
+            )
+        sql = f"""({table_name}.id IS NULL OR {object_level})
         AND ({table_name}.object_type_id IS NULL OR NOT ({table_name}.object_type_id = ANY {_denied_object_type_ids_sql(action)}))"""
-    return text(sql).bindparams(bindparam("role_ids", value=role_ids))
+    clause_binds = [bindparam("role_ids", value=role_ids)]
+    if denied_object_ids is not None:
+        clause_binds.append(
+            bindparam("denied_object_ids", value=list(denied_object_ids))
+        )
+    return text(sql).bindparams(*clause_binds)

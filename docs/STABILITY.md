@@ -46,6 +46,11 @@ release, including a patch release, and a change to one of them is not a breakin
 | **The numeric limit values** — query cost and query depth, statement and wall-clock timeouts, request rate limits, request size limits | The numbers are operational tuning: they exist to protect an installation and may be lowered or raised in a patch release. The distinction is deliberate — the **machine-readable error codes** that these limits produce are part of the promise (see *Operator Interfaces Under the Promise*), while the numbers behind them are not. |
 | **The Helm chart's values and template surface** | The chart's keys and templates are a deployment reference for a local single-node cluster, not a versioning interface. See *Installation Scope and Version Boundary*. |
 
+The object hooks (`on_object_created`, `on_object_updated`, `on_object_ref_created`,
+`on_object_ref_deleted`) run inside the writing transaction, before it commits. A CSV import whose
+block fails and is retried row by row can therefore deliver a hook for the same row more than once
+(**at-least-once** delivery) — a subscriber must be idempotent.
+
 ## Installation Scope and Version Boundary
 
 - **Version line.** Only the latest 1.x release line is supported. A fix for an older 1.x release is
@@ -98,3 +103,28 @@ the surface, the replacement, and the release that will remove it; the changelog
 each release and is the record to look for when you plan an upgrade. Because the announcement
 precedes the removal by at least a major version, a deprecation is a warning you can act on, not a
 surprise in a patch release.
+
+## Exceptions in the 1.x line
+
+An exception to the compatibility promise above is possible within the 1.x line, but only as a
+**named exception**. It is announced in the release notes with its reason and its compensation, it
+never replaces a deprecation, and the deprecation promise above stays in force unchanged. A change
+to a promised surface that is not named this way is a defect, not an exception.
+
+For 1.0.2 the exceptions are:
+
+- **The three container `DELETE` routes answer `202 Accepted` instead of `204 No Content`.**
+  `DELETE /object-types/{id}`, `DELETE /schemas/{id}` and `DELETE /sources/{id}` are documented in
+  the API reference. The reason: a large delete outlasts the gateway's 60-second read timeout, so
+  the caller used to receive `504` while the database was still working. The compensation: the
+  delete runs as a task, the response carries the task id and a `Location` header, the task list
+  shows its progress, and every decision the request itself can make keeps its meaning — `404` for
+  a missing container, `403` and record-level deny rules as before, and `409` when the container is
+  locked or another delete of it is already running. A client that waited for `204` follows the
+  task to its terminal state instead.
+- **The query surface grew additively.** Sorting by any attribute and by several fields, relative
+  date expressions, a total count for a filtered set, grouping by one attribute and numeric or time
+  aggregates add behaviour without changing a documented one; an existing request answers as it
+  did before. Adding a capability is not an exception by itself — it is named here because it
+  extends a documented surface within a patch release, and a reader of this promise should be able
+  to see the whole of what 1.0.2 changed about it.

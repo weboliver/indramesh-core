@@ -49,6 +49,27 @@ case "$SELECTOR" in
   *) usage ;;
 esac
 
+# Phase 331.3 (TUNE-02): a recreate reads the file chain Compose resolves. When
+# optimization.sh tuned this stack, its generated overlay must be in
+# COMPOSE_FILE (the caller's environment or the project .env), or the recreate
+# drops the tuned worker count and environment while the ALTER SYSTEM
+# parameters stay. Warn, do not abort.
+_compose_file="${COMPOSE_FILE:-}"
+if [ -z "$_compose_file" ] && [ -f .env ]; then
+  _compose_file="$(sed -n 's/^COMPOSE_FILE=//p' .env | tail -n 1)"
+fi
+if [ -f docker-compose.optimization.yml ]; then
+  if ! ( set -f; IFS=:; for _entry in $_compose_file; do
+            case "$_entry" in
+              docker-compose.optimization.yml|*/docker-compose.optimization.yml) exit 0 ;;
+            esac
+          done; exit 1 ); then
+    echo "rebuild: WARNING: docker-compose.optimization.yml exists but COMPOSE_FILE does not name it." >&2
+    echo "rebuild:          this recreate would drop the tuned worker count and environment." >&2
+    echo "rebuild:          set COMPOSE_FILE=docker-compose.yml:docker-compose.optimization.yml in .env first." >&2
+  fi
+fi
+
 echo "rebuild: building ${RECREATE_TARGETS[*]}${NO_CACHE_FLAG:+ (--no-cache)}"
 docker compose build "${NO_CACHE_FLAG[@]}" "${RECREATE_TARGETS[@]}"
 

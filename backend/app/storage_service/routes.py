@@ -1,3 +1,5 @@
+import os
+
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 
@@ -9,8 +11,10 @@ from app.storage_service.paths import (
 )
 from app.storage_service.settings import settings
 from app.storage_service.storage import (
+    BLOB_LIST_DEFAULT_LIMIT,
     delete_blob,
     iterfile_from_open_file,
+    list_blob_page,
     write_blob_atomic,
 )
 
@@ -33,6 +37,29 @@ def _final_path(bucket: str, key: str) -> str:
     path = resolve_shard_path(settings.storage_blob_root, bucket, key)
     assert_contained(path, settings.storage_blob_root)
     return path
+
+
+@router.get("/buckets/{bucket}/keys")
+async def list_blobs(
+    bucket: str,
+    after: str | None = None,
+    limit: int = BLOB_LIST_DEFAULT_LIMIT,
+) -> dict:
+    """Read-only bucket inventory: keys with mtime and size, never content.
+
+    The bucket is validated FIRST (404) and the root is asserted contained (400)
+    before anything is enumerated, exactly like ``_reject_invalid_request()``.
+    """
+    try:
+        validate_bucket(bucket, settings.storage_bucket)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="bucket not found")
+    bucket_root = os.path.join(settings.storage_blob_root, bucket)
+    try:
+        assert_contained(bucket_root, settings.storage_blob_root)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="invalid path")
+    return list_blob_page(bucket_root, after=after, limit=limit)
 
 
 @router.put("/buckets/{bucket}/keys/{key}")

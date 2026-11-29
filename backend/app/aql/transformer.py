@@ -1,7 +1,28 @@
 from lark import Tree, Token
 from lark.visitors import Transformer
-from app.aql.schemas import CompileOutput, AttrCondition, ObjectTypeCondition, HavingCondition
+from app.aql.schemas import (
+    CompileOutput,
+    AttrCondition,
+    ObjectTypeCondition,
+    HavingCondition,
+    OrderKey,
+)
 from app.aql.errors import AQLValidationError
+from app.aql.date_fns import DATE_FUNCTIONS, parse_offsets
+
+
+#: The system sort words. Only an *unquoted* occurrence folds onto these (and
+#: keeps its system meaning); a quoted occurrence is an attribute name.
+_SYSTEM_ORDER_FIELDS = ("name", "created", "updated")
+
+#: Grammar terminal DATE_FN is case-insensitive; this maps a matched spelling
+#: onto the canonical function name that `resolve_date_fn` validates against.
+_DATE_FN_CANONICAL = {name.lower(): name for name in DATE_FUNCTIONS}
+
+#: Every leaf condition shape in the intermediate tree. Used by BOTH the
+#: flattening pass and the bare-leaf normalization — a single tuple, because a
+#: leaf missing from one of them silently loses its condition.
+_LEAF_TYPES = ("attribute", "objecttype", "having", "system_date")
 
 
 _OPERATOR_MAP = {
@@ -99,6 +120,22 @@ def _tree_to_dict(tree: Tree, negate_stack: list[bool]) -> dict:
         }
         return state
 
+    if tree.data == "system_date_condition":
+        # children: [Token('SYSTEM_DATE_FIELD', created|updated), Token('CMP_OP'), Tree('value')]
+        # D-14: `created`/`updated` map onto Object.created_at/updated_at, never
+        # onto the Created/Updated system attributes, so the condition also
+        # covers objects that never received those values.
+        field_token = tree.children[0]
+        op_token = tree.children[1]
+        val_token = tree.children[2]
+        return {
+            "type": "system_date",
+            "field": str(field_token).lower(),
+            "op": str(op_token),
+            "value": _extract_value(val_token),
+            "negate": current_negate,
+        }
+
     if tree.data == "objecttype_condition":
         # OBJECTTYPE_KW/OBJECTTYPE_AND_CHILDREN_KW are named terminals and stay
         # in the tree. Three shapes:
@@ -179,13 +216,39 @@ def _extract_string(token: Token | Tree) -> str:
     return raw
 
 
-def _extract_value(token: Token | Tree) -> str | int | float | bool:
+def _extract_date_fn(tree: Tree) -> dict:
+    """Build the structured placeholder for one ``date_fn`` value node.
+
+    The placeholder never carries a rendered string: a relative date must be
+    resolved exactly once, at the AQL boundary (D-13), by the resolver. Keeping
+    the tree structured is also what separates `"Due" >= now(-7d)` (a function)
+    from `"Text" = "now(-7d)"` (a plain STRING value).
+    """
+    name_token = tree.children[0]
+    canonical = _DATE_FN_CANONICAL.get(str(name_token).lower())
+    if canonical is None:
+        raise AQLValidationError(
+            f"Unknown date function '{name_token}'. Valid functions: "
+            f"{', '.join(DATE_FUNCTIONS)}."
+        )
+    offsets: list[list[int | str]] = []
+    for child in tree.children[1:]:
+        if isinstance(child, Token) and child.type == "OFFSET":
+            value, unit = parse_offsets([str(child)])[0]
+            offsets.append([value, unit])
+    return {"_date_fn": canonical, "offsets": offsets}
+
+
+def _extract_value(token: Token | Tree) -> str | int | float | bool | dict:
     """Extract a typed Python value from a value node."""
     if isinstance(token, Tree):
         # `value: STRING | NUMBER | BOOL` is not `?`-prefixed, so the parser always
         # wraps the actual token in a `Tree('value', [Token(...)])` — unwrap it first,
         # otherwise str(token) stringifies to Lark's Tree repr, not the real value.
-        token = token.children[0]
+        child = token.children[0]
+        if isinstance(child, Tree) and child.data == "date_fn":
+            return _extract_date_fn(child)
+        token = child
     raw = str(token)
     # STRING token (quoted)
     if raw.startswith('"'):
@@ -220,7 +283,7 @@ def _flatten_tree(node: dict) -> dict:
 
     for child in children:
         flat = _flatten_tree(child)
-        if flat.get("type") in ("attribute", "objecttype", "having"):
+        if flat.get("type") in _LEAF_TYPES:
             conditions.append(flat)
         elif "op" in flat and flat["op"] in ("AND", "OR"):
             groups.append(flat)
@@ -232,26 +295,93 @@ def _flatten_tree(node: dict) -> dict:
     return node
 
 
-def _extract_order_by(tree: Tree) -> tuple[str | None, str | None]:
-    """Extract ORDER BY name/direction from the top-level `query` Tree.
+def _order_field_node(node) -> Tree | None:
+    """Return the ``order_field`` Tree inside an ``order_key``/``order_field`` node."""
+    if not isinstance(node, Tree):
+        return None
+    if node.data == "order_field":
+        return node
+    if node.data == "order_key":
+        for child in node.children:
+            if isinstance(child, Tree) and child.data == "order_field":
+                return child
+    return None
+
+
+def _order_key_direction(node) -> str:
+    """The ORDER_DIRECTION token inside an ``order_key`` node, default "ASC"."""
+    if isinstance(node, Tree):
+        for child in node.children:
+            if isinstance(child, Token) and child.type == "ORDER_DIRECTION":
+                return str(child).upper()
+    return "ASC"
+
+
+def _make_order_key(token: Token, direction: str) -> OrderKey:
+    """Build one OrderKey from its field token, applying the quoting rule.
+
+    A quoted STRING is de-quoted and kept character-exactly (attribute names are
+    case-sensitive); an unquoted NAME folds onto the lowercase system word only
+    when it is one of ``name``/``created``/``updated``. Everything else keeps
+    its spelling — the resolver prefixes it as an attribute reference.
+    """
+    raw = str(token)
+    quoted = token.type == "STRING"
+    if quoted:
+        raw = raw[1:-1]
+    elif raw.lower() in _SYSTEM_ORDER_FIELDS:
+        raw = raw.lower()
+    return OrderKey(raw=raw, quoted=quoted, direction=direction)
+
+
+def _extract_order_keys(tree: Tree) -> list[OrderKey]:
+    """Extract every ORDER BY key from the top-level `query` Tree, in order.
 
     `query: expression order_by?` — the second child, if present, is the
-    `order_by` Tree (`"ORDER" "BY" NAME ORDER_DIRECTION?`). Grammar literals
-    ("ORDER", "BY") are filtered from children by Lark (anonymous string-literal
-    terminals are dropped from the tree by default), so `order_by.children` is
-    `[NAME]` or `[NAME, ORDER_DIRECTION]`.
+    `order_by` Tree (`"ORDER" "BY" order_field ORDER_DIRECTION?`). Grammar
+    literals ("ORDER", "BY") are filtered from children by Lark (anonymous
+    string-literal terminals are dropped from the tree by default), so the
+    children are the field rule and its optional direction token.
+
+    The query order is the sort priority (QRY-02).
     """
     if tree.data != "query" or len(tree.children) < 2:
-        return None, None
+        return []
     order_by_node = tree.children[1]
     if not isinstance(order_by_node, Tree) or order_by_node.data != "order_by":
+        return []
+
+    keys: list[OrderKey] = []
+    for child in order_by_node.children:
+        if isinstance(child, Token) and child.type == "ORDER_DIRECTION":
+            # Grammar shape before order_key existed: the direction token is a
+            # sibling of the field rule.
+            if keys:
+                previous = keys[-1]
+                keys[-1] = OrderKey(previous.raw, previous.quoted, str(child).upper())
+            continue
+        field_node = _order_field_node(child)
+        if field_node is None:
+            continue
+        for field_child in field_node.children:
+            if isinstance(field_child, Token):
+                keys.append(_make_order_key(field_child, _order_key_direction(child)))
+                break
+    return keys
+
+
+def _extract_order_by(tree: Tree) -> tuple[str | None, str | None]:
+    """Extract the FIRST ORDER BY key as ``(field, direction)``.
+
+    Thin wrapper over :func:`_extract_order_keys` kept for its two existing
+    callers — ``public_api/aql.py::order_way_from_tree`` and the compiler's OR
+    branch — which only need the primary key (the public envelope reports one
+    direction). A multi-key query therefore reports its first key's direction.
+    """
+    keys = _extract_order_keys(tree)
+    if not keys:
         return None, None
-    # NAME is a free-form regex terminal, not a keyword literal — lowercase it
-    # so `ORDER BY Name`/`ORDER BY NAME` are accepted the same as `ORDER BY name`,
-    # consistent with every other keyword now being case-insensitive.
-    name = str(order_by_node.children[0]).lower()
-    direction = str(order_by_node.children[1]).upper() if len(order_by_node.children) > 1 else "ASC"
-    return name, direction
+    return keys[0].raw, keys[0].direction
 
 
 def _collect_conditions(
@@ -343,7 +473,7 @@ def _collect_conditions(
         # never goes through _flatten_tree's group-wrapping branch — `flat` IS the
         # leaf condition dict itself, not a {"conditions": [...], "groups": [...]}
         # wrapper. Handle the leaf case first.
-        if node.get("type") in ("attribute", "objecttype", "having"):
+        if node.get("type") in _LEAF_TYPES:
             _collect_leaf(node)
             return
         # objectType and having (object HAVING inR/outR) leaves under an OR node
@@ -400,7 +530,7 @@ def _ensure_filter_tree_shape(flat: dict) -> dict:
     other leaf; a bare inR/outR nested condition with a single attribute leaf
     and no explicit objectType — Plan 03 — exposed this).
     """
-    if flat.get("type") in ("attribute", "objecttype", "having"):
+    if flat.get("type") in _LEAF_TYPES:
         return {"op": "AND", "conditions": [flat], "groups": []}
     return flat
 
@@ -408,6 +538,7 @@ def _ensure_filter_tree_shape(flat: dict) -> dict:
 def transform(tree: Tree) -> CompileOutput:
     """Convert a parsed Lark Tree into CompileOutput with unresolved names."""
     negate_stack = [False]
+    order_keys = _extract_order_keys(tree)
     order_by, order_direction = _extract_order_by(tree)
     intermediate = _tree_to_dict(tree, negate_stack)
     flat = _flatten_tree(intermediate)
@@ -433,6 +564,7 @@ def transform(tree: Tree) -> CompileOutput:
         object_type=object_type,
         order_by=order_by,
         order_direction=order_direction,
+        order_keys=order_keys,
         conditions=attr_conditions,
         having_conditions=having_conditions,
     )

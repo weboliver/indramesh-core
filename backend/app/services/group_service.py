@@ -297,6 +297,17 @@ async def assign_group_role(
     if not role:
         raise HTTPException(status_code=404, detail="Role not found")
 
+    # SESS-06: attaching a role to a group grants it to every member, so the
+    # ceiling of direct role assignment applies before anything is written.
+    from app.services.user_admin_service import assert_actor_may_grant_roles
+
+    await assert_actor_may_grant_roles(
+        db,
+        [role_id],
+        actor_id,
+        detail="Not authorized. Cannot attach a role that grants permissions you do not hold.",
+    )
+
     group_role = GroupRole(group_id=group_id, role_id=role_id)
     db.add(group_role)
     try:

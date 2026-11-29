@@ -287,6 +287,39 @@ def resolve_template_classification(
     }
 
 
+async def _requested_family_ids(
+    db: AsyncSession,
+    *,
+    confidentiality=UNSET,
+    personal_data=UNSET,
+    export_control=UNSET,
+) -> dict[str, list[uuid.UUID]]:
+    """The requested label-id set per family (``UNSET`` means untouched).
+
+    Extracted from ``set_labels`` so the write and the no-change comparison
+    build their request from the same construction and cannot drift: ``None``
+    and ``[]``/``False`` clear a family, ``personal_data: null`` arrives as
+    ``UNSET`` (``classification_kwargs`` drops it) and means "unchanged".
+    """
+    requested: dict[str, list[uuid.UUID]] = {}
+    if confidentiality is not UNSET:
+        requested[FAMILY_CONFIDENTIALITY] = (
+            [] if confidentiality is None else [_as_uuid(confidentiality)]
+        )
+    if export_control is not UNSET:
+        requested[FAMILY_EXPORT_CONTROL] = (
+            []
+            if export_control is None
+            else list(dict.fromkeys(_as_uuid(label_id) for label_id in export_control))
+        )
+    if personal_data is not UNSET:
+        if personal_data:
+            requested[FAMILY_PERSONAL_DATA] = [(await _personal_data_label(db)).id]
+        else:
+            requested[FAMILY_PERSONAL_DATA] = []
+    return requested
+
+
 async def set_labels(
     db: AsyncSession,
     target_kind: str,
@@ -323,22 +356,12 @@ async def set_labels(
 
     old_refs = (await load_classifications(db, target_kind, [target_uuid]))[target_uuid]
 
-    requested: dict[str, list[uuid.UUID]] = {}
-    if confidentiality is not UNSET:
-        requested[FAMILY_CONFIDENTIALITY] = (
-            [] if confidentiality is None else [_as_uuid(confidentiality)]
-        )
-    if export_control is not UNSET:
-        requested[FAMILY_EXPORT_CONTROL] = (
-            []
-            if export_control is None
-            else list(dict.fromkeys(_as_uuid(label_id) for label_id in export_control))
-        )
-    if personal_data is not UNSET:
-        if personal_data:
-            requested[FAMILY_PERSONAL_DATA] = [(await _personal_data_label(db)).id]
-        else:
-            requested[FAMILY_PERSONAL_DATA] = []
+    requested = await _requested_family_ids(
+        db,
+        confidentiality=confidentiality,
+        personal_data=personal_data,
+        export_control=export_control,
+    )
 
     if not requested:
         return old_refs, old_refs
@@ -452,6 +475,33 @@ def classification_kwargs(data, *, partial: bool) -> dict:
 def classification_audit_keys(refs: list[dict]) -> list[str]:
     """Stable ``family/key`` keys for the audit diff."""
     return sorted(f"{ref['family']}/{ref['key']}" for ref in refs)
+
+
+async def classification_fields_differ(
+    db: AsyncSession, target_kind: str, target_id: uuid.UUID, data
+) -> bool:
+    """Would the supplied classification fields actually change the labels?
+
+    A PATCH that resends the target's current labels is not an edit (D-02:
+    "Felder identisch, alle Werte No-ops"). The requested families come from
+    ``_requested_family_ids`` — the same construction ``set_labels`` writes — so
+    the comparison cannot drift from the write; a family the payload omits (or
+    ``personal_data: null``) is not compared.
+    """
+    requested = await _requested_family_ids(
+        db, **classification_kwargs(data, partial=True)
+    )
+    if not requested:
+        return False
+    target_uuid = _as_uuid(target_id)
+    current = (await load_classifications(db, target_kind, [target_uuid]))[target_uuid]
+    current_by_family: dict[str, set[uuid.UUID]] = {}
+    for ref in current:
+        current_by_family.setdefault(ref["family"], set()).add(ref["label_id"])
+    return any(
+        current_by_family.get(family, set()) != set(label_ids)
+        for family, label_ids in requested.items()
+    )
 
 
 async def list_families(db: AsyncSession, lang: str | None = None) -> list[dict]:

@@ -61,6 +61,19 @@ import re
 #        can run the same outbound-target policy the core uses (SSRF guard).
 #        Additive and optional; the pinned snapshot in
 #        backend/tests/test_plugin_manifest.py was updated with this line.
+#   1.0  v24 object block write: the SDK facade exports apply_object_changes
+#        with the ObjectChangesApply/ObjectValueOp/ObjectRefOp inputs and an
+#        AppliedObjectChanges result, so a plugin writes one Object with all
+#        its values and references in one Core transaction. Additive and
+#        optional; CORE_API_VERSION stays 1.0.0 by D-03, and the pinned
+#        snapshot in backend/tests/test_plugin_manifest.py was updated with
+#        this line.
+#   1.0  v24 object block bound: the facade also exports
+#        OBJECT_CHANGES_OPERATION_LIMIT (5000) so a connector names the same
+#        per-field bound the DTO enforces in its own skip reason (332.2 D-08).
+#        Additive and optional; CORE_API_VERSION stays 1.0.0 and the pinned
+#        snapshot in backend/tests/test_plugin_manifest.py was updated with
+#        this line.
 CORE_API_VERSION = "1.0.0"
 
 _SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")

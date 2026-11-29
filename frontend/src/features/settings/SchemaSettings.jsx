@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useMemo } from 'react'
 import { useParams, Link, useNavigate } from 'react-router-dom'
 import { keepPreviousData } from '@tanstack/react-query'
 import { useSchema, useUpdateSchema, useDeleteSchema } from '../../shared/hooks/use-schemas'
@@ -40,6 +40,15 @@ import { useTranslation } from 'react-i18next'
 import { interpolateDefault } from '../../shared/lib/i18n-defaults'
 import { selectPluralKey } from '../../shared/lib/i18n'
 import { confirmDialog } from '../../shared/components/ConfirmDialog'
+import {
+  containerDeleteFailureMessage,
+  containerDeleteWatchable,
+  fetchContainerObjectCount,
+  serverErrorText,
+  useActiveContainerDeletes,
+  useContainerDeleteWatcher,
+  useForeignContainerDeletePoll,
+} from '../../shared/hooks/use-container-delete'
 
 // D-04 / UI-SPEC: Object Types first — the central schema content — followed
 // by the remaining supporting-configuration tabs in this exact order.
@@ -81,6 +90,36 @@ export default function SchemaSettingsPage() {
   const deleteSchema = useDeleteSchema()
   const saveTemplate = useCreateSchemaTemplate()
 
+  // 331.2-13: "this schema is being deleted" comes from the task list, not from
+  // a local flag — a reload shows the same state, and a user who cannot see the
+  // task sees the schema normally.
+  const { data: activeSchemaDeletes } = useActiveContainerDeletes('schema', [schemaId])
+  const activeSchemaDelete = activeSchemaDeletes?.[schemaId]
+  const [pendingSchemaDelete, setPendingSchemaDelete] = useState(null)
+  // 331.2-16 (WR-05): a delete somebody else admitted cannot be read, so it is
+  // not watched; the schema and its source are refreshed until it is gone.
+  const [foreignSchemaDelete, setForeignSchemaDelete] = useState(false)
+  useForeignContainerDeletePoll([['schemas'], ['sources']], foreignSchemaDelete)
+  useEffect(() => {
+    if (foreignSchemaDelete && !schema) setForeignSchemaDelete(false)
+  }, [schema, foreignSchemaDelete])
+  useContainerDeleteWatcher(pendingSchemaDelete?.taskId, {
+    invalidateKeys: [['schemas'], ['sources']],
+    onFinished: (task) => {
+      const name = pendingSchemaDelete?.name
+      setPendingSchemaDelete(null)
+      if (task.current_status === 'SUCCESS' || task.current_status === 'PARTIAL_SUCCESS') {
+        showToast(interpolateDefault(t('toasts.schemas.deleted', 'Schema "{{name}}" deleted.'), { name }), { type: 'success' })
+        navigate('/configuration/sources')
+        return
+      }
+      showToast(
+        containerDeleteFailureMessage(task, t('toasts.schemas.delete_failed', 'Failed to delete schema.')),
+        { type: 'error' }
+      )
+    },
+  })
+
   const [isSaveTemplateOpen, setIsSaveTemplateOpen] = useState(false)
   const [isSavingTemplate, setIsSavingTemplate] = useState(false)
   const [saveTemplateError, setSaveTemplateError] = useState(null)
@@ -106,23 +145,46 @@ export default function SchemaSettingsPage() {
    if (!schema) return <div className="text-destructive p-6">{t('settings.schemas.not_found', 'Schema not found')}</div>
 
   const handleDelete = async () => {
-     if (await confirmDialog({ message: t('settings.schemas.confirm_delete', 'Delete schema?'), danger: true })) {
-      deleteSchema.mutate(schema.id, {
-        onSuccess: () => {
-           showToast(interpolateDefault(t('toasts.schemas.deleted', 'Schema "{{name}}" deleted.'), { name: schema.name }), { type: 'success' })
-          navigate('/configuration/sources')
-        },
-        onError: (err) => {
-           // 290 D-15: a 409 means a member ObjectType is still externally
-           // managed — detaching in the connector is the way out.
-           showToast(
-             err?.response?.status === 409
-               ? t('common.delete_externally_managed', 'Externally managed — detach in the connector before deleting.')
-               : t('toasts.schemas.delete_failed', 'Failed to delete schema.'),
-             { type: 'error' }
-           )
+    let objectCount = null
+    try {
+      objectCount = await fetchContainerObjectCount('schema', schema.id)
+    } catch {
+      objectCount = null
+    }
+    const message = objectCount === null
+      ? interpolateDefault(t('common.confirm_delete_named', 'Delete "{{name}}"? This cannot be undone.'), { name: schema.name })
+      : interpolateDefault(
+        t('settings.schemas.confirm_delete', 'Delete schema "{{name}}"? Objects to remove: {{count}}.'),
+        { name: schema.name, count: objectCount }
+      )
+    if (!(await confirmDialog({ message, danger: true }))) return
+    try {
+      const task = await deleteSchema.mutateAsync(schema.id)
+      if (!containerDeleteWatchable(task)) {
+        setForeignSchemaDelete(true)
+        showToast(
+          t('common.delete_already_running', 'A delete of this container is already running — the list refreshes when it finishes.'),
+          { type: 'error', duration: 8000 }
+        )
+        return
+      }
+      setPendingSchemaDelete({ taskId: task.task_id, name: schema.name })
+      showToast(t('common.delete_started', 'Deletion started — the task runs in the background.'), {
+        type: 'success',
+        duration: 8000,
+        action: {
+          label: t('common.view_task', 'View task'),
+          onClick: () => navigate(`/tasks/${task.task_id}`),
         },
       })
+    } catch (err) {
+      // 290 D-15: a 409 means a member ObjectType is still externally managed —
+      // detaching in the connector is the way out. Any other server message is
+      // shown verbatim (a 409 while the container is being deleted names that).
+      showToast(
+        serverErrorText(err, t('toasts.schemas.delete_failed', 'Failed to delete schema.')),
+        { type: 'error' }
+      )
     }
   }
 
@@ -168,6 +230,7 @@ export default function SchemaSettingsPage() {
         onOpenPermissions={() => setPermDialogOpen(true)}
         onOpenSaveTemplate={() => setIsSaveTemplateOpen(true)}
         onDelete={handleDelete}
+        activeDelete={activeSchemaDelete}
       />
 
       {/* Tabs */}
@@ -246,7 +309,7 @@ export default function SchemaSettingsPage() {
 /* ─── Schema Overview (D-01..D-04): identity, source, native key generator
    (with Phase-246 rename confirmation), API-derived Object Type total, and
    secondary/destructive actions ─── */
-function SchemaOverview({ schema, schemaId, updateSchema, onOpenPermissions, onOpenSaveTemplate, onDelete }) {
+function SchemaOverview({ schema, schemaId, updateSchema, onOpenPermissions, onOpenSaveTemplate, onDelete, activeDelete }) {
   const { t } = useTranslation()
   const { data: source, isLoading: sourceLoading } = useSource(schema.source_id)
   // Reuses the Object Types tab's own paginated query contract (includeTotal)
@@ -430,12 +493,20 @@ function SchemaOverview({ schema, schemaId, updateSchema, onOpenPermissions, onO
               {t('settings.schema.overview.destructive_title', 'Delete this schema')}
             </h4>
             <p className="text-xs text-muted-foreground">
-              {t('settings.schema.overview.destructive_description', 'This removes the schema and all its object types, objects, and settings. This cannot be undone.')}
+              {activeDelete
+                ? t('settings.schema.overview.deleting_description', 'The delete task is running; this schema disappears when it ends.')
+                : t('settings.schema.overview.destructive_description', 'This removes the schema and all its object types, objects, and settings. This cannot be undone.')}
             </p>
           </div>
-          <Button type="button" variant="destructive" size="sm" onClick={onDelete} data-testid="schema-delete-button">
-            {t('common.delete', 'Delete')}
-          </Button>
+          {activeDelete ? (
+            <span className="text-sm text-muted-foreground" data-testid="schema-deleting">
+              {t('common.deleting', 'Deleting…')}
+            </span>
+          ) : (
+            <Button type="button" variant="destructive" size="sm" onClick={onDelete} data-testid="schema-delete-button">
+              {t('common.delete', 'Delete')}
+            </Button>
+          )}
         </div>
       </div>
     </div>
@@ -865,6 +936,7 @@ function IconsTab({ schemaId }) {
 /* ─── Object Types Tab ─── */
 function ObjectTypesTab({ schemaId }) {
   const { t } = useTranslation()
+  const navigate = useNavigate()
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(25)
   const [search, setSearch] = useState('')
@@ -886,19 +958,102 @@ function ObjectTypesTab({ schemaId }) {
     extraParams: debouncedSearch ? { name: debouncedSearch } : {},
     placeholderData: keepPreviousData,
   })
-  const objectTypes = otData?.items || []
+  const objectTypes = useMemo(() => otData?.items || [], [otData])
   const total = otData?.total || 0
   const createObjectType = useCreateObjectType()
   const deleteObjectType = useDeleteObjectType()
+
+  // 331.2-13: a type under deletion comes from the task list; its row shows the
+  // state instead of the delete button, and the list refreshes when the task
+  // ends (success or failure).
+  const { data: activeDeletes } = useActiveContainerDeletes(
+    'object_type',
+    objectTypes.map((objectType) => objectType.id)
+  )
+  const [pendingDelete, setPendingDelete] = useState(null)
+  // 331.2-16 (WR-05): a foreign delete of one of these types is not readable;
+  // the object-type list refreshes until the row is gone.
+  const [foreignDeleteId, setForeignDeleteId] = useState(null)
+  useForeignContainerDeletePoll([['object-types']], !!foreignDeleteId)
+  useEffect(() => {
+    if (
+      foreignDeleteId &&
+      !objectTypes.some((objectType) => objectType.id === foreignDeleteId)
+    ) {
+      setForeignDeleteId(null)
+    }
+  }, [objectTypes, foreignDeleteId])
+  useContainerDeleteWatcher(pendingDelete?.taskId, {
+    invalidateKeys: [['object-types']],
+    onFinished: (task) => {
+      const name = pendingDelete?.name
+      setPendingDelete(null)
+      if (task.current_status === 'SUCCESS' || task.current_status === 'PARTIAL_SUCCESS') {
+        showToast(interpolateDefault(t('toasts.object_types.deleted', 'Object type "{{name}}" deleted.'), { name }), { type: 'success' })
+        return
+      }
+      showToast(
+        containerDeleteFailureMessage(task, t('toasts.object_types.delete_failed', 'Failed to delete object type.')),
+        { type: 'error' }
+      )
+    },
+  })
 
   const [newOtName, setNewOtName] = useState('')
   const [showCreateOt, setShowCreateOt] = useState(false)
 
   const handleCreateOt = async (e) => {
     e.preventDefault()
-    await createObjectType.mutateAsync({ schema_id: schemaId, name: newOtName })
-    setNewOtName('')
-    setShowCreateOt(false)
+    try {
+      await createObjectType.mutateAsync({ schema_id: schemaId, name: newOtName })
+      setNewOtName('')
+      setShowCreateOt(false)
+    } catch (err) {
+      // A 409 while this schema is being deleted names that in the server
+      // message; show it verbatim instead of a generic failure.
+      showToast(serverErrorText(err, t('common.error_generic', 'Something went wrong. Please try again.')), { type: 'error' })
+    }
+  }
+
+  const handleDeleteObjectType = async (objectType) => {
+    let objectCount = null
+    try {
+      objectCount = await fetchContainerObjectCount('object_type', objectType.id)
+    } catch {
+      objectCount = null
+    }
+    const message = objectCount === null
+      ? interpolateDefault(t('common.confirm_delete_named', 'Delete "{{name}}"? This cannot be undone.'), { name: objectType.name })
+      : interpolateDefault(
+        t('settings.schema.confirm_delete_object_type', 'Delete object type "{{name}}"? Objects to remove: {{count}}.'),
+        { name: objectType.name, count: objectCount }
+      )
+    if (!(await confirmDialog({ message, danger: true }))) return
+    try {
+      const task = await deleteObjectType.mutateAsync(objectType.id)
+      if (!containerDeleteWatchable(task)) {
+        setForeignDeleteId(objectType.id)
+        showToast(
+          t('common.delete_already_running', 'A delete of this container is already running — the list refreshes when it finishes.'),
+          { type: 'error', duration: 8000 }
+        )
+        return
+      }
+      setPendingDelete({ taskId: task.task_id, name: objectType.name })
+      showToast(t('common.delete_started', 'Deletion started — the task runs in the background.'), {
+        type: 'success',
+        duration: 8000,
+        action: {
+          label: t('common.view_task', 'View task'),
+          onClick: () => navigate(`/tasks/${task.task_id}`),
+        },
+      })
+    } catch (err) {
+      showToast(
+        serverErrorText(err, t('toasts.object_types.delete_failed', 'Failed to delete object type.')),
+        { type: 'error' }
+      )
+    }
   }
 
   if (isLoading) return <TableSkeleton rows={6} cols={1} />
@@ -955,9 +1110,15 @@ function ObjectTypesTab({ schemaId }) {
                   </Link>
                  </td>
                  <td className="px-4 py-3 text-right">
-                   <Button type="button" variant="destructive" size="sm" onClick={async () => { if (await confirmDialog({ message: t('settings.schema.confirm_delete_object_type', 'Delete object type?'), danger: true })) deleteObjectType.mutate(ot.id, { onError: (err) => showToast(err?.response?.status === 409 ? t('common.delete_externally_managed', 'Externally managed — detach in the connector before deleting.') : t('common.error_generic', 'Something went wrong. Please try again.'), { type: 'error' }) }) }}>
-                     {t('common.delete', 'Delete')}
-                  </Button>
+                   {activeDeletes?.[ot.id] ? (
+                     <span className="text-xs text-muted-foreground" data-testid="object-type-deleting">
+                       {t('common.deleting', 'Deleting…')}
+                     </span>
+                   ) : (
+                     <Button type="button" variant="destructive" size="sm" onClick={() => handleDeleteObjectType(ot)}>
+                       {t('common.delete', 'Delete')}
+                     </Button>
+                   )}
                 </td>
               </tr>
             ))}

@@ -1,4 +1,5 @@
 import logging
+import json
 import os
 import tempfile
 import uuid
@@ -17,6 +18,7 @@ from app.schemas.crud import (
 )
 from app.schemas.auth import UserResponse
 from app.services.auth_service import get_current_user, require_permission
+from app.services.import_report import parse_report, report_summary
 from app.services.import_service import (
     create_import, list_imports, get_import as get_import_svc,
     update_import as update_import_svc, delete_import as delete_import_svc
@@ -96,7 +98,25 @@ async def list_imports_route(
 ):
     items, total = await list_imports(db, skip=skip, limit=limit)
     response.headers["X-Total-Count"] = str(total)
-    return items
+
+    # Project error_message to counters + an error count, so a run with a very
+    # long error list cannot bloat every list response. The projection happens on
+    # a per-item copy: import_service.list_imports returns ORM instances on a
+    # cache miss and jsonable_encoder dicts on a cache hit, and assigning onto
+    # the item itself would either fail on the dicts or dirty the managed Import
+    # row so a later flush persisted the projection over the full report.
+    projected: List[ImportResponse] = []
+    for item in items:
+        resp = ImportResponse.model_validate(item)
+        if resp.error_message is not None:
+            resp = resp.model_copy(update={
+                "error_message": json.dumps(
+                    report_summary(parse_report(resp.error_message)),
+                    ensure_ascii=False,
+                )
+            })
+        projected.append(resp)
+    return projected
 
 
 @router.get("/{import_id}", response_model=ImportResponse)

@@ -393,6 +393,12 @@ async def admit_plugin_task(
 PROGRESS_WRITE_DELTA_THRESHOLD = 100
 PROGRESS_WRITE_ELAPSED_SECONDS = 2
 
+#: 331.2-16 (WR-07): the ARQ job id of a container delete, derived from its
+#: task id. Lives here because this module produces the job; the delete service
+#: reads its own job's status through the same constant, so the two can never
+#: drift apart.
+CONTAINER_DELETE_JOB_ID_PREFIX = "container_delete_"
+
 async def enqueue_task_job(pool, tasktype: str, task_id: str, scope, export_definition_id: str | None = None, import_definition_id: str | None = None, _job_id: str | None = None) -> None:
     """Enqueue the ARQ job for a Task, using each worker function's real positional-argument
     contract (see app/worker.py). `scope` must expose source_id/schema_id/target_id — a Task
@@ -426,6 +432,16 @@ async def enqueue_task_job(pool, tasktype: str, task_id: str, scope, export_defi
             await pool.enqueue_job(
                 "schema_reindex_job", str(scope.schema_id), task_id, _job_id=f"reindex_schema_{task_id}"
             )
+    elif tasktype == TaskType.DELETE.value:
+        # 331.2-13 (PERF-FIX-08): the container delete runs in the worker. The
+        # job id is task-scoped (never entity-scoped) because ARQ dedupes
+        # against its 24 h result cache — an entity-scoped id would silently
+        # drop a later delete of a re-created container.
+        await pool.enqueue_job(
+            "container_delete_job",
+            task_id,
+            _job_id=f"{CONTAINER_DELETE_JOB_ID_PREFIX}{task_id}",
+        )
     else:
         # Phase 286 (PLUGTASK-03/PLUGTASK-04): a declared plugin task type
         # dispatches through the one static Core-owned generic worker wrapper.
@@ -488,6 +504,15 @@ async def create_task(
     # Core tasktype is a no-op and ignores the context entirely.
     await admit_plugin_task(db, task_data, admission_context=admission_context)
 
+    # 331.2-13 (PERF-FIX-08): starting work that targets a container under
+    # deletion is refused here, at admission — never on the hot write path. The
+    # import is function-local: container_delete_service imports create_task.
+    from app.services.container_delete_service import (
+        assert_task_scope_not_under_deletion,
+    )
+
+    await assert_task_scope_not_under_deletion(db, task_data)
+
     resolved_creator_id = (
         actor_id if creator_id is _CREATOR_FROM_ACTOR else creator_id
     )
@@ -500,6 +525,9 @@ async def create_task(
         schema_id=task_data.schema_id,
         object_type_id=task_data.object_type_id,
         target_id=task_data.target_id,
+        target_entity_type=task_data.target_entity_type,
+        target_entity_id=task_data.target_entity_id,
+        target_name=task_data.target_name,
         export_definition_id=task_data.export_definition_id,
         import_definition_id=task_data.import_definition_id,
         service_account_id=task_data.service_account_id,
@@ -550,6 +578,9 @@ async def list_tasks(
     creator_id=None,
     visible_export_ids=None,
     permanent_owner_id=None,
+    target_entity_type: str | None = None,
+    target_entity_id=None,
+    visible_delete_owner_id=None,
 ) -> tuple[List[Task], int]:
     """List tasks, optionally scoped to the caller's own export runs.
 
@@ -577,6 +608,15 @@ async def list_tasks(
     if current_status:
         query = query.where(Task.current_status == current_status)
         count_query = count_query.where(Task.current_status == current_status)
+
+    # 331.2-13 (PERF-FIX-08): the UI can ask "is this container being deleted?"
+    # after a reload with tasktype + current_status + the target columns.
+    if target_entity_type:
+        query = query.where(Task.target_entity_type == target_entity_type)
+        count_query = count_query.where(Task.target_entity_type == target_entity_type)
+    if target_entity_id is not None:
+        query = query.where(Task.target_entity_id == target_entity_id)
+        count_query = count_query.where(Task.target_entity_id == target_entity_id)
 
     if schedule_id_null is True:
         query = query.where(Task.schedule_id.is_(None))
@@ -611,6 +651,17 @@ async def list_tasks(
         export_scope = or_(*scope_terms)
         query = query.where(export_scope)
         count_query = count_query.where(export_scope)
+
+    # 331.2-13 (T-331.2-13-06): a delete task names a container other task
+    # readers may be DENY'd from. It is listed only for its creator; a
+    # superuser passes None and sees every row. Mirrors _task_is_visible.
+    if visible_delete_owner_id is not None:
+        delete_scope = or_(
+            Task.tasktype != TaskType.DELETE.value,
+            Task.creator_id == visible_delete_owner_id,
+        )
+        query = query.where(delete_scope)
+        count_query = count_query.where(delete_scope)
 
     count_result = await db.execute(count_query)
     total = count_result.scalar()
@@ -771,6 +822,17 @@ async def update_task(
             raise ValueError(
                 "tasktype cannot be changed to or from a plugin task type"
             )
+        # 331.2-13: the container delete is a Core type with a closed producer.
+        # A row may never become one (it would bypass the delete routes'
+        # record-permission gate) and a delete row may never become another
+        # type (it would orphan the delete it reports on).
+        if (
+            task.tasktype == TaskType.DELETE.value
+            or task_update.tasktype == TaskType.DELETE.value
+        ):
+            raise ValueError(
+                "tasktype cannot be changed to or from a container delete"
+            )
         task.tasktype = task_update.tasktype
     if task_update.name is not None:
         task.name = task_update.name
@@ -919,6 +981,57 @@ async def update_task_progress(
     return task
 
 
+async def reconcile_task_progress(
+    db: AsyncSession,
+    task_id: uuid.UUID,
+    *,
+    processed_objects: int,
+    total_objects: int,
+) -> Task | None:
+    """Reconcile both Task counters to the rows a run actually produced.
+
+    The ONLY writer allowed to shrink a counter (D-05): the CSV export walks a
+    live object set, so a delete between two pages can leave fewer written rows
+    than the start total published before the walk. ``update_task_progress``
+    keeps its monotonic guard for every caller; this explicit path exists so the
+    export's terminal booking can reconcile both counters to the rows actually
+    written after the file is published. Worker-only and NOT a lifecycle or
+    audited write — it writes no audit entry.
+
+    Callers must pass a consistent pair (``0 <= processed_objects <=
+    total_objects``); the whole pair is written in one flush/commit/refresh with
+    one cache invalidation, mirroring the progress writer's side effects.
+    """
+    if processed_objects < 0:
+        raise ValueError("processed_objects must not be negative in a reconcile")
+    if total_objects < 0:
+        raise ValueError("total_objects must not be negative in a reconcile")
+    if processed_objects > total_objects:
+        raise ValueError(
+            "reconcile_task_progress requires "
+            "0 <= processed_objects <= total_objects"
+        )
+
+    result = await db.execute(select(Task).where(Task.id == task_id))
+    task = result.scalar_one_or_none()
+    if not task:
+        return None
+
+    task.processed_objects = processed_objects
+    task.total_objects = total_objects
+    # Same explicit stamp/flag as update_task_progress: _utcnow() stays the sole
+    # clock seam, and flag_modified keeps SQLAlchemy's history honest when the
+    # stamp happens to equal the row's current value.
+    task.updated_at = _utcnow()
+    flag_modified(task, "updated_at")
+
+    await db.flush()
+    await db.commit()
+    await db.refresh(task)
+    await invalidate_entity_cache(ENTITY_TYPE)
+    return task
+
+
 async def delete_task(
     db: AsyncSession, task_id: uuid.UUID, actor_id: uuid.UUID | None = None
 ) -> bool:
@@ -951,6 +1064,14 @@ async def retry_task(
     retryable = (TaskStatus.FAILED.value, TaskStatus.DEAD_LETTER.value)
     if task.current_status not in retryable:
         raise ValueError("Can only retry failed tasks")
+    # 331.2-13 (PERF-FIX-08): a delete must never be replayed through the retry
+    # path. It would run with the retrier's `tasks:create` instead of the
+    # container's `delete` record permission, and enqueue_task_job would reach
+    # the plugin branch. The route maps this ValueError to 409.
+    if task.tasktype == TaskType.DELETE.value:
+        raise ValueError(
+            "A container delete cannot be retried — start the delete again"
+        )
     import_id = task.import_id
     export_id = task.export_id
     tasktype = task.tasktype

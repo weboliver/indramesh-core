@@ -46,7 +46,10 @@ class Schema(Base):
     object_types: Mapped[list["ObjectType"]] = relationship(
         "ObjectType", back_populates="schema", cascade="all, delete-orphan"
     )
-    objects: Mapped[list["Object"]] = relationship("Object", back_populates="schema", cascade="all, delete-orphan")
+    objects: Mapped[list["Object"]] = relationship(
+        "Object", back_populates="schema", cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
     statuses: Mapped[list["Status"]] = relationship("Status", back_populates="schema", cascade="all, delete-orphan")
     imports: Mapped[list["Import"]] = relationship("Import", cascade="all, delete-orphan")
     exports: Mapped[list["Export"]] = relationship("Export", cascade="all, delete-orphan")

@@ -43,6 +43,21 @@ class HavingCondition:
 
 
 @dataclass
+class OrderKey:
+    """One unresolved ORDER BY key: the spelling, its quoting, its direction.
+
+    ``quoted`` is the precedence signal the resolver needs: a bare
+    ``name``/``created``/``updated`` means the system column, the same word
+    *quoted* means an attribute of that name. ``raw`` is character-exact for a
+    quoted name (the reference is case-sensitive) and case-folded onto the
+    lowercase system word only for an unquoted ``name``/``created``/``updated``.
+    """
+    raw: str
+    quoted: bool
+    direction: str = "ASC"
+
+
+@dataclass
 class CompileOutput:
     """Structured output from the AQL Transformer — names NOT yet resolved to UUIDs.
 
@@ -50,8 +65,9 @@ class CompileOutput:
         filter_tree: The boolean-filter dict (AND/OR groups + unresolved conditions).
                      Names are stored as string placeholders.
         object_type: ObjectTypeCondition if present, else None.
-        order_by: Sort field name (currently only "name").
-        order_direction: "ASC", "DESC", or None.
+        order_by: The FIRST sort field name (the full list is ``order_keys``).
+        order_direction: "ASC", "DESC", or None — the first key's direction.
+        order_keys: Every ORDER BY key in query order (priority order).
         conditions: Raw list of AttrCondition for ES vs SQL routing decisions.
         having_conditions: Raw list of HavingCondition (inR/outR leaves) for
                            recursive resolution downstream (Plan 03/04).
@@ -60,6 +76,7 @@ class CompileOutput:
     object_type: ObjectTypeCondition | None = None
     order_by: str | None = None
     order_direction: str | None = None
+    order_keys: list[OrderKey] = field(default_factory=list)
     conditions: list[AttrCondition] = field(default_factory=list)
     having_conditions: list[HavingCondition] = field(default_factory=list)
 
@@ -72,8 +89,14 @@ class AQLResolvedQuery:
         filter_tree: Full filter_tree dict with attr_id UUIDs (NOT name strings).
         object_type_id: Resolved ObjectType UUID (or None if no objectType filter,
                          or if object_type_ids is set instead — AQL-09 IN (...)).
-        order_by: Sort field name.
-        order_direction: "ASC" or "DESC" or None.
+        order_by: The FIRST resolved sort field (canonical, e.g. "created" or
+                  "attr:<uuid>"); the full priority list is ``order_keys``. A
+                  multi-key query reports only the primary direction through
+                  the public Jira envelope.
+        order_direction: "ASC" or "DESC" or None — the first key's direction.
+        order_keys: The resolved ``sort_utils.SortKey`` list in query priority
+                    order (typed as a plain list to keep this module free of a
+                    sort_utils import cycle).
         es_conditions: AttrConditions that should be executed via ES (~ operations).
         sql_conditions: AttrConditions that should be executed via SQL filter_tree.
         having_pk_filters: One set of anchor object PKs per resolved having leaf
@@ -94,6 +117,7 @@ class AQLResolvedQuery:
     object_type_id: uuid.UUID | None
     order_by: str | None = None
     order_direction: str | None = None
+    order_keys: list = field(default_factory=list)  # list[sort_utils.SortKey]
     es_conditions: list[AttrCondition] = field(default_factory=list)
     sql_conditions: list[AttrCondition] = field(default_factory=list)
     having_pk_filters: list[set[uuid.UUID]] = field(default_factory=list)

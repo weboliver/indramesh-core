@@ -32,10 +32,12 @@ import uuid
 
 from fastapi import HTTPException
 from pydantic import ValidationError
+from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from app.db import async_session_maker
 from app.models import (
+    IndexOutboxStatus,
     Object,
     ObjectType,
     ObjectTypeAttribute,
@@ -46,10 +48,12 @@ from app.models import (
 from app.plugin_system.core_data_schemas import (
     ConnectorCommentCreate,
     ConnectorFileCreate,
+    ObjectChangesApply,
     ObjectCommentCreate,
     ObjectCreate,
     ObjectFileCreate,
     ObjectRefCreate,
+    ObjectRefOp,
     ObjectRefUpdate,
     ObjectTypeAttributeCreate,
     ObjectTypeAttributeUpdate,
@@ -57,6 +61,7 @@ from app.plugin_system.core_data_schemas import (
     ObjectTypeUpdate,
     ObjectUpdate,
     ObjectValueCreate,
+    ObjectValueOp,
     ObjectValueUpdate,
     ReferenceTypeCreate,
     ReferenceTypeUpdate,
@@ -84,6 +89,7 @@ from app.plugin_system.core_data_schemas import (
 )
 from app.schemas import crud
 from app.services import (
+    cache_service,
     object_comment_service,
     object_file_service,
     object_ref_service,
@@ -1318,6 +1324,357 @@ async def delete_object_ref(ctx, id, *, user=None) -> bool:
     if not deleted:
         raise CoreDataNotFound("Object reference not found")
     return True
+
+
+# --- Object block write (D-01/D-05/D-10) --------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class AppliedObjectChanges:
+    """The neutral projection of one ``apply_object_changes`` call (no ORM entity).
+
+    ``value_ids``/``ref_ids`` are positionally aligned with the request's
+    ``values``/``refs``: the created/updated row id per operation, ``None`` for
+    a delete op and for every entry on a keyed replay (the caller must not stage
+    baselines for ids it did not receive).
+    """
+
+    object_id: uuid.UUID
+    created: bool
+    value_ids: tuple[uuid.UUID | None, ...]
+    ref_ids: tuple[uuid.UUID | None, ...]
+
+
+def _value_op_payload(op: ObjectValueOp) -> dict:
+    """The typed payload columns a value op actually supplied (PATCH omission kept)."""
+    return {
+        field: getattr(op, field)
+        for field in (
+            "value_float",
+            "value_integer",
+            "value_boolean",
+            "value_simple",
+            "value_datetime",
+            "value_struct",
+        )
+        if getattr(op, field) is not None
+    }
+
+
+async def apply_object_changes(
+    ctx, data: ObjectChangesApply, *, user=None
+) -> AppliedObjectChanges:
+    """Write one Object and its explicit value/reference operations in one commit.
+
+    This is the phase's single composite seam (D-01): an optional keyed Object
+    create, every named ObjectValue operation and every named ObjectRef
+    operation ride ONE Core transaction and ONE ``AsyncSession.commit``, while
+    the per-value audit rows and the per-value hook events stay exactly as the
+    per-call adapters produce them (D-10). The actor is resolved from the
+    Core-set context kind and the origin from the plugin identity — the request
+    has no actor/origin field — so a plugin cannot name someone else's
+    attribution.
+
+    The composite applies exactly the operations it was given (D-02). It never
+    replaces a desired set, never deletes a value the call did not name, and
+    never re-decides a merge outcome: ``keep_local``, ``no-op`` and ``conflict``
+    survive because Core is not asked about them.
+
+    **Keyed-create replay (A4).** A create whose task-bound ``idempotency_key``
+    derives an Object id that already exists under the same ObjectType is a
+    replay: the call applies NO element operation and no ``name`` update, writes
+    no audit row, no outbox row and no cache purge, and returns
+    ``created=False`` with every ``value_ids``/``ref_ids`` entry ``None``. That
+    is correct *because* of D-05 — the Object, its values and its refs commit
+    together, so an Object that exists on that key already carries all of them.
+    The caller must therefore not stage baselines for ids it did not receive; the
+    next run converges from the link. One explicit mixed-version edge exists: an
+    Object created by the **1.0.1 per-value path** whose page commit was lost
+    has the Object row and only some of its values, so a replay on this seam
+    leaves it partially filled for exactly one run — after that the link exists
+    and the value pass converges it without a write (a baseline-less group
+    decides ``converge`` when local equals remote, which is exactly that shape).
+    The alternative — a second read-only "look up the keyed id" SDK symbol — was
+    rejected: D-01 asks for one composite function only.
+
+    **Atomicity.** There are no per-value savepoints. Any element failure rolls
+    the whole object back: no Object, no value and no reference from that call
+    survives, and the session is rolled back before the typed error leaves, so a
+    caller's ``except CoreDataError`` can record one skip row and continue
+    (D-06's precondition). The composite never partially writes an object.
+
+    Finalisation follows the request shape, never a caller switch: a create, a
+    real rename or any value op writes one object-level ``IndexOutbox`` row
+    ``ENQUEUED`` inside the transaction and one index job after it, then purges
+    the four cache namespaces once. A refs-only call (refs, no create, no name
+    and no values) still touches ``Updated`` once and commits, but writes NO
+    outbox row and purges the four namespaces — because ``emit_index_outbox``
+    has no effect for reference writes, so a row there would be new behaviour
+    rather than the preserved behaviour D-10 asks for. A call that writes nothing
+    is a bare commit — side-effect free.
+    """
+    actor_id = _resolve_write(ctx, user)
+    payload = _require_dto(data, ObjectChangesApply, "data")
+    origin = _plugin_origin(ctx)
+
+    value_ids: list[uuid.UUID | None] = []
+    ref_ids: list[uuid.UUID | None] = []
+    name_changed = False
+    outbox_entry = None
+
+    async with async_session_maker() as session:
+        try:
+            if payload.create is not None:
+                object_id, object_type_id, created = await _create_object_for_block(
+                    ctx,
+                    session,
+                    payload,
+                    actor_id,
+                    origin,
+                )
+                if not created:
+                    # A keyed replay applies no element operation (A4/Pitfall 1):
+                    # D-05 puts the object, its values and its refs in one commit,
+                    # so an object that exists on that key already carries them.
+                    return AppliedObjectChanges(
+                        object_id=object_id,
+                        created=False,
+                        value_ids=tuple(None for _ in payload.values),
+                        ref_ids=tuple(None for _ in payload.refs),
+                    )
+            else:
+                object_id, object_type_id, name_changed = await _update_object_for_block(
+                    ctx,
+                    session,
+                    payload,
+                    actor_id,
+                    origin,
+                )
+
+            for op in payload.values:
+                value_ids.append(
+                    await _apply_value_op(
+                        session, object_id, op, actor_id, origin
+                    )
+                )
+            for op in payload.refs:
+                ref_ids.append(
+                    await _apply_ref_op(session, object_id, op, actor_id, origin)
+                )
+
+            # No caller-supplied switch: a create, a real rename or any value op
+            # (re)indexes the object; a refs-only call only touches Updated and
+            # writes no outbox row. A load-only call is a bare commit.
+            finalize = (
+                payload.create is not None or name_changed or bool(payload.values)
+            )
+            wrote_anything = finalize or bool(payload.refs)
+            if finalize:
+                if payload.create is not None or not name_changed:
+                    # ``update_object`` already touched Updated on a real rename;
+                    # a second touch would double-write the same row.
+                    await object_service._touch_system_attribute(
+                        session, object_id, object_type_id, "Updated", commit=False
+                    )
+                outbox_entry = object_service._new_outbox_entry(
+                    object_id,
+                    object_type_id,
+                    "index",
+                    actor_id=actor_id,
+                    origin=origin,
+                )
+                outbox_entry.status = IndexOutboxStatus.ENQUEUED.value
+                session.add(outbox_entry)
+            elif payload.refs:
+                await object_service._touch_system_attribute(
+                    session, object_id, object_type_id, "Updated", commit=False
+                )
+            await session.commit()
+        except (ValueError, ValueLockConflict) as exc:
+            await session.rollback()
+            raise _translate_service_error(exc) from None
+        except Exception:
+            await session.rollback()
+            raise
+
+        if outbox_entry is not None:
+            await object_service._enqueue_index_job(
+                session,
+                object_id,
+                "index_object_job",
+                outbox_id=outbox_entry.id,
+                persist_status=False,
+            )
+
+    if wrote_anything:
+        for entity_type in ("object", "object_value", "object_ref", "search"):
+            await cache_service.invalidate_entity_cache(entity_type)
+
+    return AppliedObjectChanges(
+        object_id=object_id,
+        created=payload.create is not None,
+        value_ids=tuple(value_ids),
+        ref_ids=tuple(ref_ids),
+    )
+
+
+async def _create_object_for_block(
+    ctx, session, payload: ObjectChangesApply, actor_id, origin
+) -> tuple[uuid.UUID, uuid.UUID, bool]:
+    """Resolve the create branch: ``(object_id, object_type_id, created)``.
+
+    A keyed id already present under the same ObjectType is a replay and comes
+    back with ``created=False`` before any write; a different parent is a typed
+    conflict. A concurrent insert of the same keyed id is re-read and handled as
+    "exists", exactly like ``_keyed_create``.
+    """
+    keyed_id = _derive_keyed_id(ctx, "object", payload.idempotency_key)
+    if keyed_id is not None:
+        existing = await session.get(Object, keyed_id)
+        if existing is not None:
+            if existing.object_type_id != payload.create.object_type_id:
+                raise CoreDataConflict(
+                    "The idempotency key is already bound to a different object parent"
+                )
+            return existing.id, existing.object_type_id, False
+
+    try:
+        obj = await object_service.create_object(
+            session,
+            crud.ObjectCreate(**payload.create.model_dump(exclude_unset=True)),
+            actor_id,
+            origin=origin,
+            id=keyed_id,
+            commit=False,
+            emit_index_outbox=False,
+            invalidate_cache=False,
+        )
+    except IntegrityError:
+        await session.rollback()
+        if keyed_id is None:
+            raise
+        existing = await session.get(Object, keyed_id)
+        if existing is None or existing.object_type_id != payload.create.object_type_id:
+            raise
+        return existing.id, existing.object_type_id, False
+    if obj is None:
+        raise CoreDataNotFound("Schema or object type not found")
+    return obj.id, obj.object_type_id, True
+
+
+async def _update_object_for_block(
+    ctx, session, payload: ObjectChangesApply, actor_id, origin
+) -> tuple[uuid.UUID, uuid.UUID, bool]:
+    """Resolve the update branch: row lock, then an optional real rename.
+
+    ``(object_id, object_type_id, name_changed)``. The row lock serialises
+    concurrent block writes on one object (A2). An unchanged ``name`` is treated
+    exactly like ``name=None``: ``update_object`` is not a no-op for it — it
+    would write an UPDATE audit row, fire ``on_object_updated`` and touch
+    ``Updated`` on every unchanged object of every pull.
+    """
+    object_id = _as_uuid(payload.object_id)
+    await session.execute(
+        text("SELECT id FROM objects WHERE id = :object_id FOR UPDATE"),
+        {"object_id": object_id},
+    )
+    obj = await session.get(Object, object_id)
+    if obj is None:
+        raise CoreDataNotFound("Object not found")
+    object_type_id = obj.object_type_id
+    name_changed = payload.name is not None and payload.name != obj.name
+    if name_changed:
+        updated = await object_service.update_object(
+            session,
+            object_id,
+            crud.ObjectUpdate(name=payload.name),
+            actor_id,
+            origin=origin,
+            commit=False,
+            emit_index_outbox=False,
+            invalidate_cache=False,
+        )
+        if updated is None:
+            raise CoreDataNotFound("Object not found")
+    return object_id, object_type_id, name_changed
+
+
+async def _apply_value_op(session, object_id, op: ObjectValueOp, actor_id, origin):
+    """Apply one explicit value operation and return its row id (``None`` on delete)."""
+    if op.op == "create":
+        value = await object_value_service.create_object_value(
+            session,
+            crud.ObjectValueCreate(
+                object_id=object_id,
+                object_type_attribute_id=op.object_type_attribute_id,
+                **_value_op_payload(op),
+            ),
+            actor_id,
+            origin=origin,
+            commit=False,
+            emit_index_outbox=False,
+            invalidate_cache=False,
+        )
+        return value.id
+    if op.op == "update":
+        value = await object_value_service.update_object_value(
+            session,
+            op.object_value_id,
+            crud.ObjectValueUpdate(**_value_op_payload(op)),
+            actor_id,
+            origin=origin,
+            commit=False,
+            emit_index_outbox=False,
+            invalidate_cache=False,
+        )
+        if value is None:
+            raise CoreDataNotFound("Object value not found")
+        return value.id
+    deleted = await object_value_service.delete_object_value(
+        session,
+        op.object_value_id,
+        actor_id,
+        origin=origin,
+        commit=False,
+        emit_index_outbox=False,
+        invalidate_cache=False,
+    )
+    if not deleted:
+        raise CoreDataNotFound("Object value not found")
+    return None
+
+
+async def _apply_ref_op(session, object_id, op: ObjectRefOp, actor_id, origin):
+    """Apply one explicit reference operation and return its row id (``None`` on delete)."""
+    if op.op == "create":
+        ref = await object_ref_service.create_object_ref(
+            session,
+            crud.ObjectRefCreate(
+                from_object_id=object_id,
+                to_object_id=op.to_object_id,
+                object_type_id=op.object_type_id,
+                source_id=op.source_id,
+                from_attribute_name=op.from_attribute_name,
+            ),
+            actor_id,
+            origin=origin,
+            commit=False,
+            emit_index_outbox=False,
+            invalidate_cache=False,
+        )
+        return ref.id
+    deleted = await object_ref_service.delete_object_ref(
+        session,
+        op.object_ref_id,
+        actor_id,
+        origin=origin,
+        commit=False,
+        emit_index_outbox=False,
+        invalidate_cache=False,
+    )
+    if not deleted:
+        raise CoreDataNotFound("Object reference not found")
+    return None
 
 
 # --- ObjectComment ------------------------------------------------------------

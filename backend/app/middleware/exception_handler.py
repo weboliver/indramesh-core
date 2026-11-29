@@ -2,13 +2,23 @@ import logging
 import uuid
 from typing import Callable
 
+from prometheus_fastapi_instrumentator.routing import get_route_name
 from starlette.exceptions import HTTPException
+from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse, Response
 
 from app.logging.context import get_request_state
 from app.middleware.request_context import internal_error_response
 
 logger = logging.getLogger(__name__)
+
+
+def _route_for_pool_timeout(scope: dict) -> str | None:
+    """The matched route name, or ``None`` when routing never completed."""
+    try:
+        return get_route_name(HTTPConnection(scope), False)
+    except Exception:
+        return None
 
 
 class ExceptionHandlerMiddleware:
@@ -49,6 +59,51 @@ class ExceptionHandlerMiddleware:
                 )
             await response(scope, receive, send)
         except Exception as exc:
+            # 331.2-13 (PERF-FIX-08): work that targets a container whose delete
+            # task is active is refused with 409 at task admission. One mapping
+            # for every admission surface (imports, exports, reindex, tasks).
+            from app.services.container_delete_service import (
+                ContainerDeleteConflict,
+            )
+
+            if isinstance(exc, ContainerDeleteConflict):
+                await JSONResponse(
+                    {"detail": str(exc)}, status_code=409
+                )(scope, receive, send)
+                return
+
+            # 331.2-13 (PERF-FIX-08): a request session's bounded lock wait
+            # (app.db.REQUEST_LOCK_TIMEOUT_MS) answers 409 with one fixed
+            # message — the record is locked or being deleted. This is the ONE
+            # place that mapping lives, so every write route shares it.
+            from app.db import LOCK_TIMEOUT_MESSAGE, is_lock_timeout_error
+
+            if is_lock_timeout_error(exc):
+                await JSONResponse(
+                    {"detail": LOCK_TIMEOUT_MESSAGE}, status_code=409
+                )(scope, receive, send)
+                return
+
+            # 331.4 (PERF-POOL-01, D-01..D-04): a request that cannot obtain a
+            # database connection within DB_POOL_TIMEOUT is a bounded overload
+            # answer, never a 500. One seam for every get_db route, read and
+            # write alike, so no per-verb exception exists. The retry hint is the
+            # literal integer seconds of D-03, not a computed backoff.
+            from app.db import (
+                POOL_EXHAUSTED_MESSAGE,
+                is_pool_timeout_error,
+                note_pool_timeout,
+            )
+
+            if is_pool_timeout_error(exc):
+                note_pool_timeout(_route_for_pool_timeout(scope))
+                await JSONResponse(
+                    {"detail": POOL_EXHAUSTED_MESSAGE},
+                    status_code=503,
+                    headers={"Retry-After": "5"},
+                )(scope, receive, send)
+                return
+
             # The traceback is rendered without frame locals and redacted by the
             # logging pipeline (LOG-07, D-19).
             logger.error("unhandled exception", exc_info=exc)

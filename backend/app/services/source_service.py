@@ -6,7 +6,7 @@ from fastapi.encoders import jsonable_encoder
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models import ObjectType, Schema, Source, User
+from app.models import ObjectType, Schema, Source, User, Object, ObjectFile
 from app.plugin_system.connector_registry import (
     ConnectorTypeValidationError,
     get_connector_type_registry,
@@ -28,6 +28,8 @@ from app.services.cache_service import (
     CACHE_TTL_ENTITY,
 )
 from app.services.record_permission_service import build_record_permission_filter, delete_dependent_record_permissions
+from app.services.object_delete_service import delete_objects_where
+from app.services.object_file_service import delete_blobs_best_effort
 from app.services.audit_service import audit_log, model_to_dict
 from app.services.keygen_service import drop_schema_sequence
 from app.services.schema_service import (
@@ -282,24 +284,39 @@ async def update_source(
     return source
 
 
-async def delete_source(db: AsyncSession, source_id: uuid.UUID, actor_id: uuid.UUID) -> bool:
+async def load_deletable_source(
+    db: AsyncSession, source_id: uuid.UUID
+) -> tuple[Source, list] | None:
+    """The source plus its ``(ObjectType.id, schema_id)`` rows, or ``None``.
+
+    The synchronous half of the delete (331.2-13): existence and the 290 D-15
+    lock check across every member ObjectType, so the DELETE route can answer
+    404/409 before it admits the worker task. ``ValueLockConflict`` propagates
+    unchanged.
+    """
     result = await db.execute(select(Source).where(Source.id == source_id))
     source = result.scalar_one_or_none()
     if not source:
-        return False
+        return None
     # 290 D-15 (WR-05): an externally managed member ObjectType protects the
     # whole source — collect every ObjectType across the source's schemas and
     # run the same fresh persisted marker check (FOR SHARE, never the cache)
-    # that delete_schema uses, BEFORE any audit/delete. Otherwise the
-    # source-level ORM cascade would destroy a locked descendant type (and all
-    # its objects), the most destructive entry point of the same guard class.
+    # that delete_schema uses, BEFORE any audit/delete.
     ot_result = await db.execute(
         select(ObjectType.id, ObjectType.schema_id)
         .join(Schema, ObjectType.schema_id == Schema.id)
         .where(Schema.source_id == source_id)
     )
-    object_type_rows = ot_result.all()
+    object_type_rows = list(ot_result.all())
     await assert_types_deletable(db, [row.id for row in object_type_rows])
+    return source, object_type_rows
+
+
+async def delete_source(db: AsyncSession, source_id: uuid.UUID, actor_id: uuid.UUID) -> bool:
+    loaded = await load_deletable_source(db, source_id)
+    if loaded is None:
+        return False
+    source, object_type_rows = loaded
     old_values = model_to_dict(source)
     await audit_log(db, "sources", source_id, "DELETE", actor_id,
                     old_values=old_values, new_values=None)
@@ -308,10 +325,33 @@ async def delete_source(db: AsyncSession, source_id: uuid.UUID, actor_id: uuid.U
     # 246 D-10 lifecycle: drop the per-schema keygen SEQUENCEs with the source.
     schema_result = await db.execute(select(Schema.id).where(Schema.source_id == source_id))
     schema_ids = schema_result.scalars().all()
+    # D-17: capture the blobs of exactly the rows this cascade removes, inside
+    # the transaction that removes them. No `IN ()` when the source is empty.
+    # `schema_ids` holds uuid.UUID values, so no cast is needed.
+    storage_keys: list[str] = []
+    if schema_ids:
+        storage_keys = list(
+            (
+                await db.execute(
+                    select(ObjectFile.storage_key)
+                    .join(Object, Object.id == ObjectFile.object_id)
+                    .where(Object.schema_id.in_(schema_ids))
+                )
+            ).scalars().all()
+        )
     for schema_id in schema_ids:
         await drop_schema_sequence(db, schema_id)
+    # NEW-A (331.2-11): the Objects of every schema go set-based before the
+    # source row. What remains of the tree (schemas, object types, attributes,
+    # statuses, imports, exports, targets, icons) is removed by the DB's
+    # ON DELETE CASCADE; no Object or ObjectValue is loaded into this process.
+    if schema_ids:
+        await delete_objects_where(db, Object.schema_id.in_(schema_ids))
     await db.delete(source)
     await db.commit()
+    # D-17: the ObjectFile rows are gone before any blob is touched; a failed
+    # delete only leaves a logged orphan for the consistency sweep (D-16).
+    await delete_blobs_best_effort(storage_keys)
     for schema_id in schema_ids:
         await enqueue_schema_search_removal(
             schema_id, [row.id for row in object_type_rows if row.schema_id == schema_id]

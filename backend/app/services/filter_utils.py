@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import select, and_, or_, not_
+from sqlalchemy import func, select, and_, or_, not_
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,6 +20,24 @@ def _get_value_column(dtype: Any) -> Any:
     drift: STATUS now resolves to value_struct here too, matching every other
     consumer, instead of the old inline mapping's fallback-to-value_simple."""
     return typed_value_column(dtype)
+
+
+def value_simple_equals(value_col: Any, val: Any) -> Any:
+    """Exact equality on ``object_values.value_simple``, resolved on the md5 expression index.
+
+    ``value_simple = :val`` alone lets the planner combine the trigram GIN index into
+    a ``BitmapAnd`` whose posting list is every occurrence of that word in the whole
+    database, so filtering one ObjectType costs what the rest of the database holds.
+    Adding ``md5(value_simple) = md5(:val)`` selects the partial expression index
+    ``idx_object_values_attr_text_md5`` on its own. The exact comparison stays — an md5
+    collision can never match the wrong Object, and equality stays case-sensitive.
+    Only ``value_simple`` takes this path: the typed columns have their own composite
+    B-trees, and a ``None`` value keeps the ``IS NULL`` comparison it has today.
+    Same trap and same fix as ``import_block_writer.py``'s identity lookup.
+    """
+    if val is None or getattr(value_col, "key", None) != ObjectValue.value_simple.key:
+        return value_col == val
+    return and_(func.md5(value_col) == func.md5(str(val)), value_col == val)
 
 
 async def resolve_user_group_literal(
@@ -261,6 +279,62 @@ def _date_filter(
     )
 
 
+def _system_date_filter(cond: dict) -> Any:
+    """Build the clause for one internal ``system_date`` leaf (D-14).
+
+    The leaf targets the object's own ``created_at``/``updated_at`` column
+    directly (never ``Object.id.in_(...)`` over ``object_values``), so an
+    object without a ``Created``/``Updated`` attribute value is still matched.
+    Values arrive already resolved to absolute naive-UTC ISO strings and the
+    operator is already mapped (``<= endOfX()`` is ``lt`` by then), so this
+    builder only translates the operator and applies ``negate``.
+
+    This leaf type is internal to AQL; the REST filter tree rejects it before
+    it can become a second, undocumented contract (api/objects.py).
+    """
+    column = {
+        "created": Object.created_at,
+        "updated": Object.updated_at,
+    }.get(cond.get("field"))
+    if column is None:
+        raise ValueError(
+            f"filter_tree: unknown system_date field '{cond.get('field')}'"
+        )
+
+    val = cond.get("val")
+    try:
+        d1 = datetime.fromisoformat(str(val))
+    except (ValueError, TypeError):
+        raise ValueError(
+            f"Invalid date value '{val}' for system_date filter on '{cond.get('field')}'"
+        )
+
+    op = cond.get("op", "eq")
+    if op == "eq":
+        clause = column == d1
+    elif op == "gt":
+        clause = column > d1
+    elif op == "lt":
+        clause = column < d1
+    elif op == "gte":
+        clause = column >= d1
+    elif op == "lte":
+        clause = column <= d1
+    elif op == "before":
+        clause = column <= d1
+    elif op == "after":
+        clause = column >= d1
+    else:
+        raise ValueError(
+            f"Operator '{op}' is not valid for system_date filters. "
+            f"Valid operators: eq, gt, lt, gte, lte, before, after"
+        )
+
+    if cond.get("negate"):
+        clause = not_(clause)
+    return clause
+
+
 def _boolean_filter(
     attr_id: uuid.UUID, op: str, val: Any, value_col: Any
 ) -> Any:
@@ -362,7 +436,7 @@ def _eq_filter(
         select(ObjectValue.object_id)
         .where(
             ObjectValue.object_type_attribute_id == attr_id,
-            value_col == val,
+            value_simple_equals(value_col, val),
         )
     )
 
@@ -441,6 +515,7 @@ async def evaluate_filter_tree(
     *,
     user_id: str | None = None,
     is_superuser: bool = False,
+    role_ids: list[uuid.UUID] | None = None,
 ) -> Any:
     """Recursively evaluate a filter tree. Returns a SQLAlchemy clause
     that can be applied directly as query.where(result) — the returned
@@ -460,6 +535,9 @@ async def evaluate_filter_tree(
             reading for callers with no principal (the AQL compiler/resolver,
             whose filter trees already carry only ids that passed
             ``visible_attribute_conditions``).
+        role_ids: The caller's already-resolved role ids, when it resolved them
+            once for the rest of its request. ``None`` (the default) keeps the
+            pre-existing behaviour — this function resolves them itself.
 
     Returns:
         A SQLAlchemy boolean expression (and_/or_ clause) or None if tree is empty
@@ -489,7 +567,11 @@ async def evaluate_filter_tree(
             ota_statement = ota_statement.join(
                 AttributeType,
                 ObjectTypeAttribute.attribute_type_id == AttributeType.id,
-            ).where(*await visible_attribute_conditions(db, user_id, False))
+            ).where(
+                *await visible_attribute_conditions(
+                    db, user_id, False, role_ids=role_ids
+                )
+            )
         result = await db.execute(ota_statement)
         for attr in result.scalars():
             attr_lookup[attr.id] = (attr, attr.attribute_type)
@@ -526,6 +608,12 @@ async def evaluate_filter_tree(
             counter[0] += 1
             if counter[0] > MAX_TOTAL_CONDITIONS:
                 raise ValueError("filter_tree: exceeds maximum condition count")
+            if cond.get("type") == "system_date":
+                # Internal AQL leaf on Object.created_at/updated_at (D-14):
+                # resolved to an absolute instant and a mapped operator before
+                # reaching here, so it needs no attr lookup and no subquery.
+                clauses.append(_system_date_filter(cond))
+                continue
             attr_id = uuid.UUID(cond['attr_id'])
             op_name = cond['op']
             val = cond.get('val')

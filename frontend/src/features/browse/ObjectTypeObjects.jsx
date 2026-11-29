@@ -490,14 +490,30 @@ export default function ObjectTypeObjectsPage() {
   const deleteObject = useDeleteObject()
   const queryClient = useQueryClient()
 
+  // One request per inline save: the object PATCH carries a one-element `values`
+  // array — the same upsert the edit modal sends — so the cell no longer needs a
+  // create-vs-update decision. The cell names the row it loaded (`value_id`), so
+  // editing an existing value updates that row instead of adding a second one on
+  // an attribute whose cardinality allows many; without a row the backend's
+  // cardinality rule applies. `DELETE /object-values/{id}` stays as it is for a
+  // cleared value.
+  const writeCellValue = ({ objectId, attrId, valueId, payload }) =>
+    api.patch(`/objects/${objectId}`, {
+      values: [{
+        object_type_attribute_id: attrId,
+        ...(valueId ? { value_id: valueId } : {}),
+        ...payload,
+      }],
+    }).then(r => r.data)
+
+  // Write-response value_simple is the RAW stored value (e.g. a SELECT option's
+  // id) — only GET/list resolves it to display text (confirmed live: a write
+  // returns the id, a follow-up GET returns the label). Patching the cache with
+  // the write response was showing raw ids/uuids in the table right after a
+  // save — invalidate and let it refetch through the resolving GET instead of
+  // trusting the write response.
   const updateValueMutation = useMutation({
-    mutationFn: ({ valueId, payload }) => api.patch(`/object-values/${valueId}`, payload).then(r => r.data),
-    // Write-response value_simple is the RAW stored value (e.g. a SELECT
-    // option's id) — only GET/list resolves it to display text (confirmed
-    // live: PATCH returns the id, a follow-up GET returns the label).
-    // Patching the cache with the write response was showing raw ids/uuids
-    // in the table right after a save — invalidate and let it refetch
-    // through the resolving GET instead of trusting the write response.
+    mutationFn: writeCellValue,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['object-values', 'batch', objectIds] })
       queryClient.invalidateQueries({ queryKey: ['audit-logs'] })
@@ -505,7 +521,7 @@ export default function ObjectTypeObjectsPage() {
   })
 
   const createValueMutation = useMutation({
-    mutationFn: (payload) => api.post('/object-values/', payload).then(r => r.data),
+    mutationFn: writeCellValue,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['object-values', 'batch', objectIds] })
       queryClient.invalidateQueries({ queryKey: ['audit-logs'] })
@@ -726,8 +742,6 @@ export default function ObjectTypeObjectsPage() {
     const existingValue = valueMap.get(compositeKey)?.[0]
     const attr = attributes.find(a => a.id === attrId)
     if (!attr) return
-    const mc = attr?.maximum_cardinality ?? 1
-    const isMulti = mc < 0 || mc > 1
 
     if (newValue === null || newValue === undefined || newValue === '') {
       if (existingValue) {
@@ -735,10 +749,10 @@ export default function ObjectTypeObjectsPage() {
       }
     } else if (existingValue) {
       const payload = buildValuePayload(getEffectiveDataType(attr, attributeTypes), newValue)
-      await updateValueMutation.mutateAsync({ valueId: existingValue.id, payload, objectId })
+      await updateValueMutation.mutateAsync({ objectId, attrId, valueId: existingValue.id, payload })
     } else {
       const payload = buildValuePayload(getEffectiveDataType(attr, attributeTypes), newValue)
-      await createValueMutation.mutateAsync({ object_id: objectId, object_type_attribute_id: attrId, ...payload, isMulti })
+      await createValueMutation.mutateAsync({ objectId, attrId, payload })
     }
 
     setEditingCell(null)
@@ -751,14 +765,11 @@ export default function ObjectTypeObjectsPage() {
   const handleCellAddValue = useCallback(async function handleCellAddValue(attributeId, optionValue) {
     const attr = attributes.find(a => a.id === attributeId)
     if (!attr) return
-    const mc = attr.maximum_cardinality ?? 1
-    const isMulti = mc < 0 || mc > 1
     const payload = buildValuePayload(getEffectiveDataType(attr, attributeTypes), optionValue)
     await createValueMutation.mutateAsync({
-      object_id: editingCell.objectId,
-      object_type_attribute_id: attributeId,
-      ...payload,
-      isMulti,
+      objectId: editingCell.objectId,
+      attrId: attributeId,
+      payload,
     })
   }, [attributes, editingCell, createValueMutation, attributeTypes])
 
