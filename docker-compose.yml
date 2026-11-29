@@ -759,7 +759,7 @@ services:
     build:
       context: ./deploy/k8s-images/nginx
       dockerfile: Dockerfile
-    image: indramesh-nginx:1.30.7-r1
+    image: indramesh-nginx:1.30.7-r2
     # The shared wrapper's default user is 101 (the k3s arbitrary-UID path); Compose binds
     # :80/:443 and runs the entrypoint's certificate script as root, exactly as the upstream
     # nginx image did, so the service restores root explicitly.

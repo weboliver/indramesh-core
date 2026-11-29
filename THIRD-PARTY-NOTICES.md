@@ -167,8 +167,9 @@ The base the shipped image actually runs on is:
 `docker-compose.yml`'s `nginx` service builds `indramesh-nginx` from
 `deploy/k8s-images/nginx/Dockerfile` - the same wrapper the Kubernetes installer builds, so both
 front doors carry the same Alpine package updates. The wrapper only applies `apk upgrade
---no-cache` on top of the pinned upstream base; the nginx configuration is mounted from the
-repository at run time and is never baked into the image.
+--no-cache` and adds Alpine's `openssl` package (the CLI the Compose entrypoint uses to generate
+the self-signed development certificate) on top of the pinned upstream base; the nginx
+configuration is mounted from the repository at run time and is never baked into the image.
 
 The base the shipped image actually runs on is:
 

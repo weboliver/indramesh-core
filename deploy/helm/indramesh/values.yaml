@@ -374,7 +374,7 @@ apps:
     enabled: false
     image:
       repository: indramesh-nginx
-      tag: 1.30.7-r1
+      tag: 1.30.7-r2
       pullPolicy: Never
     replicas: 1
     # Phase 259 (D-02/D-03): the certs volume sources the cert-manager-owned

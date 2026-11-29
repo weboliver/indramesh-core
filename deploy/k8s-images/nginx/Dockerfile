@@ -26,8 +26,13 @@
 # 1.30.7 — the tag that carries nginx 1.30.7-r0 with refreshed libxml2/libxslt
 # and thereby closes the four CRITICAL findings the Compose front door closes
 # with the same bump. Same 1.30 stable line, no mainline bump (INFRA-01).
+# 2026-11-29 (1.0.2 Pi finding, revision r2): the layer also installs the `openssl` CLI. The
+# Compose entrypoint script `nginx/docker-entrypoint.d/05-dev-cert.sh` generates the self-signed
+# pair on a fresh checkout, and the upstream image carries only libssl3, not the CLI. Its old
+# runtime `apk add` fallback cannot write since the Compose service runs with `read_only: true`
+# (332.1-07), so every fresh Docker install stopped with nginx exit 99.
 FROM nginx:1.30.7-alpine
 
 USER root
-RUN apk upgrade --no-cache && chmod -R g=u /var/cache/nginx
+RUN apk upgrade --no-cache && apk add --no-cache openssl && chmod -R g=u /var/cache/nginx
 USER 101

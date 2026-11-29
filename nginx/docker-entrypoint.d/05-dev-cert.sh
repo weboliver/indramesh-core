@@ -12,7 +12,12 @@ if [ -s "$CERT_DIR/server.crt" ] && [ -s "$CERT_DIR/server.key" ]; then
     exit 0
 fi
 
-command -v openssl >/dev/null 2>&1 || apk add -q --no-cache openssl
+# The image carries the openssl CLI (deploy/k8s-images/nginx/Dockerfile). The root filesystem is
+# read-only, so a missing CLI cannot be installed here: stop with a message that names the cause.
+if ! command -v openssl >/dev/null 2>&1; then
+    echo "$0: openssl is missing from the nginx image and $CERT_DIR holds no certificate — rebuild the image (docker compose build nginx)" >&2
+    exit 1
+fi
 openssl req -x509 -quiet -newkey rsa:2048 -nodes -sha256 -days 825 \
     -keyout "$CERT_DIR/server.key" -out "$CERT_DIR/server.crt" \
     -subj "/CN=localhost" \

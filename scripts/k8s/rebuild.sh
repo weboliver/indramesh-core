@@ -280,7 +280,7 @@ fi
 # re-assert every non-selected workload's CURRENTLY-DEPLOYED tag (read
 # fail-closed) plus nginx.enabled/tlsContentHash whenever the nginx
 # Deployment exists — otherwise a focused run would roll non-selected
-# images back to the `1.0.2`/`1.30.7-r1` chart defaults and silently disable nginx.
+# images back to the `1.0.2`/`1.30.7-r2` chart defaults and silently disable nginx.
 # WR-01: --reset-values ALSO discards every NON-image operator override
 # (stateful resource profile, nginxTrustedIp, corsAllowedOrigins,
 # apps.*.resources, apps.*.wait) that the image-tags subtree does not
