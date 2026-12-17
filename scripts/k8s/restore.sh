@@ -610,11 +610,16 @@ empty_storage() {
     || die_restore "emptying the storage claim failed — the tier stays quiesced"
 }
 
+# /data/storage is the claim's mount root: root-owned, and storage-0 runs as
+# appuser, so tar cannot chmod or utime it. Extracting the archive's top-level
+# storage/ member onto it would fail with exit 2 after every file had landed.
+# Stripping that one component writes only the claim's contents and leaves the
+# mount root as the volume set it up.
 restore_storage() {
   restore_tar_members_safe "$SET_DIR/storage.tar.gz" "storage/" \
     || die_restore "the set's storage.tar.gz failed the member-prefix check — refusing to extract a foreign archive"
   echo "restore: extracting the storage archive"
-  kubectl_run exec -i storage-0 -- tar xzf - -C /data \
+  kubectl_run exec -i storage-0 -- tar xzf - -C /data/storage --strip-components=1 \
     < "$SET_DIR/storage.tar.gz" \
     || die_restore "restoring the storage archive failed — the tier stays quiesced"
 }
