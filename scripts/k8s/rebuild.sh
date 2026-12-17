@@ -244,15 +244,20 @@ if ! sudo env KUBECONFIG="$K3S_KUBECONFIG" "$HELM_BIN" get values "$HELM_RELEASE
 fi
 
 if [ "$BUILD_NGINX" -eq 1 ]; then
-  # The validation input is the nginx.conf Helm will deploy, rendered with the
-  # deployed values above — never the raw chart file (render_chart_nginx_conf).
-  NGINX_CONF_FILE="$TMP_DIR/nginx-validate.conf"
-  step "rebuild: rendering the chart's nginx.conf with the deployed values (D-07)"
-  render_chart_nginx_conf "$HELM_BIN" "$CHART_DIR" "$DEPLOYED_VALUES_FILE" "$NGINX_CONF_FILE" || exit 1
+  # The validation input is the nginx config Helm will deploy — nginx.conf and
+  # the limit and HSTS files it includes — rendered with the deployed values
+  # above, never the raw chart file (render_chart_nginx_files).
+  NGINX_CONF_DIR="$TMP_DIR/nginx-validate"
+  step "rebuild: rendering the chart's nginx config files with the deployed values (D-07)"
+  render_chart_nginx_files "$HELM_BIN" "$CHART_DIR" "$DEPLOYED_VALUES_FILE" "$NGINX_CONF_DIR" || exit 1
+  NGINX_VALIDATE_FROM_FILES=()
+  for nginx_file in $NGINX_CHART_FILES; do
+    NGINX_VALIDATE_FROM_FILES+=("--from-file=$nginx_file=$NGINX_CONF_DIR/$nginx_file")
+  done
 
   step "rebuild: creating the disposable nginx -t validation ConfigMap (D-07)"
   kubectl_indramesh create configmap "$NGINX_VALIDATE_CONFIGMAP_NAME" -n "$HELM_NAMESPACE" \
-    --from-file=nginx.conf="$NGINX_CONF_FILE" \
+    "${NGINX_VALIDATE_FROM_FILES[@]}" \
     --dry-run=client -o yaml | kubectl_indramesh apply -f - || exit 1
   NGINX_VALIDATE_CREATED=1
 

@@ -757,7 +757,12 @@ read_endpoint_contract() {  # read_endpoint_contract <values_file> — validate 
   return 0
 }
 
-render_chart_nginx_conf() {  # render_chart_nginx_conf <helm_bin> <chart_dir> <values_file> <out_file>
+# Every file the chart's nginx ConfigMap carries, in the order the validation ConfigMap is built.
+# nginx.conf includes the four rate-limit files from /etc/nginx/limits/ and hsts.conf from
+# /etc/nginx/, so `nginx -t` can only pass when all of them are mounted beside it.
+NGINX_CHART_FILES="nginx.conf zones.conf api.conf login.conf public.conf hsts.conf"
+
+render_chart_nginx_files() {  # render_chart_nginx_files <helm_bin> <chart_dir> <values_file> <out_dir>
   # Release 1.0.1 (host-B finding): the nginx.conf Helm deploys is NOT the raw
   # chart file — templates/nginx-configmap.yaml neutralises the Grafana and
   # Headlamp proxy_pass lines to `return 404;` when their component is off (the
@@ -765,25 +770,36 @@ render_chart_nginx_conf() {  # render_chart_nginx_conf <helm_bin> <chart_dir> <v
   # `nginx -t` fail on every lean install ("host not found in upstream
   # kube-prometheus-stack-grafana…"), so the rebuild could never complete. The
   # validation input is therefore rendered from the same template with the
-  # deployed values, and the `nginx.conf: |` block (indented four spaces by the
-  # template's `indent 4`) is cut out of the rendered ConfigMap. `helm template`
-  # is offline — no cluster contact, no sudo.
-  local helm_bin="$1" chart_dir="$2" values_file="$3" out_file="$4" rendered
+  # deployed values. Release 1.0.3 (host-B finding): nginx.conf no longer stands
+  # alone — it includes limits/zones.conf, limits/{api,login,public}.conf and
+  # hsts.conf, which the same ConfigMap renders from chart values. Validating
+  # nginx.conf without them failed with `open() "/etc/nginx/limits/zones.conf"
+  # failed`. Every `  <key>: |` block (indented four spaces by the template's
+  # `indent 4`) is therefore cut out into <out_dir>/<key>. `helm template` is
+  # offline — no cluster contact, no sudo.
+  local helm_bin="$1" chart_dir="$2" values_file="$3" out_dir="$4" rendered key
   if ! rendered="$("$helm_bin" template "$HELM_RELEASE_NAME" "$chart_dir" -n "$HELM_NAMESPACE" \
       --values "$values_file" --show-only templates/nginx-configmap.yaml 2>&1)"; then
-    preflight_error "rebuild: rendering the chart's nginx.conf failed: $rendered"
+    preflight_error "rebuild: rendering the chart's nginx ConfigMap failed: $rendered"
     return 1
   fi
-  printf '%s\n' "$rendered" | awk '
-    found {
-      if (substr($0, 1, 4) == "    ") { print substr($0, 5); next }
-      if ($0 == "") { print ""; next }
-      exit
-    }
-    $0 == "  nginx.conf: |" { found = 1 }
-  ' > "$out_file"
-  if [ ! -s "$out_file" ]; then
-    preflight_error "rebuild: the rendered nginx-configmap carries no nginx.conf block"
+  mkdir -p "$out_dir" || return 1
+  for key in $NGINX_CHART_FILES; do
+    if ! printf '%s\n' "$rendered" | grep -qxF "  $key: |"; then
+      preflight_error "rebuild: the rendered nginx-configmap carries no $key block"
+      return 1
+    fi
+    printf '%s\n' "$rendered" | awk -v header="  $key: |" '
+      found {
+        if (substr($0, 1, 4) == "    ") { print substr($0, 5); next }
+        if ($0 == "") { print ""; next }
+        exit
+      }
+      $0 == header { found = 1 }
+    ' > "$out_dir/$key"
+  done
+  if [ ! -s "$out_dir/nginx.conf" ]; then
+    preflight_error "rebuild: the rendered nginx-configmap carries an empty nginx.conf block"
     return 1
   fi
   return 0
