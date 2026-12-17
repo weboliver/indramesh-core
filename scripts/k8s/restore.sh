@@ -782,6 +782,43 @@ print_job_env() {
   fi
 }
 
+# A Job name must be a lowercase RFC 1123 subdomain: the backup set's
+# 20261217T193013Z stamp is refused by the API server for its T and Z, so the
+# Jobs carry a lowercase stamp of their own.
+job_name_stamp() {
+  date -u +%Y%m%d-%H%M%S
+}
+
+# wait_for_job <name> — 0 once the Job succeeded, 1 once it failed or after
+# 1800s. `kubectl wait --for=condition=complete` cannot see a failed Job: with
+# backoffLimit 0 a failed repair would still hold the run for the full timeout.
+wait_for_job() {
+  local name="$1" waited=0 status succeeded failed
+  while [ "$waited" -lt 1800 ]; do
+    status="$(kubectl_run get "job/$name" -o 'jsonpath={.status.succeeded} {.status.failed}' </dev/null 2>/dev/null | tr -d '\r' || true)"
+    succeeded="${status%% *}"
+    failed="${status#* }"
+    if [ "${succeeded:-0}" -ge 1 ] 2>/dev/null; then
+      return 0
+    fi
+    if [ "${failed:-0}" -ge 1 ] 2>/dev/null; then
+      echo "restore: Job $name failed" >&2
+      return 1
+    fi
+    sleep "${RESTORE_JOB_POLL_SECONDS:-5}"
+    waited=$((waited + ${RESTORE_JOB_POLL_SECONDS:-5}))
+  done
+  echo "restore: Job $name did not finish within 1800s" >&2
+  return 1
+}
+
+# The pods of both Jobs carry the label of the chart hook that runs the same
+# commands (indramesh-maintenance-clear-queue for the cutover chain,
+# indramesh-plugin-migration for the plugin runner). The chart's default-deny
+# NetworkPolicies admit Postgres and Valkey traffic only for the labels they
+# name; a restore-only label would leave the Job without a network. The Job
+# object keeps its own label, so the restore's Jobs stay easy to find.
+#
 # The repair Job: the cutover chain, the restricted security context, a /tmp
 # emptyDir (read-only root) and the shipped hook env. A failed Job keeps its
 # pod: the logs are printed, the Job is not deleted, the tier stays quiesced.
@@ -797,7 +834,7 @@ run_repair_chain() {
   fi
   echo "restore: repair chain: $chain"
   read_job_inputs
-  name="indramesh-restore-repair-$(date -u +%Y%m%dT%H%M%SZ)"
+  name="indramesh-restore-repair-$(job_name_stamp)"
   manifest="$RUN_TMP/repair-job.yaml"
   {
     printf 'apiVersion: batch/v1\n'
@@ -810,7 +847,7 @@ run_repair_chain() {
     printf '  backoffLimit: 0\n'
     printf '  activeDeadlineSeconds: 1800\n'
     printf '  template:\n'
-    printf '    metadata:\n      labels:\n        app.kubernetes.io/name: indramesh-restore-repair\n'
+    printf '    metadata:\n      labels:\n        app.kubernetes.io/name: indramesh-maintenance-clear-queue\n        app.kubernetes.io/component: restore-repair\n'
     printf '    spec:\n'
     printf '      restartPolicy: Never\n'
     printf '      containers:\n'
@@ -833,9 +870,9 @@ run_repair_chain() {
 
   kubectl_run apply -f - < "$manifest" \
     || die_restore "the repair Job $name could not be applied — the tier stays quiesced"
-  if ! kubectl_run wait --for=condition=complete "job/$name" --timeout=1800s </dev/null; then
+  if ! wait_for_job "$name"; then
     kubectl_run logs "job/$name" --tail=-1 </dev/null >&2 || true
-    die_restore "the repair Job $name did not complete within 1800s — its pod and logs are kept for diagnosis; the tier stays quiesced and the CronJob stays suspended"
+    die_restore "the repair Job $name failed or did not complete within 1800s — its pod and logs are kept for diagnosis; the tier stays quiesced and the CronJob stays suspended"
   fi
   kubectl_run delete job "$name" --ignore-not-found --wait=false </dev/null >/dev/null 2>&1 || true
   echo "restore: repair Job $name completed"
@@ -847,7 +884,7 @@ run_repair_chain() {
 run_plugin_runner() {
   local name manifest
   read_job_inputs
-  name="indramesh-restore-plugins-$(date -u +%Y%m%dT%H%M%SZ)"
+  name="indramesh-restore-plugins-$(job_name_stamp)"
   manifest="$RUN_TMP/plugin-job.yaml"
   {
     printf 'apiVersion: batch/v1\n'
@@ -860,7 +897,7 @@ run_plugin_runner() {
     printf '  backoffLimit: 0\n'
     printf '  activeDeadlineSeconds: 1800\n'
     printf '  template:\n'
-    printf '    metadata:\n      labels:\n        app.kubernetes.io/name: indramesh-restore-plugins\n'
+    printf '    metadata:\n      labels:\n        app.kubernetes.io/name: indramesh-plugin-migration\n        app.kubernetes.io/component: restore-plugins\n'
     printf '    spec:\n'
     printf '      restartPolicy: Never\n'
     printf '      containers:\n'
@@ -886,9 +923,9 @@ run_plugin_runner() {
 
   kubectl_run apply -f - < "$manifest" \
     || die_restore "the plugin-runner Job $name could not be applied — the tier stays quiesced"
-  if ! kubectl_run wait --for=condition=complete "job/$name" --timeout=1800s </dev/null; then
+  if ! wait_for_job "$name"; then
     kubectl_run logs "job/$name" --tail=-1 </dev/null >&2 || true
-    die_restore "the plugin-runner Job $name did not complete within 1800s — its pod and logs are kept for diagnosis; the tier stays quiesced and the CronJob stays suspended"
+    die_restore "the plugin-runner Job $name failed or did not complete within 1800s — its pod and logs are kept for diagnosis; the tier stays quiesced and the CronJob stays suspended"
   fi
   kubectl_run delete job "$name" --ignore-not-found --wait=false </dev/null >/dev/null 2>&1 || true
   echo "restore: plugin-runner Job $name completed"
