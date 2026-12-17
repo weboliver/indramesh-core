@@ -18,6 +18,7 @@ import SchemaWizardModal from '../wizard/SchemaWizardModal'
 import Layers from 'lucide-react/dist/esm/icons/layers'
 import { useTranslation } from 'react-i18next'
 import { interpolateDefault } from '../../shared/lib/i18n-defaults'
+import { chosenKeygen, schemaNameToKeygen } from '../../shared/lib/schema-keygen'
 
 export default function SchemasListPage() {
   const { t } = useTranslation()
@@ -86,6 +87,7 @@ export default function SchemasListPage() {
   const [wizardOpen, setWizardOpen] = useState(false)
   const [showCreateSchema, setShowCreateSchema] = useState(false)
   const [newSchemaName, setNewSchemaName] = useState('')
+  const [newSchemaKeygen, setNewSchemaKeygen] = useState('')
   const [scratchSourceId, setScratchSourceId] = useState('')
   const [createSchemaError, setCreateSchemaError] = useState(null)
   const createSchema = useCreateSchema()
@@ -123,9 +125,11 @@ export default function SchemasListPage() {
       const result = await createSchema.mutateAsync({
         source_id: targetSourceId,
         name: newSchemaName.trim(),
+        keygen: chosenKeygen(newSchemaKeygen),
       })
        showToast(interpolateDefault(t('toasts.schemas.created', 'Schema "{{name}}" created.'), { name: result.name }), { type: 'success' })
       setNewSchemaName('')
+      setNewSchemaKeygen('')
       setScratchSourceId('')
       setShowCreateSchema(false)
     } catch (err) {
@@ -309,11 +313,24 @@ export default function SchemasListPage() {
               autoFocus
               className="rounded-md border border-input bg-background px-3 py-1.5 text-sm text-foreground flex-1 min-w-[200px]"
             />
+            <input
+              value={newSchemaKeygen}
+              onChange={(e) => setNewSchemaKeygen(e.target.value)}
+              maxLength={100}
+              placeholder={schemaNameToKeygen(newSchemaName)}
+              aria-label={t('settings.schemas.keygen_label', 'Key generator')}
+              title={interpolateDefault(
+                t('settings.schemas.keygen_hint', 'Prefix for generated object keys. Leave empty to use {{keygen}}.'),
+                { keygen: schemaNameToKeygen(newSchemaName) },
+              )}
+              className="rounded-md border border-input bg-background px-3 py-1.5 text-sm text-foreground min-w-[160px]"
+              data-testid="create-schema-keygen-input"
+            />
             <Button type="submit" variant="primary" size="sm" disabled={createSchema.isPending}>
                {createSchema.isPending ? t('common.creating', 'Creating...') : t('common.create', 'Create')}
             </Button>
             <Button type="button" variant="outline" size="sm"
-                    onClick={() => { setShowCreateSchema(false); setNewSchemaName(''); setScratchSourceId(''); setCreateSchemaError(null) }}>
+                    onClick={() => { setShowCreateSchema(false); setNewSchemaName(''); setNewSchemaKeygen(''); setScratchSourceId(''); setCreateSchemaError(null) }}>
                {t('common.cancel', 'Cancel')}
             </Button>
           </form>

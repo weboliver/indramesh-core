@@ -41,6 +41,7 @@ release, including a patch release, and a change to one of them is not a breakin
 |---|---|
 | **The plugin interface and its SDK (`indramesh.sdk`)** — everything a plugin imports, implements, declares or registers against | The plugin API is **experimental**: it evolves together with the first-party plugins that exercise it, and it is not a stability interface. Breaking changes to it are announced in the changelog rather than forbidden, and a plugin states the Core release line it requires in its own README. |
 | **The internal GraphQL endpoint** — `/api/v1/graphql`, the read-oriented schema over the same data | It lives under `/api/v1`, but it is a view for the administration interface and for developer tooling rather than a documented integration surface, and it is registered only outside a production environment. It is named here explicitly so that it is not read as covered by the promise above. |
+| **The `AGGREGATE` statement and `POST /aql/aggregate`** — the statement form of the aggregation contract | It is new in 1.0.3 and its clause surface may still change; it is named here explicitly so that it is not read as covered by the promise above. `/aql/objects` and `/aql/groups` keep the status they had. |
 | **The database schema and the core tables** | The schema is an implementation detail. Reading or writing the tables directly — through raw SQL, a reporting query or a replication consumer — is unsupported, and a table, column, constraint or index may change in a minor or patch release. Integrations use the documented API instead. |
 | **The granularity and payload of internal hook events** | Hook events are an internal extension seam for the first-party plugins. New events may be added at any time, and the fields or the delivery granularity of an existing event may change, without that being a breaking change to the API. |
 | **The numeric limit values** — query cost and query depth, statement and wall-clock timeouts, request rate limits, request size limits | The numbers are operational tuning: they exist to protect an installation and may be lowered or raised in a patch release. The distinction is deliberate — the **machine-readable error codes** that these limits produce are part of the promise (see *Operator Interfaces Under the Promise*), while the numbers behind them are not. |
@@ -88,9 +89,14 @@ one excludes its values:
   texts that accompany them are not part of the promise: they may be reworded at any time.
 - **The invocation and flags of the public scripts** — `install_indramesh_docker.sh`,
   `install_indramesh_k8s.sh`, `install_plugin_docker.sh`, `install_plugin_k8s.sh`, `start`, `stop`,
-  `rebuild_indramesh_docker.sh` and `rebuild_indramesh_k8s.sh`. Their interface is how each one is
-  invoked and which flags it accepts. Their output — the wording, layout and progress lines an
-  operator reads — is not part of the promise and may be reworded in any release.
+  `rebuild_indramesh_docker.sh`, `rebuild_indramesh_k8s.sh`,
+  `backup_indramesh_docker.sh` and `backup_indramesh_k8s.sh`, and the two restore scripts,
+  `restore_indramesh_docker.sh` and `restore_indramesh_k8s.sh`. Their interface is how each one is
+  invoked and which flags it accepts; the two backup scripts run without an argument and accept
+  exactly the flags `--status` and `--schedule`, and the two restore scripts take exactly one `<set>`
+  and accept exactly the flags `--check` and `--accept-key-mismatch`, with the target configured by
+  the `RESTORE_TARGET` environment variable. Their output — the wording, layout and progress
+  lines an operator reads — is not part of the promise and may be reworded in any release.
 
 ## Deprecation
 

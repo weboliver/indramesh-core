@@ -83,7 +83,9 @@ Bundle `static/example.js` — registration only, no heavy or deferred asset. Ex
 (15): `pages`, `navItems`, `attributeEditors`, `actionButtons`, `settingsSections`, `taskForms`,
 `connectorConfigEditors`, `objectDetailSections`, `schemaSettingsSections`,
 `objectTypeSettingsSections`, `itemBadges`, `schemaWizardEntries`, `translationPanelActions`,
-`translationAdminActions`, `taskDetailActions`. Since it is not default-active, activate it in
+`translationAdminActions`, `taskDetailActions`. The `objectDetailSections` entry declares no
+`presentation` and therefore stays inline; it is the compatibility witness for the original
+descriptor declaration. Since it is not default-active, activate it in
 Administration → Plugins (or `PUT /api/v1/plugins/example/state`) to load it.
 
 ## License

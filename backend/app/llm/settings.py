@@ -42,7 +42,7 @@ MODE_STRINGS = ("tools", "json_schema", "json", "md_json")
 
 
 class LLMSettings(BaseSettings):
-    """The five-value LLM env contract (D-01).
+    """The six-value LLM env contract (D-01, extended by D-21).
 
     Read from the process environment with no prefix and case-insensitively,
     mirroring ``AppSettings``/``StorageSettings`` in ``app.config``. There is
@@ -55,8 +55,9 @@ class LLMSettings(BaseSettings):
     llm_base_url: Optional[str] = None
     llm_api_key: Optional[str] = None
     llm_mode: Optional[str] = None
+    llm_allow_internal: bool = False
 
-    model_config = {"env_prefix": "", "case_sensitive": False}
+    model_config = {"env_prefix": "", "case_sensitive": False, "env_ignore_empty": True}
 
 
 @dataclass(frozen=True)
@@ -68,6 +69,7 @@ class ResolvedLLMConfig:
     base_url: Optional[str]
     mode: str
     api_key: str
+    allow_internal: bool = False
 
 
 def resolve_llm_config(settings: LLMSettings) -> ResolvedLLMConfig:
@@ -121,4 +123,5 @@ def resolve_llm_config(settings: LLMSettings) -> ResolvedLLMConfig:
         base_url=base_url,
         mode=mode,
         api_key=api_key,
+        allow_internal=settings.llm_allow_internal,
     )

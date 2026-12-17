@@ -5,6 +5,8 @@ import { useCreateSource, useUpdateSource } from '../../shared/hooks/use-sources
 import { extractErrorMessage } from '../../shared/lib/utils'
 import { useTranslation } from 'react-i18next'
 import { interpolateDefault } from '../../shared/lib/i18n-defaults'
+import { isInternalTargetLocked, readInternalTargetFlag, withInternalTargetFlag } from '../../shared/lib/internal-target'
+import InternalTargetField from '../../shared/components/InternalTargetField'
 import {
   usePluginConnectorEditors,
   usePluginText,
@@ -25,6 +27,7 @@ export default function SourceModal({ isOpen, onClose, target }) {
   const [type, setType] = useState('internal')
   const [sourceUrl, setSourceUrl] = useState('')
   const [configDrafts, setConfigDrafts] = useState({})
+  const [allowInternal, setAllowInternal] = useState(false)
   const [pluginDrafts, setPluginDrafts] = useState({})
   const [editorFaulted, setEditorFaulted] = useState(false)
   const [error, setError] = useState('')
@@ -48,6 +51,7 @@ export default function SourceModal({ isOpen, onClose, target }) {
       setType(target?.type || 'internal')
       setSourceUrl(target?.source_url || '')
       setConfigDrafts(target?.type ? { [target.type]: target.config ?? {} } : {})
+      setAllowInternal(readInternalTargetFlag(target?.config))
       setPluginDrafts({})
       setEditorFaulted(false)
       setError('')
@@ -57,6 +61,12 @@ export default function SourceModal({ isOpen, onClose, target }) {
   }, [isOpen, target])
 
   const activeEditor = editors.find((editor) => editor.connector_type === type) ?? null
+  const storedRecord = savedRecord ?? target ?? null
+  const internalLocked = isInternalTargetLocked({
+    persistedConfig: storedRecord?.config,
+    persistedUrl: storedRecord?.source_url,
+    draftUrl: sourceUrl,
+  })
 
   const coreLabels = {
     internal: t('settings.sources.type.internal', 'Internal'),
@@ -97,7 +107,7 @@ export default function SourceModal({ isOpen, onClose, target }) {
       if (!rawTypeUnchanged) {
         payload.type = type
         if (activeEditor && !editorFaulted) {
-          payload.config = configDrafts[type] ?? {}
+          payload.config = withInternalTargetFlag(configDrafts[type], internalLocked || allowInternal)
         }
       }
       if (editing) {
@@ -241,6 +251,16 @@ export default function SourceModal({ isOpen, onClose, target }) {
               }
               draftFields={{ url: sourceUrl }}
               onError={() => setEditorFaulted(true)}
+            />
+          )}
+
+          {activeEditor && !editorFaulted && (
+            <InternalTargetField
+              id="source-modal-allow-internal"
+              checked={allowInternal}
+              locked={internalLocked}
+              onChange={setAllowInternal}
+              disabled={saving}
             />
           )}
 

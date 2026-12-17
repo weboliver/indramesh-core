@@ -19,7 +19,7 @@ from app.schemas.crud import (
 from app.schemas.auth import UserResponse
 from app.services.auth_service import get_current_user, require_permission, require_record_permission
 from app.api.pagination import REFERENCE_DEFAULT_LIMIT, MAX_LIMIT
-from app.plugin_system.core_data_schemas import SchemaTreeCreate
+from app.schemas.schema_tree import SchemaTreeCreateRequest
 from app.services.schema_service import (
     create_schema, list_schemas, get_schema, update_schema, load_deletable_schema,
     atomic_create_schema, get_schema_template_data,
@@ -67,7 +67,7 @@ async def atomic_create_schema_route(
 
 @router.post("/from-tree", response_model=AtomicCreateResponse, status_code=status.HTTP_201_CREATED)
 async def create_schema_from_tree_route(
-    request: SchemaTreeCreate,
+    request: SchemaTreeCreateRequest,
     db: AsyncSession = Depends(get_db),
     current_user: UserResponse = Depends(require_permission("schemas", "create"))
 ):

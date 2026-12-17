@@ -1007,7 +1007,7 @@ class PluginRegistry:
         )
 
         spec = plugin.manifest.database
-        if not migrations_dir.is_dir():
+        if not migrations_dir.is_dir():  # noqa: ASYNC240 - startup-only single stat of the plugin migrations directory
             return _gate_refusal(REASON_MIGRATIONS_DIR_MISSING, name)
         revisions_dir = resolve_revisions_dir(migrations_dir)
         try:

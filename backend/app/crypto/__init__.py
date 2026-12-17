@@ -1,3 +1,12 @@
+"""Field-level Fernet encryption for database columns and stored secrets.
+
+Values are encrypted with the process-wide ``MultiFernet`` built from
+``FERNET_KEY`` (plus an optional ``FERNET_KEY_OLD`` during a key rotation) and
+carry a ``v1:`` version prefix. Ciphertext that cannot be decrypted raises
+``SecretDecryptionError`` — a wrong key fails loudly instead of becoming a
+usable placeholder credential.
+"""
+
 from typing import Any
 from sqlalchemy import String
 from sqlalchemy import TypeDecorator
@@ -11,6 +20,28 @@ _fernet: MultiFernet | None = None
 
 VERSION_PREFIX = b"v1:"
 
+SECRET_DECRYPTION_MESSAGE = (
+    "A stored secret could not be decrypted with the configured Fernet key(s). "
+    "Run `python -m app.maintenance rotate-fernet-key --check` to list the "
+    "affected values."
+)
+
+
+class SecretDecryptionError(RuntimeError):
+    """A stored ciphertext could not be decrypted with the configured keys.
+
+    The message deliberately never contains the stored value or a key. The
+    optional ``table``/``column`` identify where the bad ciphertext was read,
+    so the server can log one bounded location line.
+    """
+
+    def __init__(
+        self, *, table: str | None = None, column: str | None = None
+    ) -> None:
+        self.table = table
+        self.column = column
+        super().__init__(SECRET_DECRYPTION_MESSAGE)
+
 
 def init_fernet() -> MultiFernet:
     """Initialize the global MultiFernet instance from the FERNET_KEY env vars.
@@ -23,7 +54,7 @@ def init_fernet() -> MultiFernet:
     stays readable while every new write uses ``FERNET_KEY``. Unset or empty
     leaves a single-key MultiFernet, which is the normal state. An invalid
     ``FERNET_KEY_OLD`` raises instead of being dropped — a silently ignored old
-    key would degrade every value it protects to ``[INVALID_TOKEN]``.
+    key would make every value it protects fail to decrypt.
     """
     global _fernet
     key = os.environ.get("FERNET_KEY")
@@ -67,6 +98,9 @@ class EncryptedString(TypeDecorator):
     MultiFernet carries the previous key while a rotation is in progress, so
     old ciphertext keeps decrypting while new writes use the current key.
 
+    An undecryptable value raises ``SecretDecryptionError`` (the column name is
+    captured for the server log) instead of returning a placeholder string.
+
     Usage:
         source_bearer_token: Mapped[str] = mapped_column(EncryptedString(800))
     """
@@ -76,6 +110,12 @@ class EncryptedString(TypeDecorator):
 
     def __init__(self, length: int = 800, **kwargs: Any) -> None:
         super().__init__(length=length, **kwargs)
+        self._column: Any = None
+
+    def _set_parent(self, parent: Any, outer: bool = False, **kw: Any) -> None:
+        """Remember the bound column so decryption failures can name it."""
+        self._column = parent
+        super()._set_parent(parent, outer=outer, **kw)
 
     @property
     def impl_cache_key(self) -> Any:
@@ -108,5 +148,6 @@ class EncryptedString(TypeDecorator):
         try:
             return fernet.decrypt(ciphertext).decode("utf-8")
         except InvalidToken:
-            # Corrupted or tampered data — return masked instead of crashing
-            return "[INVALID_TOKEN]"
+            column = getattr(self._column, "name", None)
+            table = getattr(getattr(self._column, "table", None), "name", None)
+            raise SecretDecryptionError(table=table, column=column) from None

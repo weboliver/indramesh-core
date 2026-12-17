@@ -7,7 +7,7 @@ This guide covers the local development workflow, build commands, style checks, 
 
 The Docker Compose stack is the supported development environment, defined by the public base file `docker-compose.yml` (PostgreSQL, Valkey as the `redis` service, OpenSearch, the backend, worker, storage service, frontend, and Nginx). The base file is production-shaped — it builds the static Caddy image (`deploy/k8s-images/frontend/Dockerfile`) and nginx serves the compiled SPA from it under the strict CSP. The develop checkout layers the mirrored `docker-compose.dev.yml` (Vite dev server with HMR, the development CSP, and the source bind mounts for hot reload) plus the two development-only, non-mirrored files — `docker-compose.jira.yml` (the Jira container) and `docker-compose.e2e.yml` (the `e2e-tests` Playwright runner behind the `e2e` profile, normally started by the E2E runner) — on top through the private `.env`'s `COMPOSE_FILE`, and sets `COMPOSE_PROFILES=logging` to keep the bundled log pipeline running for the `log-explorer` plugin. The one-shot `cutover` service uses the separate `maintenance` profile and is not part of normal development startup.
 
-The dev overlay restores the Vite dev server's container port with `ports: !override`, which needs Docker Compose 2.24.4 or newer (the Compose file-merge reference). That is above the installer's 2.20 floor (`scripts/docker/lib/common.sh`, which only enforces `depends_on.required`), so a Compose between those versions renders the base stack correctly but must not be used with the overlay.
+The dev overlay restores the Vite dev server's container port with `ports: !override`, which needs Docker Compose 2.24.4 or newer (the Compose file-merge reference). The installer's floor is higher still — 2.39 (`scripts/docker/lib/common.sh`, enforced for `build.provenance`, which `docker-compose.yml` sets; 2.20's `depends_on.required` is included in that) — so a Compose below 2.39 is refused outright: `build.provenance` is an unknown key to any earlier Compose, which rejects the whole file with "additional property provenance is not allowed". The overlay's own 2.24.4 floor is therefore unreachable in practice.
 
 Run all Compose operations and the rebuild/E2E helpers from the main checkout, never from a Git worktree. Compose uses the shared project name `indramesh`: starting it from a worktree can replace the running services with mounts into that worktree. Worktree development must use the existing stack unchanged.
 
@@ -54,7 +54,7 @@ source .venv/bin/activate
 
 ### Reloading and rebuilding
 
-- **Backend:** `backend/` is bind-mounted and Uvicorn runs with `--reload` unless `ENVIRONMENT=production`; ordinary Python source changes reload automatically.
+- **Backend:** `backend/` is bind-mounted and Uvicorn runs with `--reload --reload-dir app` unless `ENVIRONMENT=production`; Python source changes under `app/` reload automatically. The watcher is restricted to the application package, so edits elsewhere in the bind mount (for example in the backend's test files) do not restart the server.
 - **Frontend:** `frontend/` is bind-mounted and Vite provides hot-module replacement in the default development mode.
 - **Worker:** the worker source is bind-mounted, but the ARQ process does not watch files. Restart it after a worker-side Python change:
   ```bash
@@ -66,7 +66,7 @@ source .venv/bin/activate
   ./rebuild_indramesh_docker.sh backend
   ./rebuild_indramesh_docker.sh frontend
   ```
-  The helper also accepts `worker` and an optional second argument `--no-cache`. Restart both processes when changing shared plugin code; for ordinary Core backend Python changes, Uvicorn reload is sufficient. Plugin files are mounted outside `/app`, so do not rely on the default Uvicorn watcher to notice changes under `plugins/`.
+  The helper also accepts `worker` and an optional second argument `--no-cache`. Restart both processes when changing shared plugin code; for ordinary Core backend Python changes, Uvicorn reload is sufficient. Plugin files are mounted read-only at `/opt/indramesh/plugins`, outside the watched `app/` directory, so the reload watcher does not observe changes under `plugins/` either — restart the backend after a plugin Python change. The worker has no file watcher at all (see above).
   `backend`, `worker`, `storage` and `cutover` each build the backend sources into their own image (`indramesh-backend`, `indramesh-worker`, ...) from a shared layer cache, so the helper's `backend` and `worker` selectors both rebuild and recreate `backend`, `worker` and `storage` together.
 
 ## Build Commands

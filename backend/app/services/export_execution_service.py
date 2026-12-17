@@ -7,6 +7,7 @@ the pure CsvExportConnector. Keeps the ARQ worker thin, the connector pure, and
 worker memory bounded by a page instead of by the ObjectType's size.
 """
 
+import asyncio
 import logging
 import os
 import re
@@ -26,7 +27,12 @@ from app.models.object_type_attribute import ObjectTypeAttribute
 from app.models.status import Status
 from app.models.task import Task
 from app.models.user import User
-from app.services.connectors.csv_connector import CsvExportConnector, CsvExportResult, CsvPage
+from app.services.connectors.csv_connector import (
+    CsvExportConnector,
+    CsvExportResult,
+    CsvPage,
+    status_value_id,
+)
 from app.services.export_service import update_export
 from app.services.object_ref_service import (
     denied_ref_attribute_clause,
@@ -315,13 +321,8 @@ async def _fill_status_cache(
     for value in values:
         if type_cache.get(value.object_type_attribute_id) != "status":
             continue
-        if not value.value_simple:
-            continue
-        try:
-            status_uuid = uuid.UUID(value.value_simple)
-        except (ValueError, AttributeError):
-            continue
-        if status_uuid in status_cache:
+        status_uuid = status_value_id(value)
+        if status_uuid is None or status_uuid in status_cache:
             continue
         result = await db.execute(select(Status).where(Status.id == status_uuid))
         status_obj = result.scalar_one_or_none()
@@ -478,7 +479,7 @@ async def execute_csv_export(
 
     # WR-04: reject any export_folder that resolves outside EXPORT_ROOT before ever
     # touching the filesystem (directory traversal, absolute paths, symlink escapes).
-    resolved_dir = os.path.realpath(file_dir)
+    resolved_dir = await asyncio.to_thread(os.path.realpath, file_dir)
     if resolved_dir != EXPORT_ROOT and not resolved_dir.startswith(EXPORT_ROOT + os.sep):
         raise ValueError(
             f"Target export_folder '{target.export_folder}' resolves outside the "
@@ -489,10 +490,15 @@ async def execute_csv_export(
     # Ensure output directory exists
     os.makedirs(file_dir, exist_ok=True)
 
-    # Resolve filename
+    # Resolve filename. The export id makes the path unique per run: the name
+    # and a second-resolution timestamp alone let two runs of the same
+    # definition (two users, or a schedule and a manual start, in one second)
+    # share one ``.partial`` and one published file, so both Export rows pointed
+    # at whichever run finished last — the download checks the row's owner, not
+    # the file's writer, and handed one principal the other's rows.
     timestamp = datetime.now(timezone.utc).replace(tzinfo=None).strftime("%Y%m%d_%H%M%S")
     safe_name = _sanitize_filename(definition.name)
-    filename = f"{safe_name}_{timestamp}.csv"
+    filename = f"{safe_name}_{timestamp}_{export_id}.csv"
     file_path = os.path.join(file_dir, filename)
 
     # D-05/SEC313-17: the export's row set is the acting principal's, not the
@@ -622,7 +628,10 @@ async def execute_csv_export(
     partial_path = f"{file_path}.partial"
     row_count = 0
     try:
-        with open(partial_path, "w", newline="", encoding=encoding) as sink:
+        sink = await asyncio.to_thread(
+            open, partial_path, "w", newline="", encoding=encoding
+        )
+        with sink:
             writer = connector._make_writer(sink)
             connector.write_header(writer, headers)
             async for page in _csv_pages(
@@ -655,7 +664,7 @@ async def execute_csv_export(
         os.replace(partial_path, file_path)
     except BaseException:
         try:
-            if os.path.exists(partial_path):
+            if os.path.exists(partial_path):  # noqa: ASYNC240 - error-path cleanup of one partial file
                 os.remove(partial_path)
         except OSError:  # a leftover is logged, never allowed to mask the cause
             logger.warning("could not remove partial export file %s", partial_path, exc_info=True)

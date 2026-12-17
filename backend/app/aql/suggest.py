@@ -30,6 +30,11 @@ from sqlalchemy import select
 
 from app.aql.parser import _MAX_QUERY_LENGTH, _parser
 from app.models import AttributeType
+from app.services.object_group_service import (
+    HISTOGRAM_UNITS,
+    METRIC_FUNCTIONS,
+    NUMERIC_METRIC_DATA_TYPES,
+)
 from app.services.object_type_attribute_service import (
     list_object_type_attributes,
     list_visible_attribute_name_data_types,
@@ -112,11 +117,37 @@ _GENERIC_FIELDS = ["Name", "objectTypeId"]
 # out-of-scope kinds per Pattern 2's table). DATE_FN/OFFSET are the relative-
 # date terminals; they do not exist in the grammar yet, and listing them early
 # is harmless because this set is only ever intersected with terminals the
-# interactive parser actually accepts.
+# interactive parser actually accepts. The aggregate statement's literals and
+# named terminals (AGGREGATE, PER, WHERE, COUNT, METRIC_FN, DATE_UNIT) are
+# listed here so none of them can leak through the generic classifier; the
+# four measured aggregate positions build their suggestions explicitly
+# (`_aggregate_position`) before the generic path is reached.
 _EXCLUDED_TERMINALS = {
     "$END", "BOOL", "NUMBER", "ORDER", "BY", "NAME", "ORDER_DIRECTION",
-    "REFTYPE", "DATE_FN", "OFFSET",
+    "REFTYPE", "DATE_FN", "OFFSET", "AGGREGATE", "PER", "WHERE", "COUNT",
+    "METRIC_FN", "DATE_UNIT",
 }
+
+# The aggregate statement's first keyword. `_start_for` selects the second
+# parser start when the pre-cursor text's first word is this (or the whole
+# stripped text is a non-empty prefix of it).
+_AGGREGATE_KEYWORD = "aggregate"
+
+# Inserted projection keywords after `AGGREGATE ` (D-15): `count()` plus one
+# `fn(` per service metric function, then the two clause keywords. ORDER is
+# deliberately absent — `transform_aggregate` rejects ORDER BY (D-04), so the
+# dropdown must never lead into that form. After a projection comma only the
+# metric functions are valid (`AGGREGATE count(), BY …` does not parse), so
+# the clause keywords are offered only when the projection is still empty.
+_AGGREGATE_PROJECTION_FUNCTIONS = (
+    "count()",
+    *(f"{fn}(" for fn in METRIC_FUNCTIONS),
+)
+_AGGREGATE_PROJECTION_KEYWORDS = (*_AGGREGATE_PROJECTION_FUNCTIONS, "BY", "WHERE")
+# Clause-tail continuations: a completed projection accepts BY/WHERE; a
+# completed group key accepts PER/WHERE (the only place PER can be offered).
+_AGGREGATE_CLAUSE_BY_KEYWORDS = ("BY", "WHERE")
+_AGGREGATE_CLAUSE_PER_KEYWORDS = ("PER", "WHERE")
 
 # STRING co-accepted with any of these terminals marks a "start of atom"
 # field-name position (Pattern 2, 193-RESEARCH.md — verified empirically).
@@ -218,11 +249,20 @@ async def _lookup_attribute_data_type(db, attribute_type_id) -> Optional[str]:
     return value.value if hasattr(value, "value") else value
 
 
-async def _scoped_field_suggestions(db, object_type_id, user_id, is_superuser) -> list[dict]:
+async def _scoped_field_suggestions(
+    db, object_type_id, user_id, is_superuser, *, numeric_only: bool = False
+) -> list[dict]:
     """ObjectType-scoped attribute field suggestions (incl. inherited),
     calling the SAME service function so Phase 194's PERM-01 permission fix
     propagates automatically (T-193-07). json-typed attributes are excluded
-    entirely (AC-03); names containing `"` are excluded (AC-05)."""
+    entirely (AC-03); names containing `"` are excluded (AC-05).
+
+    `numeric_only` narrows the result to the data types a metric may
+    aggregate (`NUMERIC_METRIC_DATA_TYPES`: integer/double) for the aggregate
+    statement's `sum(`/`avg(` argument position. It is a predicate over the
+    data type this helper already resolves, never a second query, and the
+    default keeps every existing caller's output unchanged.
+    """
     items, _total = await list_object_type_attributes(
         db, object_type_id=object_type_id, limit=500,
         user_id=user_id, is_superuser=is_superuser,
@@ -240,6 +280,8 @@ async def _scoped_field_suggestions(db, object_type_id, user_id, is_superuser) -
                 dtype_cache[attribute_type_id] = await _lookup_attribute_data_type(db, attribute_type_id)
             data_type = dtype_cache[attribute_type_id]
         if data_type == "json":
+            continue
+        if numeric_only and data_type not in NUMERIC_METRIC_DATA_TYPES:
             continue
         suggestions.append({"kind": "field", "value": name, "insertText": f'"{name}"'})
     return suggestions
@@ -262,13 +304,19 @@ async def _global_attribute_name_dtypes(db, user_id, is_superuser) -> dict[str, 
     return name_dtypes
 
 
-async def _global_field_suggestions(db, user_id, is_superuser) -> list[dict]:
+async def _global_field_suggestions(
+    db, user_id, is_superuser, *, numeric_only: bool = False
+) -> list[dict]:
     name_dtypes = await _global_attribute_name_dtypes(db, user_id, is_superuser)
     suggestions: list[dict] = []
     for name, data_types in name_dtypes.items():
         if _has_quote(name):
             continue
         if data_types and all(data_type == "json" for data_type in data_types):
+            continue
+        if numeric_only and not any(
+            data_type in NUMERIC_METRIC_DATA_TYPES for data_type in data_types
+        ):
             continue
         suggestions.append({"kind": "field", "value": name, "insertText": f'"{name}"'})
     return suggestions
@@ -343,20 +391,47 @@ async def _objecttype_value_suggestions(
     return suggestions
 
 
-def _lex_feed(text: str) -> tuple[str, str, set[str], list]:
+def _start_for(text: str) -> str:
+    """Choose the parser start from the text the caller has typed.
+
+    Returns `"aggregate"` when the stripped text is non-empty and either its
+    first whitespace-delimited word is `aggregate` (case-insensitive) or the
+    whole stripped text is a prefix of that word. Returns `"query"` for empty
+    text and for every other text, so the empty-query answer stays
+    byte-identical to the pre-statement endpoint.
+
+    The first-word branch is load-bearing, not a convenience: `"aggregate
+    count() by "` is not a prefix of `"aggregate"`, and under the query start
+    every position after the keyword is `invalid` with zero fed tokens
+    (measured), so the projection, BY, PER and WHERE positions would be
+    unreachable and `get_suggestions` would early-return `[]`.
+    """
+    stripped = text.strip().lower()
+    if not stripped:
+        return "query"
+    if stripped.split(None, 1)[0] == _AGGREGATE_KEYWORD:
+        return "aggregate"
+    if _AGGREGATE_KEYWORD.startswith(stripped):
+        return "aggregate"
+    return "query"
+
+
+def _lex_feed(text: str, start: str = "query") -> tuple[str, str, set[str], list]:
     """Manual lex-and-feed loop against the shared `_parser` singleton.
 
-    Reproduces 193-RESEARCH.md Pattern 1 verbatim. Returns
-    (status, prefix, accepted_terminals, tokens_fed) where status is one of
-    "partial" (cursor mid-token), "invalid" (structurally-invalid prefix,
-    D-03), or "boundary" (cursor sits exactly on a token boundary).
+    Reproduces 193-RESEARCH.md Pattern 1 verbatim, with the start named by
+    `_start_for` (the interactive parser must always be given one of the two
+    grammar starts). Returns (status, prefix, accepted_terminals, tokens_fed)
+    where status is one of "partial" (cursor mid-token), "invalid"
+    (structurally-invalid prefix, D-03), or "boundary" (cursor sits exactly on
+    a token boundary).
 
     tokens_fed is the list of tokens successfully consumed before the loop
     stopped — used for objectType-scope detection and CMP_OP context
     (is the cursor right after OBJECTTYPE_KW, or after an attribute-name
     STRING?).
     """
-    interactive = _parser.parse_interactive(text, "query")
+    interactive = _parser.parse_interactive(text, start)
     lex_stream = interactive.lexer_thread.lex(interactive.parser_state)
     tokens_fed: list = []
     try:
@@ -409,6 +484,129 @@ def _string_position_kind(raw_accepted: set[str], tokens_fed: list) -> Optional[
     return "objectType-value"
 
 
+def _aggregate_position(raw_accepted: set[str], tokens_fed: list) -> Optional[str]:
+    """Name the aggregate cursor position that the generic classifier gets
+    wrong (measured against the real grammar, 341-RESEARCH.md Focus 5).
+
+    - `"projection"`: after the `AGGREGATE` keyword and after a projection
+      comma, where `COUNT`/`METRIC_FN` are accepted.
+    - `"by-key"`: directly after `BY`, where `{NAME, STRING}` would otherwise
+      classify as `attr-value` (no suggestions). The `BY` after `ORDER` is
+      excluded — `AGGREGATE … ORDER BY` is rejected by `transform_aggregate`
+      (D-04), so that position must not offer group keys.
+    - `"per-unit"`: where the named `DATE_UNIT` terminal is accepted.
+    - `"metric-argument"`: inside a metric call, i.e. the last two fed tokens
+      are `METRIC_FN` then `LPAR`; only `STRING` is accepted there, which the
+      generic path would read as an ObjectType value.
+    - `"clause-by"`: after a completed projection, where the generic path
+      offers nothing; `BY` and `WHERE` are the only continuations.
+    - `"clause-per"`: after a completed group key, where `PER` (never offered
+      anywhere else) and `WHERE` are the only continuations.
+
+    `per-unit` is checked on the raw accepted set because `DATE_UNIT` is a
+    named terminal (plan 01's correction); the research's `{DAY, WEEK, MONTH}`
+    set belongs to the old anonymous-literal sketch and no longer occurs.
+    Returns `None` for every other position so the existing classifier is
+    untouched.
+    """
+    last = tokens_fed[-1] if tokens_fed else None
+    previous = tokens_fed[-2] if len(tokens_fed) >= 2 else None
+
+    if last is not None and last.type == "AGGREGATE" and "COUNT" in raw_accepted:
+        return "projection"
+    if last is not None and last.type == "COMMA" and "COUNT" in raw_accepted:
+        return "projection"
+    if (
+        last is not None
+        and last.type == "BY"
+        and (previous is None or previous.type != "ORDER")
+    ):
+        return "by-key"
+    if (
+        last is not None
+        and previous is not None
+        and previous.type == "METRIC_FN"
+        and last.type == "LPAR"
+    ):
+        return "metric-argument"
+    # Clause tails: a completed group key accepts PER/WHERE, a completed
+    # projection BY/WHERE. Both were measured against the real grammar.
+    if "PER" in raw_accepted:
+        return "clause-per"
+    if {"BY", "WHERE"} <= raw_accepted:
+        return "clause-by"
+    if "DATE_UNIT" in raw_accepted:
+        return "per-unit"
+    return None
+
+
+async def _aggregate_suggestions(
+    db, position: str, text: str, user_id, is_superuser, tokens_fed: list
+) -> list[dict]:
+    """Build the answered list for one measured aggregate cursor position.
+
+    Keyword-style inserts reuse `syntax-keyword` and attribute names reuse
+    `field` (D-15): no new suggestion kind, so no icon, no
+    `aql.suggestion_kind_*` catalog key and no dropdown change is needed.
+    """
+    if position == "projection":
+        # A projection comma still expects a metric (`AGGREGATE count(), BY`
+        # does not parse), so the clause keywords are offered only while the
+        # projection is empty.
+        projection_keywords = (
+            _AGGREGATE_PROJECTION_KEYWORDS
+            if tokens_fed and tokens_fed[-1].type == "AGGREGATE"
+            else _AGGREGATE_PROJECTION_FUNCTIONS
+        )
+        return [
+            {"kind": "syntax-keyword", "value": value, "insertText": value}
+            for value in projection_keywords
+        ]
+
+    if position == "by-key":
+        # The groupable fields are the field helpers' own lists (sortable data
+        # types; JSON and quoted names already excluded). A scope cannot
+        # grammatically precede BY, but the same scope resolution is used here
+        # so the branch stays correct if it ever can.
+        object_type_id = await _resolve_scope_object_type_id(
+            db, text, user_id, is_superuser
+        )
+        if object_type_id is not None:
+            return await _scoped_field_suggestions(db, object_type_id, user_id, is_superuser)
+        return await _global_field_suggestions(db, user_id, is_superuser)
+
+    if position == "per-unit":
+        return [
+            {"kind": "syntax-keyword", "value": unit, "insertText": unit}
+            for unit in HISTOGRAM_UNITS
+        ]
+
+    if position in ("clause-by", "clause-per"):
+        keywords = (
+            _AGGREGATE_CLAUSE_PER_KEYWORDS
+            if position == "clause-per"
+            else _AGGREGATE_CLAUSE_BY_KEYWORDS
+        )
+        return [
+            {"kind": "syntax-keyword", "value": value, "insertText": value}
+            for value in keywords
+        ]
+
+    if position == "metric-argument":
+        object_type_id = await _resolve_scope_object_type_id(
+            db, text, user_id, is_superuser
+        )
+        if object_type_id is not None:
+            return await _scoped_field_suggestions(
+                db, object_type_id, user_id, is_superuser, numeric_only=True
+            )
+        return await _global_field_suggestions(
+            db, user_id, is_superuser, numeric_only=True
+        )
+
+    return []
+
+
 def _classify(accepted: set[str], include_generic_fields: bool) -> list[dict]:
     """Map a raw (already-exclusion-filtered) Lark terminal-name set to
     classified suggestion dicts. Hand-authored terminal -> kind table
@@ -457,6 +655,12 @@ async def get_suggestions(
     value suggestions via `list_object_types` (AC-04), and exact-casing /
     quote-exclusion filtering applied across all name-bearing suggestions
     (AC-05).
+
+    D-15: the parser start follows the typed text (`_start_for`), the `AGG`
+    prefix answers `AGGREGATE` before any lexing (the parser reports it
+    `invalid`), and the four measured aggregate positions are answered
+    explicitly (`_aggregate_position`). No new request field, endpoint or
+    suggestion kind.
     """
     if cursor_pos < 0 or cursor_pos > len(ql_query):
         return []
@@ -466,13 +670,40 @@ async def get_suggestions(
     if len(text) > _MAX_QUERY_LENGTH:
         return []
 
+    start = _start_for(text)
+    stripped = text.strip()
+    if start == "aggregate" and 0 < len(stripped) < len(_AGGREGATE_KEYWORD):
+        # D-15's AGG prefix: the interactive parser reports a bare prefix as
+        # `invalid` with an empty accepts() set, so this is a lexical rule
+        # before any lexing. It fires only for a partial prefix (1..8 chars),
+        # never for the complete word, and adds no parser work.
+        return [{"kind": "syntax-keyword", "value": "AGGREGATE", "insertText": "AGGREGATE"}]
+
     try:
-        status, prefix, raw_accepted, tokens_fed = _lex_feed(text)
+        status, prefix, raw_accepted, tokens_fed = _lex_feed(text, start)
     except LarkError:
         return []
 
     if status == "invalid":
         return []
+
+    # `AGGREGATE … ORDER BY` parses but is rejected by `transform_aggregate`
+    # (D-04), so nothing beyond ORDER is offered: the generic path would read
+    # `… ORDER BY ` as the query start's sort-field position (NAME + last BY)
+    # and offer fields that lead straight into the rejected statement.
+    if start == "aggregate" and any(token.type == "ORDER" for token in tokens_fed):
+        return []
+
+    aggregate_position = _aggregate_position(raw_accepted, tokens_fed)
+    if aggregate_position is not None:
+        aggregate_suggestions = await _aggregate_suggestions(
+            db, aggregate_position, text, user_id, is_superuser, tokens_fed
+        )
+        return [
+            suggestion
+            for suggestion in aggregate_suggestions
+            if not _has_quote(suggestion.get("value"))
+        ]
 
     string_kind = _string_position_kind(raw_accepted, tokens_fed)
 

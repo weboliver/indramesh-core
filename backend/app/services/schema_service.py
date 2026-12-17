@@ -140,7 +140,7 @@ async def create_schema(
         key=schema_data.key,
         name=schema_data.name,
         description=schema_data.description,
-        keygen=schema_data.keygen or schema_data.key or schema_name_to_slug(schema_data.name),
+        keygen=(schema_data.keygen or "").strip() or schema_data.key or schema_name_to_slug(schema_data.name),
         primary_color=schema_data.primary_color,
         header_bg_color=schema_data.header_bg_color,
         sidebar_bg_color=schema_data.sidebar_bg_color,
@@ -921,6 +921,9 @@ async def create_schema_from_tree(
                     ) from None
 
     slug = schema_name_to_slug(request.name)
+    # The REST route may carry a chosen key generator (SchemaTreeCreateRequest);
+    # the SDK DTO has none, so plugin-created schemas keep the name slug.
+    keygen = (getattr(request, "keygen", None) or "").strip() or slug
     existing = await db.execute(
         select(Schema).where(Schema.source_id == request.source_id)
     )
@@ -933,6 +936,10 @@ async def create_schema_from_tree(
             raise SchemaNameConflict(
                 f"A schema named {request.name!r} already exists in this Source"
             )
+        if (row.keygen or "") == keygen:
+            raise SchemaNameConflict(
+                f"The key generator {keygen!r} is already used by a schema in this Source"
+            )
 
     at_result = await db.execute(select(AttributeType))
     attr_type_dict = {row.data_type: row.id for row in at_result.scalars().all()}
@@ -942,7 +949,7 @@ async def create_schema_from_tree(
         key=slug,
         name=request.name,
         description=request.description,
-        keygen=slug,
+        keygen=keygen,
     )
     db.add(db_schema)
     await db.flush()

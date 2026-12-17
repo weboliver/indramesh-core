@@ -38,17 +38,38 @@ export function createContributionRegistry() {
     })
 
     registered.forEach((pluginContributions, pluginName) => {
+      // A section this plugin lost to another owner can never be opened under
+      // this plugin's name, so a badge bound to it is rejected, not kept dormant.
+      // objectDetailSections precedes itemBadges in SLOT_CONFLICT_KEYS.
+      const lostSections = new Set()
       SLOT_FAMILIES.forEach((family) => {
         const entries = pluginContributions[family]
         if (!Array.isArray(entries)) return
         const keyField = SLOT_CONFLICT_KEYS[family]
         entries.forEach((entry) => {
+          if (
+            family === 'itemBadges' &&
+            entry?.revealWith !== undefined &&
+            lostSections.has(entry.revealWith)
+          ) {
+            rejected.push({
+              kind: 'entry_invalid',
+              family,
+              slot: `${family}:${entry?.id ?? '?'}`,
+              pluginName,
+              reason: `entry_invalid:${family}:revealWith names objectDetailSections:${entry.revealWith}, claimed by another plugin`,
+            })
+            return
+          }
           const key = entry?.[keyField]
           if (key === undefined || key === null) {
             next[family].push({ ...entry, pluginName })
             return
           }
           if (claimed[family].has(key)) {
+            if (family === 'objectDetailSections' && claimed[family].get(key) !== pluginName) {
+              lostSections.add(key)
+            }
             rejected.push({
               kind: 'slot_conflict',
               family,

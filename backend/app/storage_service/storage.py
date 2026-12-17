@@ -1,3 +1,4 @@
+import asyncio
 import os
 import tempfile
 import uuid
@@ -101,6 +102,12 @@ def list_blob_page(
     }
 
 
+def _remove_if_present(path: str) -> None:
+    """Remove a temp blob file when the failed write left one behind."""
+    if os.path.exists(path):
+        os.remove(path)
+
+
 async def write_blob_atomic(final_path: str, chunks) -> int:
     """Stream chunks into a temp file in the same shard dir, fsync, atomic rename.
 
@@ -127,8 +134,7 @@ async def write_blob_atomic(final_path: str, chunks) -> int:
         os.chmod(tmp_path, 0o660)
         os.replace(tmp_path, final_path)
     except Exception:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
+        await asyncio.to_thread(_remove_if_present, tmp_path)
         raise
     return total
 

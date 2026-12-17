@@ -31,6 +31,9 @@
 # pair on a fresh checkout, and the upstream image carries only libssl3, not the CLI. Its old
 # runtime `apk add` fallback cannot write since the Compose service runs with `read_only: true`
 # (332.1-07), so every fresh Docker install stopped with nginx exit 99.
+# 2026-12-16 (1.0.3 audit loop, revision r3): rebuilt with --no-cache on the same 1.30.7-alpine
+# base so the `apk upgrade --no-cache` layer picks up the current busybox/openssl packages. The
+# 1.31 mainline line is deliberately not taken for 1.0.3.
 FROM nginx:1.30.7-alpine
 
 USER root

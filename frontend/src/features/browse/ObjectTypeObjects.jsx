@@ -12,6 +12,7 @@ import { useLanguages, useSchemaLanguages } from '../../shared/hooks/use-languag
 import { useLanguagePreview } from '../../shared/components/LanguagePreviewProvider'
 import { useActiveSchema } from '../../shared/components/ActiveSchemaProvider'
 import { useSchema } from '../../shared/hooks/use-schemas'
+import { decidePreviewMode } from '../../shared/lib/preview-language'
 import {
   useObjectTypeAttributes,
   useCreateObjectTypeAttribute,
@@ -347,24 +348,31 @@ export default function ObjectTypeObjectsPage() {
   const { data: schemaLanguageList } = useSchemaLanguages(baseOt?.schema_id)
   const { data: systemLanguageList } = useLanguages()
   const { lang, languageList } = useActiveLanguage({ schemaLanguages: schemaLanguageList, systemLanguages: systemLanguageList })
-  // D-01: preview overrides the global lang while active; global lang resumes when preview is off.
-  // D-12 safety: only apply the preview when its code is enabled for THIS schema — a direct
-  // navigation to an OT of another schema must not leak a stale preview language in.
-  const effectiveLang = previewLang && schemaLanguageList?.some((l) => l.code === previewLang)
-    ? previewLang
-    : lang
+  // The base ObjectType fetch does not depend on the effective language, so the
+  // schema record (and its current default) can be read before the mode decision.
+  const { data: schemaRecord } = useSchema(baseOt?.schema_id)
+  const previewDecision = decidePreviewMode({
+    previewLang,
+    defaultLanguageCode: schemaRecord?.default_language_code,
+    schemaLanguages: schemaLanguageList,
+  })
+  // D-01: preview overrides the global lang only while it is a valid, active,
+  // non-default target of THIS schema; otherwise the default mode applies and the
+  // global lang resumes. D-12 safety: a preview carried over from another schema's
+  // navigation cannot leak in — it is not a member of this schema's language list.
+  const effectiveLang = previewDecision.state === 'preview' ? previewLang : lang
   const { data: translatedOt } = useObjectType(objectTypeId, effectiveLang)
   const ot = effectiveLang ? (translatedOt || baseOt) : baseOt
-  // isPreviewReadOnly intentionally stays keyed off the raw previewLang (not the schema-validated
-  // guard above) — during the brief window before schemaLanguageList loads, failing toward "locked"
-  // is the safe direction; failing toward "unlocked" would reopen the write paths this phase closes.
-  const isPreviewReadOnly = !!previewLang
+  // isPreviewReadOnly follows the decision: 'pending' stays locked while the
+  // schema/languages load (fail-closed), 'preview' locks the write paths, and
+  // 'default' restores the page's normal editability — even when the raw
+  // previewLang still holds a stale or now-default code.
+  const isPreviewReadOnly = previewDecision.state !== 'default'
 
   // Keep the Sidebar's active source/schema in sync with whatever ObjectType
   // is actually being viewed — a search-result click (or any other direct
   // navigation to an ObjectType outside the currently browsed schema) must
   // not leave the sidebar showing the previous schema's hierarchy tree.
-  const { data: schemaRecord } = useSchema(ot?.schema_id)
   const { activeSourceId, activeSchemaId, setActiveSchema, setActiveObjectTypeId } = useActiveSchema()
   useEffect(() => {
     if (ot?.id) setActiveObjectTypeId(ot.id)

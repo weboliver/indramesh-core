@@ -34,7 +34,7 @@ import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import ARRAY, String, bindparam, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -57,6 +57,15 @@ ACTIVE_DELETE_STATUSES = (
     TaskStatus.PENDING.value,
     TaskStatus.RUNNING.value,
 )
+
+#: Type-only bind for the three raw-SQL admission statements (IN-02, 332.2).
+#: The tuple above is the single source and its value is supplied per call, so
+#: a status added to it is honoured by all three statements. Capturing a value
+#: here at import time would freeze the tuple and leave the statements ignoring
+#: a later status again — the drift this bind exists to prevent. ``ARRAY(String)``
+#: makes PostgreSQL see a ``text[]`` for the ``String(20)`` status column, so
+#: ``current_status = ANY(:statuses)`` compares without a cast.
+_ACTIVE_STATUSES_BIND = bindparam("statuses", type_=ARRAY(String))
 
 #: 331.2-15 (PERF-FIX-09): how long a ``RUNNING`` delete task may go without a
 #: heartbeat before it counts as interrupted. Eight times the worker's
@@ -522,8 +531,8 @@ async def assert_source_descendants_not_under_deletion(
             """
             SELECT 1
             FROM tasks t
-            WHERE t.tasktype = 'DELETE'
-              AND t.current_status IN ('PENDING', 'RUNNING')
+            WHERE t.tasktype = :tasktype
+              AND t.current_status = ANY(:statuses)
               AND (
                 (
                     t.target_entity_type = 'schema'
@@ -543,8 +552,12 @@ async def assert_source_descendants_not_under_deletion(
               )
             LIMIT 1
             """
-        ),
-        {"source_id": str(source_id)},
+        ).bindparams(_ACTIVE_STATUSES_BIND),
+        {
+            "source_id": str(source_id),
+            "tasktype": CONTAINER_DELETE_TASKTYPE,
+            "statuses": list(ACTIVE_DELETE_STATUSES),
+        },
     )
     if result.scalar_one_or_none() is not None:
         raise ContainerDeleteConflict(CONTAINER_BUSY_MESSAGE)
@@ -575,16 +588,20 @@ async def assert_schema_descendants_not_under_deletion(
             """
             SELECT 1
             FROM tasks t
-            WHERE t.tasktype = 'DELETE'
-              AND t.current_status IN ('PENDING', 'RUNNING')
+            WHERE t.tasktype = :tasktype
+              AND t.current_status = ANY(:statuses)
               AND t.target_entity_type = 'object_type'
               AND t.target_entity_id IN (
                   SELECT id FROM object_types WHERE schema_id = :schema_id
               )
             LIMIT 1
             """
-        ),
-        {"schema_id": str(schema_id)},
+        ).bindparams(_ACTIVE_STATUSES_BIND),
+        {
+            "schema_id": str(schema_id),
+            "tasktype": CONTAINER_DELETE_TASKTYPE,
+            "statuses": list(ACTIVE_DELETE_STATUSES),
+        },
     )
     if result.scalar_one_or_none() is not None:
         raise ContainerDeleteConflict(CONTAINER_BUSY_MESSAGE)
@@ -624,14 +641,18 @@ async def assert_no_ancestor_type_delete(
             SELECT 1
             FROM tasks t
             INNER JOIN ancestors a ON a.id = t.target_entity_id
-            WHERE t.tasktype = 'DELETE'
-              AND t.current_status IN ('PENDING', 'RUNNING')
+            WHERE t.tasktype = :tasktype
+              AND t.current_status = ANY(:statuses)
               AND t.target_entity_type = 'object_type'
               AND a.id <> :type_id
             LIMIT 1
             """
-        ),
-        {"type_id": str(object_type_id)},
+        ).bindparams(_ACTIVE_STATUSES_BIND),
+        {
+            "type_id": str(object_type_id),
+            "tasktype": CONTAINER_DELETE_TASKTYPE,
+            "statuses": list(ACTIVE_DELETE_STATUSES),
+        },
     )
     if result.scalar_one_or_none() is not None:
         raise ContainerDeleteConflict(CONTAINER_BUSY_MESSAGE)

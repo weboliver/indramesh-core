@@ -1,0 +1,38 @@
+# traefik-helmchartconfig.yaml — Phase 341.2 (D-16): `externalTrafficPolicy: Local`
+# for the k3s-bundled Traefik Service, applied by scripts/k8s/install.sh on EVERY
+# run (scripts/k8s/lib/traefik.sh). A k3s `HelmChartConfig` is the supported way
+# to add values to a bundled add-on; the k3s helm-controller re-reconciles the
+# Traefik HelmChart when this object changes and passes `valuesContent` as an
+# additional values file (chart < HelmChart < HelmChartConfig < HelmChart.spec.set).
+#
+# Why: with the default `Cluster` policy the node SNATs the source address before
+# the packet reaches Traefik, so every client looks like the node (or the pod
+# CIDR) at the next hop — the per-IP limits, the failed-auth lockout and the
+# security record then become global instead of per client. `Local` keeps the
+# client address on the wire; together with PROXY protocol v2 on the
+# IngressRouteTCP (deploy/helm/indramesh/templates/ingressroutetcp.yaml) the
+# backend finally sees the real client address.
+#
+# This is deliberately a CLUSTER-WIDE Traefik change and NOT a chart template:
+# the Helm chart stays k3s-agnostic. On a single-node k3s it is lossless (the
+# only node is always the local endpoint). On a multi-node cluster it changes
+# ingress behaviour everywhere: traffic that lands on a node without a Traefik
+# pod is no longer forwarded. Reversible by deleting this object and restarting
+# Traefik. Known k3s caveat: `externalTrafficPolicy=local` does not preserve the
+# source IP when the node uses `node-external-ip` behind NAT (k3s docs,
+# "Service Load Balancer" known issue) — this host has no `node-external-ip`.
+#
+# The values path is `service.spec.*`: chart v40 moved the Service fields from
+# `service.*` to `service.spec.*` (k3s docs, "Traefik Service Type"). The
+# packaged Traefik HelmChart already sets `service.spec.ipFamilyPolicy`, and an
+# additional values file merges into that map rather than replacing it.
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+  name: traefik
+  namespace: kube-system
+spec:
+  valuesContent: |-
+    service:
+      spec:
+        externalTrafficPolicy: Local

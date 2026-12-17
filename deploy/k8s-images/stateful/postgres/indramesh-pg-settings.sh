@@ -1,6 +1,6 @@
 #!/bin/sh
-# indramesh-pg-settings.sh — the ONE definition of the two restart-time server
-# settings the own Postgres image bakes in (Phase 312.1, D-11/D-12, PGAGE-02).
+# indramesh-pg-settings.sh — the ONE definition of the restart-time server
+# settings the own Postgres image bakes in: two enforced values and one floor.
 #
 # Sourced by (never executed directly):
 #   /usr/local/bin/indramesh-postgres-entrypoint.sh             (wrapper entrypoint:
@@ -16,8 +16,8 @@
 # PG_VERSION file, and a fresh initdb. The alternative mechanisms all fail that
 # requirement — postgresql.conf.sample and initdb arguments are fresh-init-only,
 # and `-c` command arguments are lost the moment the run command is overridden
-# and invisible in the data directory. No `command:`/`args:` exists anywhere
-# for these settings (D-12).
+# and invisible in the data directory. So no `command:`/`args:` exists anywhere
+# for these settings.
 #
 # Nothing in this file may reference the system temp directory or a
 # temporary-file helper: under the pod's read-only root filesystem the ONLY
@@ -82,10 +82,49 @@ indramesh_ensure_setting() {
   rm -f "$_indramesh_tmp"
 }
 
-# The two settings live here, side by side, so both paths can never drift apart.
+# indramesh_ensure_minimum <data-directory> <parameter> <floor>
+#
+# Raises an integer setting to at least <floor> and leaves a higher value alone.
+# Used for max_connections: the stock default of 100 is below what one backend
+# process, one worker and the reserved tooling slots need once headroom is added
+# (the optimization.sh budget for that shape), so the image never starts below
+# the floor. A value an operator or `optimization.sh --apply` wrote through
+# ALTER SYSTEM lives in the same file; enforcing an exact value here would undo
+# it on the next start, and because max_connections only changes on a restart,
+# the tool's value would never take effect. A missing, lower or non-integer
+# assignment is replaced by the floor, through the same single-assignment rewrite
+# as indramesh_ensure_setting.
+indramesh_ensure_minimum() {
+  _indramesh_dir="${1:?data directory required}"
+  _indramesh_key="${2:?parameter name required}"
+  _indramesh_floor="${3:?floor required}"
+  _indramesh_file="$_indramesh_dir/postgresql.auto.conf"
+  _indramesh_keep="$_indramesh_floor"
+  if [ -f "$_indramesh_file" ]; then
+    _indramesh_raw="$(sed -n "s/^[[:space:]]*${_indramesh_key}[[:space:]]*=[[:space:]]*//p" "$_indramesh_file" | tail -n 1)"
+    _indramesh_cur="${_indramesh_raw#\'}"
+    _indramesh_cur="${_indramesh_cur%\'}"
+    _indramesh_cur="$(printf '%s' "$_indramesh_cur" | tr -d '[:space:]')"
+    case "$_indramesh_cur" in
+      ''|*[!0-9]*) ;;                                                   # missing or not an integer
+      *) [ "$_indramesh_cur" -ge "$_indramesh_floor" ] && _indramesh_keep="$_indramesh_raw" ;;
+    esac
+  fi
+  # A kept value is written back verbatim (quoting included) rather than left in
+  # place: indramesh_ensure_setting moves each parameter to the end, so skipping
+  # this one would reorder the file on every start and break idempotence.
+  indramesh_ensure_setting "$_indramesh_dir" "$_indramesh_key" "$_indramesh_keep"
+}
+
+# The settings live here, side by side, so both paths can never drift apart.
+# The max_connections floor must stay equal to the lower clamp of
+# opt_max_connections in scripts/docker/lib/optimization_formulas.sh: a lower
+# proposal there would be raised here on the next start and fail the tool's
+# read-back.
 indramesh_write_server_settings() {
   indramesh_ensure_setting "$1" shared_preload_libraries age
   indramesh_ensure_setting "$1" wal_level logical
+  indramesh_ensure_minimum "$1" max_connections 120
 }
 
 # Existing data directory (Compose today, the Kubernetes PVC after the image

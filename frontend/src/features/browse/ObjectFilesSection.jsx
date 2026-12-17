@@ -68,7 +68,7 @@ function useObjectFiles(objectId, enabled) {
 // running/failed/cancelled queue entries are component state that survives
 // any list refetch (Pitfall 5). Every tracer-visible string resolves through
 // its catalogued `browse.files.*` key (279-06 contract).
-function ObjectFilesSectionInner({ objectId, active }) {
+function ObjectFilesSectionInner({ objectId, active, openSectionKey }) {
   const { t } = useTranslation()
   const formatDate = useFormatDate()
   const queryClient = useQueryClient()
@@ -127,7 +127,7 @@ function ObjectFilesSectionInner({ objectId, active }) {
     for (const file of files) itemsById[file.id] = file.managed_by
     return { objectId, itemsById }
   }, [objectId, files])
-  const fileBadges = usePluginItemBadges('file', fileIds, fileBadgeContext)
+  const fileBadges = usePluginItemBadges('file', fileIds, fileBadgeContext, openSectionKey)
 
   const startUpload = useCallback((entry) => {
     // D-08 re-check on retry: a browser-known oversize file stays a local
@@ -521,7 +521,10 @@ function ObjectFilesSectionInner({ objectId, active }) {
 // D-20/R-04: read access preserves the disclosure, list, and download; only
 // the mutation controls are gated on objects:update — the backend record
 // permission dependencies are the enforcement point, this gate is
-// visibility only.
-export default function ObjectFilesSection({ objectId, active }) {
-  return <ObjectFilesSectionInner objectId={objectId} active={active} />
+// visibility only. `openSectionKey` is the panel's reveal gate and is
+// deliberately not defaulted (an ungated caller keeps the 1.0.2 behaviour).
+export default function ObjectFilesSection({ objectId, active, openSectionKey }) {
+  return (
+    <ObjectFilesSectionInner objectId={objectId} active={active} openSectionKey={openSectionKey} />
+  )
 }

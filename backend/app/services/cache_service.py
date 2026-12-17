@@ -123,6 +123,37 @@ async def set_cached_with_tags(
         logger.exception("Cache set with tags error for key %s", key)
 
 
+async def set_cached_many_with_tags(
+    entries: list[tuple[str, dict | list, list[str]]],
+    ttl: int | None = None,
+    entity_type: str | None = None,
+    is_list: bool = False,
+) -> None:
+    """Write several tagged entries in one pipeline with the single-write rules.
+
+    Every entry issues exactly the commands :func:`set_cached_with_tags` issues
+    — ``SETEX``, then per tag ``SADD``/``EXPIRE NX``/``EXPIRE GT`` — so a batch
+    write can neither shorten a tag's life nor leave a live member unreachable
+    (M3). One pipeline instead of four round trips per id; used by the batched
+    record-permission resolver, where all entries share one TTL.
+    """
+    if not entries:
+        return
+    try:
+        resolved_ttl = _resolve_ttl(entity_type, ttl, is_list=is_list)
+        redis = await get_redis()
+        pipe = redis.pipeline()
+        for key, value, tags in entries:
+            pipe.setex(key, resolved_ttl, json.dumps(value, default=str))
+            for tag in tags:
+                pipe.sadd(tag, key)
+                pipe.expire(tag, resolved_ttl, nx=True)
+                pipe.expire(tag, resolved_ttl, gt=True)
+        await pipe.execute()
+    except Exception:
+        logger.exception("Cache set-many with tags error")
+
+
 async def invalidate_by_tags(tags: list[str]):
     try:
         redis = await get_redis()

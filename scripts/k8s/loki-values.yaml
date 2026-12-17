@@ -41,15 +41,17 @@ deploymentMode: Monolithic
 
 loki:
   # Phase 323 (D-20, IMG-07): the pinned chart 18.13.8 carries appVersion 3.7.8
-  # (`helm show chart` verified), so the image is raised to 3.7.9 — the smallest
-  # release on the same line that closes the HIGH/CRITICAL findings measured in
-  # the 1.0.0 image (.planning/security/trivy-323-1.0.1.txt). This is the
+  # (`helm show chart` verified), so the image is raised through this
   # component-level `loki.image.tag` key that the monolithic StatefulSet reads;
-  # verified with `helm template` against the pinned chart (rendered image:
-  # docker.io/grafana/loki:3.7.9). No chart bump, so every trim key below keeps
-  # its 18.13.8 verification.
+  # verified with `helm template` against the pinned chart. No chart bump, so
+  # every trim key below keeps its 18.13.8 verification.
+  # 2026-11-29 (1.0.3, MAINT-01): tag raised to 3.7.11 — the newest patch on the
+  # same 3.7 line; the release marks the containerd v2.2.10 bump as [SECURITY]
+  # (#26620) and names no CVE id. History: 3.7.9 was the smallest release on the
+  # line that closed the 1.0.0 HIGH/CRITICAL findings
+  # (.planning/security/trivy-323-1.0.1.txt); 1.0.2 moved one step to 3.7.10.
   image:
-    tag: "3.7.9"
+    tag: "3.7.11"
   # Default true — every query would otherwise need an X-Scope-OrgID header.
   auth_enabled: false
   # Default s3. This stack has no object storage; use the local filesystem.

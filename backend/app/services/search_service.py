@@ -1269,6 +1269,14 @@ async def search_objects(
     user_id: str | None,
     is_superuser: bool,
 ) -> SearchResponse:
+    """Search objects through OpenSearch with cache-aside and principal filtering.
+
+    The passed session is **reset** before the OpenSearch request via
+    ``release_request_connection``: the reset ends the request's transaction
+    and therefore discards any uncommitted work, so call this only on a read
+    path that has no pending writes. The session stays usable afterwards and
+    its next statement checks a connection out again.
+    """
     # --- Principal resolution happens BEFORE the cache key (D-07) ---
     # The key carries a principal component derived from the resolved role ids,
     # so two principals with different DENY sets can never share an entry, and

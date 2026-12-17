@@ -16,6 +16,7 @@ paths only (D-17) — never dictionary text.
 module-level functions (not inlined) so failure-injection tests can
 monkeypatch a specific stage of the pipeline without faking the filesystem.
 """
+import asyncio
 import json
 import os
 import shutil
@@ -46,13 +47,18 @@ class UiTranslationExportError(Exception):
 
 
 def _chmod_best_effort(path: str, mode: int) -> None:
-    """Widen a path's mode bits so both the container's appuser and the host
-    user (different UID, not in the same group — the whole reason this bind
-    mount needs help) can read/write it. Best-effort like
-    docker-entrypoint.sh's own boot-time sweep: a pre-existing path owned by
-    a third UID (e.g. a stale export from a prior container UID) can't be
-    chmod'd by a non-owner non-root process, and that must never fail an
-    otherwise-successful export over a convenience permission widening."""
+    """Apply the primary-gid contract's group-only bits to a created path.
+
+    The host ``frontend/locales`` directory is prepared once by the installer
+    (``scripts/docker/install.sh``): group write on, world write off, and its
+    group set to the gid the container process runs with — appuser's PRIMARY
+    gid (``docs/DEVELOPMENT.md`` § "UI translation export and
+    ``frontend/locales``"). This helper applies the same group-only bits to
+    the directories and files the service creates inside that prepared mount,
+    so the host user keeps edit access without world write. Best effort
+    because a path owned by a third UID cannot be chmod'd by a non-owner
+    non-root process, and that must never fail an otherwise-successful export.
+    """
     try:
         os.chmod(path, mode)
     except OSError:
@@ -64,25 +70,30 @@ def _stage_target(target_path: str, payload_bytes: bytes) -> str:
     and return its path. Creates the target's directory if missing (D-05).
     Never touches target_path itself — publication is a separate step.
 
-    docker-entrypoint.sh's chmod-on-boot sweep only covers paths that exist
-    at container start; a language directory created here mid-run (or a
-    file replaced later) would otherwise stay owned/moded by the container's
-    UID with no boot-time sweep having ever seen it, locking the host
-    developer out of hand-editing the export without sudo. So this function
-    widens what it creates directly, every time, mode bits only (never
-    touches ownership — see docker-entrypoint.sh for why chown is wrong
-    here). Sets world (not just group) bits, matching the entrypoint's
-    `a+rwX`: the host user is neither the file's owner nor in its group.
+    The installer's one-time preparation only covers paths that exist when it
+    runs; a language directory created here mid-run (or a file replaced later)
+    is never seen by it. So this function applies the same group-only bits at
+    creation: the directory gets ``0o775`` and the temp file ``0o664``, which
+    keeps group write for the documented primary-gid contract and never sets a
+    world bit. Ownership is never touched (no chown) — the host user stays the
+    owner, and world write stays off.
     """
     target_dir = os.path.dirname(target_path)
     os.makedirs(target_dir, exist_ok=True)
-    _chmod_best_effort(target_dir, 0o777)
+    _chmod_best_effort(target_dir, 0o775)
     temp_path = f"{target_path}.tmp-{uuid.uuid4().hex}"
-    with open(temp_path, "wb") as f:
-        f.write(payload_bytes)
-        f.flush()
-        os.fsync(f.fileno())
-    _chmod_best_effort(temp_path, 0o666)
+    try:
+        with open(temp_path, "wb") as f:
+            f.write(payload_bytes)
+            f.flush()
+            os.fsync(f.fileno())
+        _chmod_best_effort(temp_path, 0o664)
+    except BaseException:
+        try:
+            os.remove(temp_path)
+        except OSError:
+            pass
+        raise
     return temp_path
 
 
@@ -144,8 +155,9 @@ async def export_ui_translation_dictionaries(
         payload_bytes = _serialize_dictionary(dictionary["strings"])
 
         relative_path = f"{language.code}/systemui.json"
-        target_path = os.path.realpath(
-            os.path.join(UI_TRANSLATION_EXPORT_ROOT, language.code, "systemui.json")
+        target_path = await asyncio.to_thread(
+            os.path.realpath,
+            os.path.join(UI_TRANSLATION_EXPORT_ROOT, language.code, "systemui.json"),
         )
         if target_path != UI_TRANSLATION_EXPORT_ROOT and not target_path.startswith(
             UI_TRANSLATION_EXPORT_ROOT + os.sep
@@ -200,9 +212,9 @@ async def export_ui_translation_dictionaries(
             if entry.get("published"):
                 if entry.get("had_existing"):
                     shutil.copy2(entry["backup_path"], entry["target_path"])
-                elif os.path.exists(entry["target_path"]):
+                elif os.path.exists(entry["target_path"]):  # noqa: ASYNC240 - failure-path cleanup of one target
                     os.remove(entry["target_path"])
-            elif entry.get("temp_path") and os.path.exists(entry["temp_path"]):
+            elif entry.get("temp_path") and os.path.exists(entry["temp_path"]):  # noqa: ASYNC240 - failure-path cleanup of one temp file
                 os.remove(entry["temp_path"])
         raise
     finally:
@@ -212,7 +224,7 @@ async def export_ui_translation_dictionaries(
         for entry in staged:
             for key in ("backup_path", "temp_path"):
                 path = entry.get(key)
-                if path and os.path.exists(path):
+                if path and os.path.exists(path):  # noqa: ASYNC240 - finally cleanup of a handful of staged paths
                     try:
                         os.remove(path)
                     except OSError:

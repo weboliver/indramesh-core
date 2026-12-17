@@ -62,6 +62,7 @@ ROOT_DIR="$(cd "$K8S_DIR/.." && pwd)"
 . "$LIB_DIR/reachability.sh"
 . "$LIB_DIR/local_forward.sh"
 . "$LIB_DIR/namespace.sh"
+. "$LIB_DIR/traefik.sh"
 . "$LIB_DIR/secrets.sh"
 . "$LIB_DIR/cert_manager.sh"
 . "$LIB_DIR/monitoring.sh"
@@ -241,8 +242,9 @@ LLM_PROVIDER_VALUE="$(env_file_value "$ENV_FILE" "LLM_PROVIDER")"
 LLM_BASE_URL_VALUE="$(env_file_value "$ENV_FILE" "LLM_BASE_URL")"
 LLM_MODEL_VALUE="$(env_file_value "$ENV_FILE" "LLM_MODEL")"
 LLM_MODE_VALUE="$(env_file_value "$ENV_FILE" "LLM_MODE")"
+LLM_ALLOW_INTERNAL_VALUE="$(env_file_value "$ENV_FILE" "LLM_ALLOW_INTERNAL")"
 K8S_EGRESS_ALLOW_VALUE="$(env_file_value "$ENV_FILE" "K8S_EGRESS_ALLOW")"
-export LLM_PROVIDER_VALUE LLM_BASE_URL_VALUE LLM_MODEL_VALUE LLM_MODE_VALUE K8S_EGRESS_ALLOW_VALUE
+export LLM_PROVIDER_VALUE LLM_BASE_URL_VALUE LLM_MODEL_VALUE LLM_MODE_VALUE LLM_ALLOW_INTERNAL_VALUE K8S_EGRESS_ALLOW_VALUE
 
 detect_platform "$OS_RELEASE_FILE"
 require_sudo || exit 1
@@ -273,6 +275,14 @@ install_or_reuse_k3s "$VERIFIED_INSTALLER" "$VERIFIED_K3S_BINARY" "$PLATFORM_ARC
 ensure_k3s_running || exit 1
 step "install: waiting for k3s readiness (D-15)"
 wait_for_k3s_readiness || exit 1
+
+# Phase 341.2 (D-16): the cluster-wide Traefik Service change that keeps the
+# client address on the wire. Applied on EVERY run before the app Helm passes, so
+# the ingress path is correct before the first reachability probe; the function
+# waits for the Service to report `Local` and only then restarts Traefik, failing
+# closed with a named remedy when the k3s helm-controller has not reconciled.
+step "install: reconciling the Traefik externalTrafficPolicy (D-16)"
+apply_traefik_external_traffic_policy || exit 1
 
 step "install: reconciling the '$HELM_NAMESPACE' namespace PSA label (D-01)"
 reconcile_indramesh_namespace || exit 1
@@ -376,8 +386,17 @@ for _stateful_section in postgres valkey opensearch; do
   if containerd_exact_ref "$_stateful_ref" >/dev/null 2>&1; then
     step "install: image $_stateful_ref already present in containerd (Phase 311.1)"
   else
-    step "install: acquiring local stateful image $_stateful_repo:$_stateful_tag (Phase 311.1)"
-    build_image "$_stateful_repo" "$_stateful_tag" || exit 1
+    # MAINT-05: a wrapper tag is content-named (`…-rN`), so an image already carrying it is the
+    # intended content — importing it skips a rebuild whose Docker output would otherwise mint a new
+    # image index (the tag would move and every container list would show a bare `sha256:`). A
+    # Dockerfile change must raise the `-rN` tag; the post-import exact-ref check below stays the
+    # authority either way.
+    if docker image inspect "$_stateful_repo:$_stateful_tag" >/dev/null 2>&1; then
+      step "install: image $_stateful_repo:$_stateful_tag is already present locally — importing it instead of rebuilding (MAINT-05)"
+    else
+      step "install: acquiring local stateful image $_stateful_repo:$_stateful_tag (Phase 311.1)"
+      build_image "$_stateful_repo" "$_stateful_tag" || exit 1
+    fi
     import_image_stream "$_stateful_repo:$_stateful_tag" || exit 1
     containerd_exact_ref "$_stateful_ref" >/dev/null 2>&1 \
       || { preflight_error "install: imported stateful image not found in containerd: $_stateful_ref (Phase 311.1)"; exit 1; }

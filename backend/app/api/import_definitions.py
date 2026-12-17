@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import uuid
@@ -29,6 +30,20 @@ router = APIRouter(prefix="/import-definitions", tags=["import-definitions"])
 # same containment root, or a file that passes the API-side check here could still
 # be rejected (or worse, a differently-configured worker could escape it) later.
 IMPORT_ROOT = os.path.realpath(os.getenv("IMPORT_ROOT", "/tmp/imports"))
+
+
+def _list_csv_files(folder: str) -> list[str]:
+    """Sorted CSV file names in an import folder — directory scan off the loop."""
+    return sorted(
+        f for f in os.listdir(folder)
+        if f.lower().endswith(".csv") and os.path.isfile(os.path.join(folder, f))
+    )
+
+
+def _remove_if_present(path: str) -> None:
+    """Remove a partial upload, tolerating one already gone."""
+    if os.path.exists(path):
+        os.unlink(path)
 
 
 @router.post("/", response_model=ImportDefinitionResponse, status_code=status.HTTP_201_CREATED)
@@ -190,7 +205,7 @@ async def import_from_folder(
         )
 
     folder_path = os.path.join(IMPORT_ROOT, source.import_folder)
-    resolved_folder = os.path.realpath(folder_path)
+    resolved_folder = await asyncio.to_thread(os.path.realpath, folder_path)
     if resolved_folder != IMPORT_ROOT and not resolved_folder.startswith(IMPORT_ROOT + os.sep):
         raise HTTPException(
             status_code=422,
@@ -206,10 +221,7 @@ async def import_from_folder(
     # themselves inside the Docker volume without shelling into the container.
     os.makedirs(resolved_folder, exist_ok=True)
 
-    csv_files = sorted(
-        f for f in os.listdir(resolved_folder)
-        if f.lower().endswith(".csv") and os.path.isfile(os.path.join(resolved_folder, f))
-    )
+    csv_files = await asyncio.to_thread(_list_csv_files, resolved_folder)
     if not csv_files:
         raise HTTPException(status_code=404, detail=f"No CSV files found in {resolved_folder}")
 
@@ -339,7 +351,7 @@ async def upload_folder_files(
     for upload in files:
         name = _validate_folder_upload_name(upload.filename)
         destination = os.path.join(resolved_folder, name)
-        resolved_destination = os.path.realpath(destination)
+        resolved_destination = await asyncio.to_thread(os.path.realpath, destination)
         if (
             resolved_destination != resolved_folder
             and not resolved_destination.startswith(resolved_folder + os.sep)
@@ -359,7 +371,8 @@ async def upload_folder_files(
         partial_path = destination + ".part"
         total_size = 0
         try:
-            with open(partial_path, "wb") as sink:
+            sink = await asyncio.to_thread(open, partial_path, "wb")
+            with sink:
                 while True:
                     chunk = await upload.read(chunk_size)
                     if not chunk:
@@ -370,15 +383,13 @@ async def upload_folder_files(
                             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
                             detail=f"File exceeds maximum size of {max_size} bytes",
                         )
-                    sink.write(chunk)
-            os.replace(partial_path, destination)
+                    await asyncio.to_thread(sink.write, chunk)
+            await asyncio.to_thread(os.replace, partial_path, destination)
         except HTTPException:
-            if os.path.exists(partial_path):
-                os.unlink(partial_path)
+            await asyncio.to_thread(_remove_if_present, partial_path)
             raise
         except OSError as e:
-            if os.path.exists(partial_path):
-                os.unlink(partial_path)
+            await asyncio.to_thread(_remove_if_present, partial_path)
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=f"Failed to store uploaded file: {str(e)}",

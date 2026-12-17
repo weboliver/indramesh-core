@@ -486,7 +486,9 @@ write_runtime_values() {  # write_runtime_values <tmpdir> <external_api_revision
   #   - apps.backend.llm / apps.worker.llm from LLM_PROVIDER/LLM_BASE_URL/
   #     LLM_MODEL/LLM_MODE, written only when the .env sets any of them (an
   #     empty baseUrl/mode keeps the provider preset, as on Compose; an empty
-  #     model keeps the chart default);
+  #     model keeps the chart default); allowInternal: true rides the same
+  #     runtime-values file when LLM_ALLOW_INTERNAL is exactly true — absent
+  #     leaves the chart default false (OPS-05, D-21);
   #   - networkPolicies.externalEgress from derive_external_egress.
   # Reads LLM_*_VALUE and K8S_EGRESS_ALLOW_VALUE exported by install.sh.
   # Sets RUNTIME_VALUES_FILE.
@@ -501,13 +503,16 @@ write_runtime_values() {  # write_runtime_values <tmpdir> <external_api_revision
   {
     printf 'apps:\n'
     printf '  externalApiRevision: "%s"\n' "$revision"
-    if [ -n "$provider$base_url${LLM_MODEL_VALUE:-}${LLM_MODE_VALUE:-}" ]; then
+    if [ -n "$provider$base_url${LLM_MODEL_VALUE:-}${LLM_MODE_VALUE:-}${LLM_ALLOW_INTERNAL_VALUE:-}" ]; then
       for role in backend worker; do
         printf '  %s:\n    llm:\n' "$role"
         printf '      provider: "%s"\n' "${provider:-mistral}"
         printf '      baseUrl: "%s"\n' "$base_url"
         [ -n "${LLM_MODEL_VALUE:-}" ] && printf '      model: "%s"\n' "$LLM_MODEL_VALUE"
         printf '      mode: "%s"\n' "${LLM_MODE_VALUE:-}"
+        if [ "${LLM_ALLOW_INTERNAL_VALUE:-}" = "true" ]; then
+          printf '      allowInternal: true\n'
+        fi
       done
     fi
     if [ -n "$entries" ]; then

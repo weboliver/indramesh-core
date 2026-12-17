@@ -24,10 +24,16 @@ from app.models import (
 
 logger = logging.getLogger(__name__)
 
+# bcrypt reads at most 72 bytes and bcrypt 5 rejects a longer input instead of
+# silently truncating it.
+ADMIN_PASSWORD_MAX_BYTES = 72
+
 
 def hash_password(password: str) -> str:
-    import bcrypt
-    return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+    """Hash an initial password through the single auth_service hash path."""
+    from app.services.auth_service import get_password_hash
+
+    return get_password_hash(password)
 
 
 async def init_default_user() -> tuple[str, str]:
@@ -62,6 +68,13 @@ async def init_default_user() -> tuple[str, str]:
                 "ADMIN_PASSWORD is required before initial-user creation "
                 "(set it in the deployment's .env for Compose, or in the "
                 "indramesh-backend-auth Secret for Kubernetes)"
+            )
+        if len(admin_password.encode("utf-8")) > ADMIN_PASSWORD_MAX_BYTES:
+            raise RuntimeError(
+                f"ADMIN_PASSWORD is longer than {ADMIN_PASSWORD_MAX_BYTES} bytes "
+                "(the bcrypt limit); set a shorter value in the deployment's "
+                ".env for Compose, or in the indramesh-backend-auth Secret "
+                "for Kubernetes"
             )
 
         admin_user = User(

@@ -224,6 +224,8 @@ spec:
               value: {{ .Values.apps.backend.llm.baseUrl | quote }}
             - name: LLM_MODEL
               value: {{ .Values.apps.backend.llm.model | quote }}
+            - name: LLM_ALLOW_INTERNAL
+              value: {{ .Values.apps.backend.llm.allowInternal | default false | quote }}
             - name: NGINX_TRUSTED_IP
               value: {{ .Values.apps.backend.nginxTrustedIp | quote }}
             - name: CORS_ALLOWED_ORIGINS

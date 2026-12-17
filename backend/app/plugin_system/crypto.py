@@ -1,4 +1,4 @@
-"""Field-level Fernet helpers for plugin JSONB config (D-12).
+"""Field-level Fernet helpers for plugin JSONB config.
 
 Secret values live inline in the ``plugins.config`` JSONB document, encrypted
 per field with the SAME Fernet mechanism and ``v1:`` version prefix
@@ -9,15 +9,15 @@ encryption mechanism here — ``get_fernet()`` is reused directly.
 initialized once in ``main.py``'s lifespan and ``worker.py``'s
 ``startup_recovery`` (and once per test process by the test fixtures).
 
-``SECRET_SENTINEL`` is the single source of truth for D-11's masking marker;
-Plan 282-07's GET/PUT config endpoint reuses it.
+``SECRET_SENTINEL`` is the single source of truth for the config read/write
+masking marker; the GET/PUT config endpoint reuses it.
 """
 
 import copy
 
 from cryptography.fernet import InvalidToken
 
-from app.crypto import VERSION_PREFIX, get_fernet
+from app.crypto import SecretDecryptionError, VERSION_PREFIX, get_fernet
 from app.plugin_system.validation import secret_field_names
 
 # D-11: the fixed value returned in place of a stored secret, and accepted on
@@ -29,14 +29,18 @@ INVALID_TOKEN_PLACEHOLDER = "[INVALID_TOKEN]"
 
 
 def encrypt_secret_field(value: str) -> str:
-    """Encrypt one plaintext secret value, ``v1:``-prefixed (D-12).
+    """Encrypt one plaintext secret value, ``v1:``-prefixed.
 
     A schema that marks a field ``format: password`` without also declaring
     ``type: string`` can let a non-string payload through validation — coerce
     to ``str`` rather than letting ``.encode()`` raise ``AttributeError``.
+    The legacy ``[INVALID_TOKEN]`` placeholder is refused: it is not a
+    credential and must never be encrypted as one.
     """
     if not isinstance(value, str):
         value = str(value)
+    if value == INVALID_TOKEN_PLACEHOLDER:
+        raise SecretDecryptionError()
     ciphertext: bytes = get_fernet().encrypt(value.encode("utf-8"))
     return (VERSION_PREFIX + ciphertext).decode("utf-8")
 
@@ -46,9 +50,9 @@ def decrypt_secret_field(value: str | None) -> str | None:
 
     Mirrors ``EncryptedString.process_result_value``: a value without the ``v1:``
     prefix passes through unchanged (legacy plaintext), and an ``InvalidToken``
-    masks to ``[INVALID_TOKEN]`` rather than raising. A non-string stored value
-    (e.g. written before the field was marked secret) also passes through
-    unchanged rather than crashing on ``.encode()``.
+    raises ``SecretDecryptionError`` rather than masking as a placeholder. A
+    non-string stored value (e.g. written before the field was marked secret)
+    also passes through unchanged rather than crashing on ``.encode()``.
     """
     if value is None:
         return None
@@ -56,16 +60,21 @@ def decrypt_secret_field(value: str | None) -> str | None:
     if not isinstance(value, str):
         return value
 
+    if value == INVALID_TOKEN_PLACEHOLDER:
+        raise SecretDecryptionError()
+
     stored = value.encode("utf-8")
     if not stored.startswith(VERSION_PREFIX):
         return value
 
     ciphertext = stored[len(VERSION_PREFIX):]
     try:
-        return get_fernet().decrypt(ciphertext).decode("utf-8")
+        decrypted = get_fernet().decrypt(ciphertext).decode("utf-8")
     except InvalidToken:
-        # Corrupted or tampered data — mask instead of crashing a config read.
-        return INVALID_TOKEN_PLACEHOLDER
+        raise SecretDecryptionError() from None
+    if decrypted == INVALID_TOKEN_PLACEHOLDER:
+        raise SecretDecryptionError()
+    return decrypted
 
 
 def _split_path(path: str) -> list[str]:
@@ -108,7 +117,7 @@ def _delete_path(document: dict, path: str) -> None:
 
 
 def mask_secret_fields(config: dict, config_schema: dict) -> dict:
-    """Return a deep copy of ``config`` with secret values sentinel-masked (D-11).
+    """Return a deep copy of ``config`` with secret values sentinel-masked.
 
     Nested-aware: each dotted ``secret_field_names()`` path that is present is
     replaced with ``SECRET_SENTINEL``; absent paths stay absent.
@@ -124,14 +133,15 @@ def mask_secret_fields(config: dict, config_schema: dict) -> dict:
 def encrypt_config_secrets(
     new_payload: dict, config_schema: dict, existing_stored: dict
 ) -> dict:
-    """Apply D-11's PUT semantics to a submitted config payload.
+    """Apply the PUT semantics to a submitted config payload.
 
     For every ``format:password`` field at any object depth: a submitted
     ``SECRET_SENTINEL``, a missing path, or ``None`` carries over
-    ``existing_stored``'s already-encrypted value unchanged; any other submitted
-    value is treated as new plaintext and encrypted via ``encrypt_secret_field``.
-    Non-secret fields pass through ``new_payload`` as-is. Neither input dict is
-    mutated.
+    ``existing_stored``'s already-encrypted value unchanged, after verifying it
+    still decrypts (a wrong key must refuse the save rather than preserve an
+    unusable ciphertext); any other submitted value is treated as new plaintext
+    and encrypted via ``encrypt_secret_field``. Non-secret fields pass through
+    ``new_payload`` as-is. Neither input dict is mutated.
     """
     result = copy.deepcopy(new_payload)
 
@@ -140,6 +150,7 @@ def encrypt_config_secrets(
         if not present or submitted is None or submitted == SECRET_SENTINEL:
             stored_present, stored_value = _get_path(existing_stored, path)
             if stored_present:
+                decrypt_secret_field(stored_value)
                 _set_path(result, path, stored_value)
             else:
                 _delete_path(result, path)

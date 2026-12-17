@@ -19,10 +19,10 @@ OPENSEARCH_INDEX="indramesh-phase-3121-verifier-${MARKER_PREFIX,,}"
 INSTALL_LOG="$(mktemp "${TMPDIR:-/tmp}/indramesh-phase-3121-install.XXXXXX")"
 DEFAULT_EVIDENCE_FILE="$SCRIPT_DIR/stateful-image-digests.env"
 POSTGRES_IMAGE_REF="docker.io/library/indramesh-stateful-postgres:18.7-age1.8.0-pgv0.8.7-r1"
-VALKEY_IMAGE_REF="docker.io/library/indramesh-stateful-valkey:9.1.4-r1"
+VALKEY_IMAGE_REF="docker.io/library/indramesh-stateful-valkey:9.2.2-r1"
 OPENSEARCH_IMAGE_REF="docker.io/library/indramesh-stateful-opensearch:3.10.1-r1"
 POSTGRES_LOCAL_IMAGE="indramesh-stateful-postgres:18.7-age1.8.0-pgv0.8.7-r1"
-VALKEY_LOCAL_IMAGE="indramesh-stateful-valkey:9.1.4-r1"
+VALKEY_LOCAL_IMAGE="indramesh-stateful-valkey:9.2.2-r1"
 OPENSEARCH_LOCAL_IMAGE="indramesh-stateful-opensearch:3.10.1-r1"
 
 kubectl_indramesh() { sudo env KUBECONFIG="$K3S_KUBECONFIG" kubectl "$@"; }
@@ -206,7 +206,7 @@ wait_for_singleton_ready() {
 assert_selected_image_contract() {
   local manifest
   manifest="$(bash "$ROOT/tests/bootstrap/helm_bin.sh" template "$RELEASE_NAME" "$ROOT/deploy/helm/indramesh" --namespace "$NAMESPACE")"
-  for image in indramesh-stateful-postgres:18.7-age1.8.0-pgv0.8.7-r1 indramesh-stateful-valkey:9.1.4-r1 indramesh-stateful-opensearch:3.10.1-r1; do
+  for image in indramesh-stateful-postgres:18.7-age1.8.0-pgv0.8.7-r1 indramesh-stateful-valkey:9.2.2-r1 indramesh-stateful-opensearch:3.10.1-r1; do
     case "$manifest" in *"$image"*) ;; *) verify_error "helm template stock image missing: $image"; return 1 ;; esac
   done
   # Blocker A: the OpenSearch copy-config initContainer must render from the same

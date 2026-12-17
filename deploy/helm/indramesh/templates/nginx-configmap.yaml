@@ -27,6 +27,14 @@ and the carefully tuned URI semantics of the untouched switches stay byte-identi
 {{- if not (.Values.headlamp.enabled | default false) -}}
 {{- $conf = $conf | replace "proxy_pass http://headlamp:4466;" "return 404;" -}}
 {{- end -}}
+{{- /*
+Phase 341.2 (WR-02): the 8443 listener trusts the PROXY v2 header only from the
+pod CIDR. The checked-in nginx.conf carries the k3s default so the source stays
+self-contained and renderable; this replace makes the rendered ConfigMap follow
+apps.nginx.trustedProxyCidrs, so a cluster whose pod CIDR is not 10.42.0.0/16
+still honours the header instead of collapsing every client into one bucket.
+*/ -}}
+{{- $conf = $conf | replace "set_real_ip_from 10.42.0.0/16;" (printf "set_real_ip_from %s;" (.Values.apps.nginx.trustedProxyCidrs | default "10.42.0.0/16")) -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -43,5 +51,19 @@ data:
 {{ $conf | replace "script-src 'self' 'sha256-v0eyc3ElBkHCqhoUgmd/A7DpL4b64kE4k98h3h3HSjE=' blob:;" "script-src 'self' 'unsafe-inline' blob:;" | indent 4 }}
 {{- else }}
 {{ $conf | indent 4 }}
+{{- end }}
+  zones.conf: |
+{{ .Values.apps.nginx.limits.zones | indent 4 }}
+  api.conf: |
+{{ .Values.apps.nginx.limits.api | indent 4 }}
+  login.conf: |
+{{ .Values.apps.nginx.limits.login | indent 4 }}
+  public.conf: |
+{{ .Values.apps.nginx.limits.public | indent 4 }}
+  hsts.conf: |
+{{- if .Values.apps.nginx.hsts.enabled }}
+    add_header Strict-Transport-Security "max-age=31536000" always;
+{{- else }}
+    # HSTS disabled (apps.nginx.hsts.enabled=false)
 {{- end }}
 {{- end }}

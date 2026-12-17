@@ -18,6 +18,7 @@ The registry is resolved fresh per request (never a cached reference), and a
 currently loaded".
 """
 
+import asyncio
 import gzip
 import hashlib
 import logging
@@ -32,6 +33,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.crypto import SECRET_DECRYPTION_MESSAGE, SecretDecryptionError
 from app.db import get_db
 from app.db.redis import get_redis
 from app.llm import get_llm_client
@@ -197,13 +199,19 @@ def _loaded_plugin(name: str):
     return registry.get_plugin(name) if registry is not None else None
 
 
-def _plugin_response(row: Plugin) -> PluginResponse:
-    """Map a ``plugins`` row to its response, enriched from the live registry."""
+async def _plugin_response(row: Plugin) -> PluginResponse:
+    """Map a ``plugins`` row to its response, enriched from the live registry.
+
+    ``async`` because a plugin declaring ``requires_llm`` reads the LLM facade,
+    whose build runs the bounded ``LLM_BASE_URL`` address guard: the factory is
+    kept synchronous for ``ctx.llm``, so the request path runs it in a worker
+    thread and never stalls the event loop on DNS (341.2 WR-01).
+    """
     plugin = _loaded_plugin(row.name)
     manifest = plugin.manifest if plugin is not None else None
     state = row.state.value if isinstance(row.state, PluginState) else row.state
     requires_llm = manifest.requires_llm if manifest is not None else False
-    llm = get_llm_client() if requires_llm else None
+    llm = await asyncio.to_thread(get_llm_client) if requires_llm else None
 
     return PluginResponse(
         id=row.id,
@@ -371,7 +379,7 @@ async def list_plugins_route(
     current_user: UserResponse = Depends(require_permission("plugins", "read")),
 ):
     result = await db.execute(select(Plugin).order_by(Plugin.name))
-    return [_plugin_response(row) for row in result.scalars().all()]
+    return [await _plugin_response(row) for row in result.scalars().all()]
 
 
 @router.get("/runtime", response_model=List[PluginRuntimeResponse])
@@ -405,7 +413,7 @@ async def get_plugin_route(
     row = await _get_row(db, name)
     if row is None:
         raise HTTPException(status_code=404, detail="Plugin not found")
-    return _plugin_response(row)
+    return await _plugin_response(row)
 
 
 def _etag_matches(if_none_match: str | None, etag: str) -> bool:
@@ -480,21 +488,57 @@ async def get_plugin_health_route(
 ):
     """Run the loaded plugin's ``health_check()`` under the dispatch chokepoint.
 
-    ``build_context(name)`` hands the plugin its own decrypted config (D-12), so
-    a health check may verify its configured endpoint/credentials. A
-    ``PluginCallError``/``PluginTimeoutError`` maps to ``{"healthy": false}``
-    with the error message — never a 500.
+    ``ctx.config`` hands the plugin its own decrypted config, so a health check
+    may verify its configured endpoint/credentials. A ``PluginCallError`` or
+    ``PluginTimeoutError`` maps to ``{"healthy": false}`` with a bounded error
+    naming the plugin, method and exception type (or timeout) — never a 500 and
+    never the raw exception text, which may contain a URL or credential.
     """
     registry = _registry_or_none()
     plugin = registry.get_plugin(name) if registry is not None else None
     if plugin is None:
         raise HTTPException(status_code=404, detail="Plugin not currently loaded")
 
-    ctx = await registry.build_context(name)
     try:
+        ctx = await registry.build_context(name)
         result = await registry.call_capability(plugin, "health_check", ctx)
-    except (PluginCallError, PluginTimeoutError) as exc:
-        return {"healthy": False, "error": str(exc)}
+    except SecretDecryptionError:
+        logger.warning(
+            "Plugin health check could not decrypt config: plugin=%r method=health_check",
+            name,
+        )
+        return {
+            "healthy": False,
+            "error": f"Plugin {name!r}.health_check failed: config decryption error",
+        }
+    except PluginTimeoutError:
+        logger.warning(
+            "Plugin health check timed out: plugin=%r method=health_check", name
+        )
+        return {"healthy": False, "error": f"Plugin {name!r}.health_check timed out"}
+    except PluginCallError as exc:
+        original = exc.original
+        if isinstance(original, SecretDecryptionError):
+            logger.warning(
+                "Plugin health check could not decrypt config: plugin=%r method=health_check",
+                name,
+            )
+            return {
+                "healthy": False,
+                "error": f"Plugin {name!r}.health_check failed: config decryption error",
+            }
+        exception_type = (
+            type(original).__name__ if original is not None else type(exc).__name__
+        )
+        logger.warning(
+            "Plugin health check failed: plugin=%r method=health_check exception=%s",
+            name,
+            exception_type,
+        )
+        return {
+            "healthy": False,
+            "error": f"Plugin {name!r}.health_check raised {exception_type}",
+        }
     return {"healthy": bool(result)}
 
 
@@ -546,10 +590,11 @@ async def update_plugin_config_route(
     """Validate, merge/encrypt and persist a plugin config payload (D-09/D-11).
 
     ``validate_config_payload`` runs BEFORE anything is persisted — an invalid
-    payload never reaches the row. ``encrypt_config_secrets`` then owns D-11's
-    PUT semantics: a submitted sentinel, an omitted secret key or ``None``
-    carries over the stored ciphertext, anything else is new plaintext encrypted
-    on the spot.
+    payload never reaches the row. ``encrypt_config_secrets`` then owns the PUT
+    semantics: a submitted sentinel, an omitted secret key or ``None`` carries
+    over the stored ciphertext, anything else is new plaintext encrypted on the
+    spot. A placeholder or undecryptable stored secret refuses the save with
+    409 instead of persisting an unusable credential.
     """
     row = await _get_row(db, name)
     if row is None:
@@ -566,9 +611,17 @@ async def update_plugin_config_route(
     ) as exc:
         raise HTTPException(status_code=422, detail=str(exc))
 
-    row.config = crypto.encrypt_config_secrets(
-        payload.config, config_schema, dict(row.config or {})
-    )
+    try:
+        row.config = crypto.encrypt_config_secrets(
+            payload.config, config_schema, dict(row.config or {})
+        )
+    except SecretDecryptionError:
+        logger.warning(
+            "Plugin config update refused: plugin=%r secret decryption failed", name
+        )
+        raise HTTPException(
+            status_code=409, detail=SECRET_DECRYPTION_MESSAGE
+        ) from None
     await db.commit()
 
     return _masked_config_view(row.config, config_schema)
@@ -628,4 +681,4 @@ async def update_plugin_state_route(
         )
 
     await db.refresh(row)
-    return _plugin_response(row)
+    return await _plugin_response(row)

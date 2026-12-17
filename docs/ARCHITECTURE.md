@@ -48,8 +48,8 @@ graph TD
 - **PostgreSQL** stores the asset hierarchy, users and permissions, tasks, audit data, and object
   file/comment metadata. Both install paths run the repository's own image, which carries the graph
   and vector extensions (Apache AGE and pgvector, compiled into the image from pinned sources) and
-  bakes two server settings — `wal_level = logical` and a `shared_preload_libraries` list containing
-  `age`. The extension objects themselves are created by the application's own migration chain
+  bakes three server settings — `wal_level = logical`, a `shared_preload_libraries` list containing
+  `age`, and a `max_connections` floor of 120. The extension objects themselves are created by the application's own migration chain
   (`alembic upgrade head`), in the application database only.
 - **Valkey** provides the cache and ARQ broker — the Compose service and its volume carry the
   `valkey` name, and the application reads the connection URL from `VALKEY_URL` (the server's own
@@ -305,10 +305,10 @@ them. The Jira manifest currently declares eight of them.
 | `settingsSections` | General settings sections | `id` |
 | `taskForms` | Task-type parameter forms | `tasktype` |
 | `connectorConfigEditors` | Connector-specific configuration UI | `connector_type` |
-| `objectDetailSections` | Object detail sections | `id` |
-| `schemaSettingsSections` | Schema settings sections | `id` |
+| `objectDetailSections` | Object detail sections (optional `presentation`: `inline` \| `on-demand`) | `id` |
+| `schemaSettingsSections` | Schema settings sections (optional `presentation`: `inline` \| `tab`) | `id` |
 | `objectTypeSettingsSections` | Object-type settings sections | `id` |
-| `itemBadges` | Entity/list item badges | `id` |
+| `itemBadges` | Entity/list item badges (optional `revealWith`) | `id` |
 | `schemaWizardEntries` | Entries beside templates/manual in the schema wizard | `id` |
 | `translationPanelActions` | Field-level translation panel actions | `id` |
 | `translationAdminActions` | UI-translation admin actions | `id` |
@@ -317,6 +317,29 @@ them. The Jira manifest currently declares eight of them.
 For keyed conflicts, the first registered entry wins and later entries are recorded as rejected.
 Applicability requires a ready bundle and presence in the active runtime list; UI permissions
 control visibility, while backend authorization remains authoritative.
+
+`objectDetailSections` entries may declare `presentation: 'inline' | 'on-demand'` (default
+`inline`); `itemBadges` entries may declare `revealWith`, naming an on-demand
+`objectDetailSections` entry of the same plugin. An unknown `presentation` value, or a
+`revealWith` that names a missing, inline or otherwise rejected section, rejects that entry as
+`entry_invalid` while the rest of the bundle still loads. This includes a section whose `id`
+another plugin claimed first: the section is recorded as `slot_conflict` and the badge bound to it
+as `entry_invalid`. The host draws the launcher from the
+section's label and permission only and mounts the component when the user opens it. The binding
+is applied on the surface the host owns an open state for — today every badge surface of the
+object-detail panel (attribute, comment and file badges) — and the object list, which has no
+on-demand section, keeps the bound badge visible exactly as before, so a declared `revealWith`
+badge is never hidden on a surface that carries no gate. A Core that predates the fields ignores
+them: the section renders inline and the badges stay visible.
+
+`schemaSettingsSections` entries may declare `presentation: 'inline' | 'tab'` (default `inline`).
+A `tab` entry is drawn beside the six core tabs, after them and in the host's contribution order,
+and its component mounts only while that tab is open — so the schema page starts none of its
+requests until the user opens it. The host applies the entry's permission and presence the same way
+it does for an inline section, and an unknown `presentation` value rejects that entry as
+`entry_invalid` while the rest of the bundle still loads. The presentation arrived in Core 1.0.3;
+an older Core ignores the field and shows the entry as an inline section, so the plugin stays
+usable there.
 
 ## Deployment Topology
 

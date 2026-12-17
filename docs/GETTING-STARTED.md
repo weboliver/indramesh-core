@@ -50,9 +50,9 @@ bootstrap/k3s environment.
 
 ## Prerequisites
 
-- **Git**, **curl**, **Docker**, the **Docker Compose plugin** (Compose `2.20` or newer — the stack
-  relies on `depends_on.required`) and **`openssl`**. The entire stack runs via `docker-compose.yml`;
-  there is no supported bare-metal setup path.
+- **Git**, **curl**, **Docker**, the **Docker Compose plugin** (Compose `2.39` or newer — the stack
+  sets `build.provenance` and relies on `depends_on.required`) and **`openssl`**. The entire stack
+  runs via `docker-compose.yml`; there is no supported bare-metal setup path.
 - **No host Python or Node install is required to run the stack.** The installer generates every
   secret through the project's own backend image, and the backend and frontend images install their
   own dependencies. The repository virtual environment (`.venv`) is a **developer-tooling**
@@ -224,8 +224,13 @@ service supplied by `docker-compose.jira.yml` (see the development variant above
 The connection editor and credential fields are implemented in
 `plugins/jira/frontend/JiraConnectionEditor.jsx` and
 `frontend/src/features/settings/ServiceAccountModal.jsx`. The plugin binds a snapshot of the
-endpoint URL; changing a bound URL can make the binding stale rather than silently relinking
-it. Use newly created disposable data for any synchronization trial, never existing user assets.
+endpoint URL; changing a bound URL makes the binding stale rather than silently relinking
+it (a spelling-only edit such as a trailing slash does not count as a change). After a real
+address change, for example when the Jira server moves, re-enter the service account's token for
+the new address and choose **Re-bind connection** in the Jira connector settings. A connection
+that already links schemas is only re-bound when the new address serves the same linked Jira
+schemas and object types; another Jira instance is refused. Use newly created disposable data for
+any synchronization trial, never existing user assets.
 
 ## Common Setup Issues
 

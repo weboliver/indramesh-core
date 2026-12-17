@@ -18,6 +18,7 @@ import { createTranslationReviewSession } from '../../shared/plugin-runtime/tran
 import { useTranslationCatalog } from './use-translation-catalog'
 import { useTranslationExport } from './use-translation-export'
 import TranslationCatalogTable from './TranslationCatalogTable'
+import TranslationReviewModal from './TranslationReviewModal'
 
 // D-02 sentinel value for the server-provided nullable namespace option;
 // distinct from '' (All) so the select can distinguish the two states.
@@ -74,9 +75,14 @@ export default function TranslationAdminPage() {
     createTranslationReviewSession({ scopeRevision: 0 })
   )
   const [, setReviewVersion] = useState(0)
+  // D-02: the Core modal is the admin review surface. The catalog table keeps
+  // receiving the published review until the plugin actually opens the modal.
+  const [modalOpen, setModalOpen] = useState(false)
+  const modalZoneRef = useRef(null)
 
   useEffect(() => {
     setAdminInspect(null)
+    setModalOpen(false)
     scopeCounterRef.current += 1
     const next = createTranslationReviewSession({ scopeRevision: scopeCounterRef.current })
     const unsubscribe = next.subscribe(() => setReviewVersion((value) => value + 1))
@@ -114,7 +120,11 @@ export default function TranslationAdminPage() {
   })
 
   const review = reviewSession.getReview()
-  const inReview = !!review
+  // The table is only narrowed while the plugin has NOT opened the modal: a
+  // 1.0.1 plugin (or an unopened review) keeps today's table review, and an
+  // opened modal leaves the table in browse mode behind it.
+  const tableReview = modalOpen ? null : review
+  const tableInReview = !!tableReview
   const rows = catalog?.items || []
   const total = catalog?.total || 0
   const hasFilters = !!debouncedSearch || namespaceSelection !== '' || onlyMissingFilter
@@ -177,10 +187,18 @@ export default function TranslationAdminPage() {
         total: payload.total,
         onDraftChange: payload.onDraftChange,
         onDiscard: payload.onDiscard,
+        onClosed: payload.onClosed,
       }),
     leaveReview: () => reviewSession.leaveReview(),
     onReviewChange: (uiStringId, value) => reviewSession.setDraftValue(uiStringId, value),
     onReviewDiscard: (uiStringId) => reviewSession.removeRow(uiStringId),
+    reviewModal: {
+      open: () => {
+        reviewSession.beginReviewWindow()
+        setModalOpen(true)
+      },
+      getContainer: () => modalZoneRef.current,
+    },
     refreshCatalog: () => refetch(),
     onInspect: () => handleAdminInspect(entry),
     onPresenceChanged: handlePresenceChanged,
@@ -188,7 +206,7 @@ export default function TranslationAdminPage() {
 
   return (
     <ErrorBoundary>
-      <div className="space-y-6" data-testid="translation-admin-page">
+      <div className="space-y-6 focus:outline-none" data-testid="translation-admin-page" tabIndex={-1}>
         <PageHeader
           title={t('translation_admin.title', 'Translation')}
           description={t('translation_admin.description', 'Manage interface text and translations.')}
@@ -376,7 +394,7 @@ export default function TranslationAdminPage() {
         </div>
 
         {adminActions.length > 0 && (
-          <div className="space-y-2" data-testid="translation-admin-actions">
+          <div className="space-y-2" data-testid="translation-admin-actions" tabIndex={-1}>
             <div className="flex flex-wrap items-start gap-2">
               {adminActions.map((entry) => {
                 const AdminAction = entry.component
@@ -416,7 +434,7 @@ export default function TranslationAdminPage() {
           </div>
         )}
 
-        {isLoading && !inReview ? (
+        {isLoading && !tableInReview ? (
           <TableSkeleton rows={5} cols={skeletonCols} />
         ) : isError ? (
           <EmptyState
@@ -425,7 +443,7 @@ export default function TranslationAdminPage() {
             description={t('translation_admin.error.load_description', 'Check your connection and try again.')}
             onButtonClick={() => refetch()}
           />
-        ) : !inReview && rows.length === 0 ? (
+        ) : !tableInReview && rows.length === 0 ? (
           hasFilters ? (
             <EmptyState variant="no-results" onButtonClick={clearFilters} />
           ) : (
@@ -445,12 +463,12 @@ export default function TranslationAdminPage() {
               hasDelete={hasDelete}
               commitField={commitField}
               getFieldStatus={getFieldStatus}
-              review={review}
+              review={tableReview}
               reviewReadonly={!hasUpdate}
               onReviewChange={(uiStringId, value) => reviewSession.editDraft(uiStringId, value)}
               onReviewDiscard={(uiStringId) => reviewSession.discardRow(uiStringId)}
             />
-            {!inReview && (
+            {!tableInReview && (
               <PaginationBar
                 page={page}
                 pageSize={pageSize}
@@ -461,6 +479,17 @@ export default function TranslationAdminPage() {
             )}
           </div>
         )}
+
+        <TranslationReviewModal
+          open={modalOpen}
+          review={review}
+          session={reviewSession}
+          editorLanguage={editorLanguage}
+          editorLanguageName={editorLanguageName}
+          hasUpdate={hasUpdate}
+          zoneRef={modalZoneRef}
+          onClosed={() => setModalOpen(false)}
+        />
       </div>
     </ErrorBoundary>
   )

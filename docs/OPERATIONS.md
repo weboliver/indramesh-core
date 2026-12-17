@@ -15,15 +15,26 @@ each model is, how it is installed, and how its services are laid out, see
 
 ## Backup and Restore
 
-A complete backup of an IndraMesh Core installation is **three pieces of state, taken together** (the
-import/export working volumes in the table are listed for completeness and are not one of them):
+A backup of an IndraMesh Core installation is a **backup set**: one directory that holds every piece
+of state a restore needs, taken together. One command builds it on each installation model —
+`./backup_indramesh_docker.sh` on Compose and `./backup_indramesh_k8s.sh` on k3s — and a run either
+leaves a complete, verified set under its final name or leaves the evidence of what failed.
 
-| Piece | What it holds | Where it is taken from |
+| Piece in the set | What it holds | Where it is taken from |
 |---|---|---|
-| A database archive | Every schema, object type, object and value — including the plugin tables (`plugin_*`), because the plugins store their tables in the same application database | `pg_dump -Fc` |
-| An archive of the object-attachment volume | Object attachments — the blobs the `object_files` rows reference | the `storage_data` volume on Compose (mounted at `/data/storage` in the `storage` service), the storage claim on k3s |
-| The import/export working volumes — **not** part of a backup | Import uploads, export files and the extracted import folders of in-flight work. They are mounted by the backend and the worker, never by the storage service, and they hold no state a restore depends on | Compose: `import_uploads` → `/data/imports`, `export_files` → `/tmp/exports`, `import_folders` → `/tmp/imports` (`IMPORT_ROOT=/tmp/imports`). k3s: one `apps.imports` claim holding all three, with `IMPORT_ROOT=/data/imports/folders` |
-| The environment file | Every credential and key the stack needs, including the `FERNET_KEY` | `.env`, kept outside the stack |
+| `database.dump` | Every schema, object type, object and value — including the plugin tables (`plugin_*`), because the plugins store their tables in the same application database | `pg_dump -Fc`, streamed out of the running PostgreSQL instance |
+| `storage.tar.gz` | Object attachments — the blobs the `object_files` rows reference | the `storage_data` volume on Compose (mounted at `/data/storage` in the `storage` service), the storage claim on k3s |
+| `plugins.tar.gz` | The installed plugin code, without its build caches (`node_modules`, `__pycache__`, `*.pyc`), so a restore on a new host needs neither the network nor the exact version again | the checkout's `plugins/` directory on Compose, the plugins claim on k3s |
+| `env` | A copy of the environment file with the two encryption-key lines replaced by a custody marker. The database, cache and search credentials, the JWT signing key and the initial-administrator password stay in it, because a restore needs them | the checkout's environment file, or `BACKUP_ENV_FILE` |
+| `MANIFEST` | `key=value` lines that describe the set: the Core version and its source, the Alembic head, every plugin's version, head and `plugin.toml` hash, the SHA-256 of every file, the per-stage durations and the encryption-key fingerprints | written by the run |
+| `tls/` | TLS material when the installation has any: the nginx certificate and key on Compose; on k3s the local CA root and, when nginx mounts an operator-supplied Secret, its certificate and key | the checkout's `nginx/certs`, the cluster's Secrets |
+
+The import/export working volumes are **not** part of a backup: import uploads, export files and the
+extracted import folders of in-flight work are mounted by the backend and the worker, never by the
+storage service, and they hold no state a restore depends on (Compose: `import_uploads` →
+`/data/imports`, `export_files` → `/tmp/exports`, `import_folders` → `/tmp/imports`
+(`IMPORT_ROOT=/tmp/imports`); k3s: one `apps.imports` claim holding all three, with
+`IMPORT_ROOT=/data/imports/folders`).
 
 The dump and the file archive belong together: a database restored without its files yields rows
 that point at file storage which is no longer there. That is exactly what the inverse check in the
@@ -34,138 +45,289 @@ The search index and the cache are deliberately **not** part of a backup. They a
 every document and every cached value can be rebuilt from the database — and a restore therefore
 ends by rebuilding them (see [After a restore](#after-a-restore)).
 
-### Docker Compose
+A set is renamed to its final `indramesh-<UTC-TS>` name only after the database archive has been
+read back in full (a complete data read, not just a table-of-contents listing), both archives have
+listed, and every hash in the manifest recomputes. A run that fails at any of those steps leaves a
+`.tmp-indramesh-<UTC-TS>` directory behind: it is never renamed, never deleted and never counted as
+a set — it is the evidence of what went wrong, and removing it is your decision.
 
-There is no backup script to install: the commands below *are* the procedure (a wrapper script
-would add its own flags to the operator interface, and the flags would then be a contract). Run
-them from the repository root, against the stack the `.env` file in that checkout describes.
+Retention runs as the last step of a successful run. It removes complete sets older than
+`BACKUP_MAX_AGE_DAYS` or beyond the newest `BACKUP_MAX_COUNT`, whichever bound is exceeded first, and
+it always keeps at least two complete sets. A failed run — including a failed off-node copy —
+removes nothing.
 
-#### Back up
+### Setting up regular backups
+
+Two kinds of backup exist, and they protect against different things:
+
+- **The complete set** (`./backup_indramesh_docker.sh` on Compose, `./backup_indramesh_k8s.sh` on
+  k3s) holds the database, the files, the plugin code, the environment copy and the TLS material:
+  everything a restore needs after the host is lost. Nothing runs it on its own; you schedule it.
+- **The database dump** of the `indramesh-backup` CronJob (k3s only) runs daily without any setup. It
+  holds the database only and lies on the same node, so it protects against mistakes in the data, not
+  against losing the node. The Docker stack has no such dump; there the complete set is the regular
+  backup.
+
+#### Scheduling on Docker Compose
+
+1. Take the first set by hand and check it:
+
+   ```bash
+   ./backup_indramesh_docker.sh
+   ./backup_indramesh_docker.sh --status
+   ```
+
+2. Print the schedule. `--schedule` prints a systemd user service and timer (daily at 02:30 UTC) and a
+   crontab line, all with this checkout's absolute paths; it installs nothing:
+
+   ```bash
+   ./backup_indramesh_docker.sh --schedule
+   ```
+
+3. Install one of the two forms. With systemd, save the printed units as
+   `~/.config/systemd/user/indramesh-backup.service` and `~/.config/systemd/user/indramesh-backup.timer`,
+   then enable the timer and let it run without an active login:
+
+   ```bash
+   systemctl --user daemon-reload
+   systemctl --user enable --now indramesh-backup.timer
+   loginctl enable-linger "$USER"
+   systemctl --user list-timers indramesh-backup.timer
+   ```
+
+   On a host without systemd (WSL2 often runs without it), add the printed line with `crontab -e`.
+
+4. If you changed a default (`BACKUP_DIR`, `BACKUP_ENV_FILE`, `BACKUP_REMOTE`, `BACKUP_MAX_AGE_DAYS`,
+   `BACKUP_MAX_COUNT`), put it into the service as an `Environment=` line or in front of the command in
+   the cron line. A timer does not see the variables of your shell.
+
+5. The day after, `--status` shows the new set. Then set up the [off-node copy](#off-node-copy) and the
+   [custody of the encryption key](#custody-of-the-encryption-key): a set on the same disk as the data
+   does not survive the loss of that disk.
+
+#### Scheduling on k3s
+
+- **The database dump runs already.** The CronJob runs daily at 02:00 UTC; the Helm value
+  `backup.schedule` changes the time.
+- **Where the dumps are:** in the `postgres-backups` claim, as `indramesh-<YYYYMMDDTHHMMSSZ>.dump`. With
+  the default `local-path` storage class the claim is a directory on the node under
+  `/var/lib/rancher/k3s/storage/`, readable by root only. Find the volume name, then list or copy the
+  dumps:
+
+  ```bash
+  kubectl get pvc -n indramesh postgres-backups -o jsonpath='{.spec.volumeName}'
+  sudo ls -l /var/lib/rancher/k3s/storage/<volume-name>_indramesh_postgres-backups/
+  ```
+
+- **Check that a dump restores:** `bash scripts/k8s/verify_backup_restore.sh` (see
+  [The CronJob stays the database-only safety net](#the-cronjob-stays-the-database-only-safety-net)).
+- **`helm uninstall` deletes the claim and every dump in it.** An upgrade keeps it. Copy the dumps off
+  the node before you uninstall.
+- **The complete set** is scheduled the same way as on Compose: `./backup_indramesh_k8s.sh --schedule`
+  prints the timer and the cron line for it.
+
+### Restoring a set
+
+A set is restored with the shipped wrapper for its installation model. The set and the expected
+target are the only inputs; `RESTORE_TARGET` is mandatory and names the instance the set goes into.
 
 ```bash
-TS="$(date -u +%Y%m%dT%H%M%SZ)"
+# Compose: the Compose project the set is restored into
+RESTORE_TARGET=<compose-project> ./restore_indramesh_docker.sh <set>
+RESTORE_TARGET=<compose-project> ./restore_indramesh_docker.sh <set> --check
 
-# The archives belong OUTSIDE the checkout. A `backups/` directory inside one is
-# not gitignored, and the environment-file copy in step 4 carries every
-# credential and key the stack has — one `git add -A` away from the repository's
-# history. Set the variable to where the archives belong and keep them there.
-BACKUP_DIR="${BACKUP_DIR:-$HOME/indramesh-backups}"
-mkdir -p "$BACKUP_DIR"
-chmod 700 "$BACKUP_DIR"
-
-# 1. Dump the application database in PostgreSQL's custom format, streaming the
-#    archive out of the running database container onto the host.
-docker compose exec -T postgres \
-  sh -c 'pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
-  > "$BACKUP_DIR/indramesh-${TS}.dump"
-
-# 2. Read the archive's table of contents back before trusting it.
-docker compose exec -T postgres pg_restore --list \
-  < "$BACKUP_DIR/indramesh-${TS}.dump" > /dev/null
-
-# 3. Archive the uploaded-file volume, from the running storage container.
-docker compose exec -T storage tar czf - -C /data storage \
-  > "$BACKUP_DIR/storage-${TS}.tar.gz"
-
-# 4. Copy the environment file to the same secure location as the two archives.
-#    It is the third piece of state and cannot be reconstructed.
-install -m 600 .env "$BACKUP_DIR/env-${TS}"
+# k3s: the kube-context and the namespace — the shipped chart deploys into `indramesh`
+RESTORE_TARGET=<context>/indramesh ./restore_indramesh_k8s.sh <set>
+RESTORE_TARGET=<context>/indramesh ./restore_indramesh_k8s.sh <set> --check
 ```
 
-**Step 2 is what makes step 1 a backup.** A write can fail halfway or be interrupted, and the
-resulting file has the right name while restoring nothing. `pg_dump`'s own exit status and a
-successful listing of the archive's table of contents are two independent signals, and only both
-together justify deleting an older archive. The scheduled Kubernetes backup follows the same
-order for the same reason.
+A backup set is restored with one command. The set and the expected target are the whole input; the command stops the application tier, empties the database and the file volume, loads the set, rebuilds the roles, grants and plugin-table ownership through the project's own maintenance chain, restores the plugin code — on Compose only when it differs from the checkout, on Kubernetes always, because the plugins claim is the installation's copy — writes back the web-server certificate the set carries, clears the queue and cache state in Valkey, and starts the application tier. `--check` runs every pre-write check — set completeness and hashes, the target project, the database revision, the plugin revisions, the encryption-key fingerprint, the repair chain's command and, on Compose, whether `plugins/` carries uncommitted changes — and writes nothing. `RESTORE_TARGET` names the project (Compose) or the context and namespace (k3s) the set is restored into; a mismatch refuses before anything is stopped. `--accept-key-mismatch` continues a deliberately partial restore whose encrypted values will stay unreadable. The login that closes the restore addresses `BASE_URL` when it is exported and the loopback address otherwise, taking `HTTPS_PORT` from the shell and then from the deployment env file — a plaintext `HTTP_PORT` is never used for an `https` URL. It verifies the endpoint's certificate: the loopback address the two local shapes serve keeps its self-signed exemption, any other address is verified against the system roots, and `RESTORE_CA_FILE` — read from the environment, and required to name a readable file — supplies a CA bundle for a self-signed remote target. A TLS rejection is reported as a certificate problem; only an HTTP 401 names the administrator password. The administrator's password is part of the restored database; the environment file's administrator value is read only when the first user is created, so the password the operator signs in with right after a restore is the one that was current when the set was taken.
 
-**The environment file is the piece with no recovery path.** `.env` carries the database, cache
-and search credentials, the JWT signing key and the `FERNET_KEY`. `FERNET_KEY` is the symmetric
-key that encrypts stored ServiceAccount bearer tokens and plugin configuration secrets on their
-way into the database. If `FERNET_KEY` is lost, that ciphertext is **unrecoverable** — it is
-present in the restored database and nothing can decrypt it again. A database-only restore is
-therefore an incomplete restore, not a degraded one. Store the file with the archives, in the
-same place and under the same access rules, and never commit it.
+#### Rotate the signing key after a disaster restore
 
-Changing `FERNET_KEY` is a rotation, not an edit:
-[Fernet Key Rotation](./DEPLOYMENT.md#fernet-key-rotation) in DEPLOYMENT.md is the only safe way to
-do it, and it removes the old key only after `python -m app.maintenance rotate-fernet-key` exits `0`.
+A restore brings back every account exactly as the set recorded it — password, roles and the per-user token version that a password change or "sign out everywhere" raises. A password changed after the set was taken is therefore valid again, and every token those changes revoked becomes valid again until it expires. A set does not carry the cache: on the instance the set came from, the live token blocklist stays in place and the restore's cutover leaves it untouched, so single sign-outs stay revoked; on a new host the cache is empty, so every signed-out, not-yet-expired token is valid again as well. Rotate `JWT_SECRET_KEY` after every restore — on a new host it is mandatory — and change the passwords of accounts whose password was changed for a security reason after the set was taken. The restore prints the command — `openssl rand -hex 32` — and never writes the value itself.
+
+#### What a set cannot do
+
+A set is a consistent copy of the database, the file volume, the plugin code, the TLS material and the encrypted-value key fingerprint. It is not a point-in-time recovery log, it cannot be restored into the other installation shape, and it does not carry the encryption key: without the key from custody the encrypted values are unrecoverable. On Kubernetes the CA root is not written back; restoring it, or letting cert-manager re-issue the leaf, is an operator step. The re-issuable leaf certificate cert-manager manages is not in the set. An in-place restore leaves the search index's existing documents in place until the reindex, so an object deleted after the set was taken can still answer a search until then.
+
+### Docker Compose
+
+```bash
+./backup_indramesh_docker.sh             # build one complete set
+./backup_indramesh_docker.sh --status    # report the newest set and the retention state
+./backup_indramesh_docker.sh --schedule  # print a timer and a cron line (installs nothing)
+```
+
+Run it from the checkout; the script resolves its own paths and works from any working directory. The
+normal case takes no flags. Exactly one run at a time is enforced through a lock under
+`~/.cache/indramesh/`, so a manual run and a scheduled run cannot overlap. The script runs against the
+Compose project of the checkout it lives in, refuses to run from a git worktree, and prints the
+project and the checkout path at the start of every run, so a run is attributable from its output
+alone.
+
+#### Operator variables
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `BACKUP_DIR` | `~/indramesh-backups` | Where sets are written and read; created mode 700 on the first run. It must lie outside the checkout — the set carries credentials, and a directory inside the checkout is one `git add` away from the repository's history. The script refuses a path inside it. |
+| `BACKUP_ENV_FILE` | the checkout's environment file | The file the `env` copy is made from. Point it at another file only when a different file describes the stack you are backing up. |
+| `BACKUP_REMOTE` | unset | Optional off-node target: an rclone remote of type `crypt`, written `<remote>:<path>`. Unset means no copy, with a warning — not a failure. |
+| `BACKUP_MAX_AGE_DAYS` | `30` | Retention bound: complete sets older than this are removed. |
+| `BACKUP_MAX_COUNT` | `14` | Retention bound: complete sets beyond this count are removed, keeping at least two. |
+
+Put these in your own environment — the shell, the systemd unit or the crontab — never in the
+stack's environment file: the backend reads that file, and a backup target, a remote name or a
+retention bound has no business in the process that serves requests.
+
+#### The set
+
+```text
+~/indramesh-backups/
+  indramesh-20261202T023000Z/        # a complete, verified set
+    database.dump                    # pg_dump -Fc output
+    storage.tar.gz                   # the object-attachment volume
+    plugins.tar.gz                   # the installed plugin code
+    env                              # the environment copy, key lines redacted
+    MANIFEST                         # key=value: versions, hashes, fingerprints, durations
+    tls/                             # only when the installation has TLS material
+  .tmp-indramesh-20261202T024500Z/   # a failed run, kept as evidence
+```
+
+The `MANIFEST` is plain `key=value` text, greppable without a parser. It carries the Core version and
+its source, the Alembic head, a `plugin.<name>.version` / `plugin.<name>.head` /
+`plugin.<name>.sha256` block per installed plugin, the SHA-256 of every file in the set, the
+durations of the individual stages and the key fingerprints: the SHA-256 fingerprint of the
+encryption key the set was taken under and, when one was configured, of the previous key.
+
+#### Custody of the encryption key
+
+A backup set records which encryption key it needs, never the key itself. The set carries the SHA-256 fingerprint of the key in use and, when one is configured, of the previous key. Keep the key material separately from the set, in custody you control. Without the matching key the encrypted values in the restored database are unrecoverable — this is a loss, not an inconvenience. When you rotate, archive the previous key before you remove it from the environment: a rotation removes it only after the rewrite reports that every stored value decrypts with the new key alone.
+
+There is no separate custody list to maintain: the fingerprints in the `MANIFEST` are how a set
+answers which key it needs, so compare them with the keys you hold before a restore. On k3s the
+recorded fingerprint is the mounted Secret's, not the environment file's; the manifest line
+`fernet_key_source` says which one it is.
+
+Changing the key is a rotation, not an edit: [Fernet Key Rotation](./DEPLOYMENT.md#fernet-key-rotation)
+in DEPLOYMENT.md is the only safe way to do it, and it removes the old key only after
+`python -m app.maintenance rotate-fernet-key` exits `0` with the verdict that every stored value
+decrypts with the new key alone.
+
+#### Off-node copy
+
+Without `BACKUP_REMOTE` a run writes the set locally and warns that no off-node copy is configured;
+that is not a failure. To keep a copy off the host, describe an rclone remote of type `crypt` over
+the backend you use — a directory, S3 or another storage — and name it:
+
+```bash
+rclone config        # create a remote of type `crypt` over your backend
+export RCLONE_CONFIG="$HOME/.config/rclone/rclone.conf"   # rclone's own default location
+chmod 600 "$RCLONE_CONFIG"
+export BACKUP_REMOTE='mysets-crypt:indramesh/sets'
+./backup_indramesh_docker.sh
+```
+
+The rclone configuration lives outside the checkout — at `RCLONE_CONFIG` when set, at
+`~/.config/indramesh/rclone.conf` otherwise — and nobody but you may read it: it holds the crypt
+password, its salt and the remote credentials, and the script refuses a config inside the checkout or
+one that group or others can read. `BACKUP_REMOTE` must name a remote of type `crypt`, because the set's `env` copy carries
+credentials. A bare path is refused before any container starts; a remote of another type is refused
+before anything is copied (the script learns the type from the rclone container itself). For a crypt remote over a local directory the directory is mounted into the copy
+container; a network backend such as S3 is reached through the configuration alone.
+
+A configured run copies the new set with `copy --immutable` and then proves the copy with
+`cryptcheck`, which compares the remote content against the local set, and records the verified set
+and the UTC time in a state file beside the sets. A failing copy or check exits non-zero and
+suspends retention, so an older set that was not copied is never deleted; the local set stays
+complete either way.
+
+An off-node copy is encrypted and add-only. The set contains credentials, so the destination must be an encrypted remote; the copy command never deletes or overwrites anything at the destination, and the copy is verified against the local set before it counts as taken. Cleanup at the destination is your task, not the script's: use object lock, versioning or snapshots, and do not give the backup host delete rights over the remote copy. Treat the crypt password, its salt and the remote credentials as part of the custody list, next to the encryption key.
+
+#### `--status` and `--schedule`
+
+`--status` answers "when was the last good backup taken" from the filesystem alone: the newest
+complete set with its age and its recorded duration, the number of complete sets, both retention
+bounds, how many sets a sweep would keep and remove, every `.tmp-indramesh-*` leftover with its age,
+the key fingerprint recorded by the newest set together with its source, and the off-node state —
+not configured, configured with no verified copy yet, or the last verified copy with its age. It
+exits non-zero only when no complete set exists; a configured remote without a verified copy, an old
+set or a leftover is reported, never an exit status.
+
+`--schedule` prints both scheduling forms and installs nothing: a systemd user service plus timer
+with an `OnCalendar` line in UTC and `Persistent=true`, and a crontab line that takes its own
+`flock` lock and redirects into a log file. Every path in the printed text is absolute and names
+`backup_indramesh_docker.sh`. Install whichever form the host offers by hand. A systemd user timer
+that must run without an active login session needs `loginctl enable-linger <user>`; WSL2 does not
+always run systemd, which is what the cron line is for.
 
 #### Restore
 
-Run the steps in this order. The order matters because the backend migrates and seeds an empty
-database when it starts (`alembic upgrade head`, the plugin bootstrap and the initial
-administrator account): starting the whole stack first leaves a database that the restore then
-collides with.
+The command owns this sequence; no step of it is manual. It stops every service first, then starts
+only `postgres` and `valkey` and waits for both to become healthy. It recreates the application
+database empty and empties the `storage_data` volume, and it runs the repair chain as the `cutover`
+service — queue, Alembic, plugin role, application role and grants, cache — before the rest of the
+stack starts. The order is the shape's own: on Compose the backend migrates and seeds an empty
+database when it starts, so nothing may start before the load and the repair chain have finished.
+[Restoring a set](#restoring-a-set) describes the command and its two flags.
 
-```bash
-# 0. Stop every service. Nothing may write to the database or the file volume
-#    during the restore. Stop — never `docker compose down`, which removes the
-#    containers and can take the named volumes with it.
-docker compose stop
-
-# 1. Start ONLY the database service, and wait until it is healthy.
-#    A bare `docker compose up -d postgres` returns as soon as the container is
-#    created — on a fresh volume that is before PostgreSQL has finished
-#    initializing, and the next step then fails on a missing
-#    /var/run/postgresql/.s.PGSQL.5432 socket. `--wait` (placed after the
-#    service name so the single-service form stays readable) blocks until the
-#    postgres service's own healthcheck, `pg_isready`, passes.
-docker compose up -d postgres --wait
-
-# 2. Recreate the application database empty, so the archive goes into a database
-#    the application has not touched.
-docker compose exec -T postgres \
-  sh -c 'dropdb -U "$POSTGRES_USER" --if-exists "$POSTGRES_DB" && createdb -U "$POSTGRES_USER" "$POSTGRES_DB"'
-
-# 3. Restore the archive into it.
-docker compose exec -T postgres \
-  sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
-  < "$BACKUP_DIR/indramesh-<timestamp>.dump"
-
-# 4. Restore the uploaded files while the storage service is NOT running — the
-#    one-off container below reads the same volume the service mounts.
-docker compose run --rm --no-deps -T --entrypoint sh storage \
-  -c 'tar xzf - -C /data' < "$BACKUP_DIR/storage-<timestamp>.tar.gz"
-
-# 5. Start the rest of the stack. The start-up migration is a no-op against the
-#    restored schema.
-docker compose up -d
-```
-
-Step 2 is destructive: it deletes the current application database. It is the point of a restore,
-but it is also the step to skip if what you actually need is the current data.
-
-`pg_restore`'s exit status is not on its own the proof that a restore succeeded — and not on its own
-the proof that one failed. Its default mode exits non-zero on warnings alone, and an archive taken
-from a stack whose plugins had run carries statements that fail against any database the
-application has not started on yet: `ALTER TABLE ... OWNER TO <plugin role>` for the `plugin_*`
-tables, because the backend creates that role when it starts (which is *after* this restore) and it
-does not exist while the archive is being loaded. Read its output and expect those ownership
-errors to be the only ones; then verify the result — a successful login with an account that exists
-only in the archive, a known object being present, and a previously uploaded file downloading
-again.
+The `env` copy in the set is not the file the stack runs with: its two encryption-key lines carry a
+custody marker, and both install paths refuse that marker rather than generate a fresh key that
+would make the restored ciphertext unreadable. Put the key the set was taken under — and, while a
+rotation is in flight, the previous one — back into your environment file from custody before the
+stack starts; the fingerprints in the `MANIFEST` tell you which key that is.
 
 #### After a restore
 
-The search index and the cache come up empty, because they are derived state and are rebuilt
-rather than restored. Run `python -m app.maintenance check-consistency` (see
-[DEPLOYMENT.md § Consistency Sweep](./DEPLOYMENT.md#consistency-sweep)) as the read-only check
-before the rebuild: it names every `object_files` row whose blob is missing, so an attachment
-archive that was not restored surfaces there instead of as a failed download later. Then rebuild
-the search index once the stack is healthy by triggering the reindex job — `reindex_all_job` in the
-worker — through either of the documented entry points:
+The restore finishes with a consistency check that reports how many object files have a missing blob, an orphan sweep, and a reindex. The reindex signs in as the administrator with the password from the target environment file; that value must be the password the administrator had when the set was taken, or the login fails and the restore ends red — update the environment file before the run, never skip the reindex. Search is derived state and is rebuilt, never restored; until the reindex has run, search answers from an index that does not match the restored data. The sweep honours the 24-hour grace window, so a very recent orphan waits for the next run.
 
-- `POST /api/v1/search/reindex/all`, with an authenticated session that holds the
-  `search:trigger` permission, or
-- the reindex task in the task UI.
-
-Until it has run, search answers from an index that does not match the restored data. The cache
+The three steps are the command's own post-run: `python -m app.maintenance check-consistency --json`
+(see [DEPLOYMENT.md § Consistency Sweep](./DEPLOYMENT.md#consistency-sweep)) reports the
+`missing_blobs` count, the same verb with `--apply` runs the orphan sweep, and the reindex is
+`POST /api/v1/search/reindex/all`, the route that enqueues the worker's `reindex_all_job`. The cache
 needs no equivalent step: it refills from normal use.
 
 ### k3s
 
-The single-node k3s deployment keeps the same three pieces of state, and the chart already
-automates the database one.
+The k3s deployment builds the same set through the same kind of run:
+
+```bash
+./backup_indramesh_k8s.sh             # build one complete set
+./backup_indramesh_k8s.sh --status    # report the newest set and the retention state
+./backup_indramesh_k8s.sh --schedule  # print a timer and a cron line (installs nothing)
+```
+
+Every byte is streamed out of the cluster with `kubectl exec` onto the host, so nothing in the set
+is owned by root. The script runs as you, against your own kubeconfig: `INDRAMESH_K3S_KUBECONFIG`,
+default `~/.kube/config`. The variable is read before the repository's cluster library loads, so the
+root-only default path is never used, and a missing or unreadable kubeconfig stops the run before any
+file is written. Prepare it once, from a root shell on the host:
+
+```bash
+sudo install -m 600 -o "$USER" /etc/rancher/k3s/k3s.yaml "$HOME/.kube/config"
+```
+
+After that copy no run needs an elevated prefix: you own the kubeconfig, the set and the printed
+timer. The operator variables are the same as on Compose (`BACKUP_DIR`, `BACKUP_ENV_FILE`,
+`BACKUP_REMOTE`, `BACKUP_MAX_AGE_DAYS`, `BACKUP_MAX_COUNT`), with the same defaults, and they belong
+in your environment, not in `.env`.
+
+#### Scope of the k3s set
+
+The set covers the database, the storage blobs, the plugin code, the TLS material and the redacted
+environment copy — the same scope as Compose. Its `MANIFEST` records `backup_shape=k3s` and takes the
+key fingerprint from the `indramesh-backend-auth` Secret, because that is the key the running backend
+actually uses; `fernet_key_source` says `secret` in that case. An environment file that differs from
+the Secret is recorded as `fernet_key_env_sha256` and reported in the run and in `--status` as a loud
+warning without stopping the set — align the two before the next installer run.
+
+The `tls/` directory holds the local CA root (`indramesh-ca-root`, from the `cert-manager` namespace)
+when one exists, and an nginx certificate and key only when nginx mounts an operator-supplied TLS
+Secret. The re-issuable leaf certificate cert-manager manages is not exported: `tls.nginx.source`
+records `cert-manager-leaf` when that is what nginx mounts. Missing TLS material is a warning that
+leaves the `tls.present` line false, never a failed run.
+
+#### The CronJob stays the database-only safety net
 
 - **The `indramesh-backup` CronJob** dumps the application database with `pg_dump -Fc` daily at
   `02:00` by default (the `backup.schedule` Helm value), writing a UTC-timestamped custom-format
@@ -194,26 +356,26 @@ automates the database one.
   database for diagnosis. A rerun is refused while an `indramesh_restore_check` database from an
   earlier failed run still exists: inspect and drop it deliberately first.
 
-The CronJob archives the database only. Archive the storage claim that holds the uploaded files
-(`data-storage-0`) and store `.env` — including `FERNET_KEY` — alongside it, or a Kubernetes
-recovery is incomplete for exactly the reason the Compose one would be.
+`restore_indramesh_*` is the disaster recovery: it restores into an empty instance and is destructive by design. `scripts/k8s/verify_backup_restore.sh` stays the cheap, non-destructive sanity check of the CronJob's database archive; it does not restore the complete set and is not a release proof.
 
-A Kubernetes recovery follows the same order rule as the Compose one: the archive goes into a
-fresh, empty database **before** the application tier starts, because the application migrates and
-seeds an empty database at start-up. Scale the application tier to zero, keep it there for the
-whole restore, and rebuild the search index afterwards as described in
-[After a restore](#after-a-restore).
+The CronJob writes database dumps only. The complete backup is the set the host script writes; the
+CronJob stays as the database-only safety net for the case where the host run has not happened, and
+it is not a substitute for the set.
 
-Once the archive is restored and the application tier is up, run the application-role step once on
-the backend Deployment:
+#### Restore
 
-```bash
-KUBECONFIG=$HOME/.kube/config kubectl -n indramesh exec deploy/indramesh-backend -- python -m app.db.roles
-```
-
-An archive taken on 1.0.0 carries neither the application role's grants nor the keygen functions,
-and scaling the application tier up runs no Job, so nothing else applies them. Compose needs no
-extra step: `backend/start.sh` runs the same step on every start.
+The command owns this sequence here as well. It scales the backend and the worker to zero and
+suspends the backup CronJob before anything is written, then loads the database, empties and refills
+the storage claim, writes the plugin archive onto the plugins claim, and runs the repair chain and the
+plugin runner as one-shot Jobs before the tier comes back. When it finishes it restores the exact
+replica counts and the CronJob suspension state it found. A step that fails before the scale-back
+leaves the tier at zero and the CronJob suspended, and the command prints the two scale commands that
+undo that by hand — one per deployment, each with the count it read. A step that fails during or after
+the scale-back says the tier is scaled back instead; the CronJob is only ever unsuspended when it was
+running before the restore. The plugin archive is always extracted on Kubernetes — the claim, not a
+checkout, is the installation's copy — through the committed copy Pod that is the only writable
+mount, never through `kubectl cp` into a running application pod. [Restoring a set](#restoring-a-set)
+describes the command and its two flags.
 
 ## Search Outbox Retention
 
@@ -314,8 +476,8 @@ read completely. These rows are removed without an audit entry.
 
 ### Docker Compose
 
-1. **Back up first.** Take the database archive, the file archive and the environment file as
-   described in [Backup and Restore](#backup-and-restore). A release can migrate the schema, and a
+1. **Back up first.** Take a complete set with `./backup_indramesh_docker.sh` as described in
+   [Backup and Restore](#backup-and-restore). A release can migrate the schema, and a
    schema migration has no automatic downgrade.
 2. **Check out the new release** in the existing clone (`git fetch --tags && git checkout <tag>`).
    Untracked files — `.env`, and any plugin installed under `plugins/` — are left alone.
@@ -346,8 +508,9 @@ again.
 
 ### k3s
 
-1. **Back up first** — a fresh dump from the `indramesh-backup` CronJob, or the nightly one, plus
-   the environment file, as described in [Backup and Restore](#backup-and-restore).
+1. **Back up first** — a complete set with `./backup_indramesh_k8s.sh`; the nightly CronJob dump
+   alone is the database-only safety net, as described in
+   [Backup and Restore](#backup-and-restore).
 2. **Check out the new release** in the existing clone.
 3. **Reconcile and redeploy** with `./install_indramesh_k8s.sh && ./rebuild_indramesh_k8s.sh`. The
    installer validates `.env` against the new release and stops with a named key when the release
@@ -384,6 +547,31 @@ patched, and none of them is specific to one installation model unless it says s
   certificate from the repository-mounted `nginx/certs/` directory in Compose, or from the
   cert-manager-managed Secret named by the chart on k3s. Replace the self-signed certificate with a
   trusted one before the stack is exposed beyond the host.
+- **Keep the AEAD-only TLS suite list.** The bundled nginx offers the TLS 1.3 defaults plus an
+  explicit TLS 1.2 list of AEAD suites (AES-GCM and CHACHA20-POLY1305 with ECDHE/DHE key exchange);
+  there is no CBC suite and no anonymous suite. Replacing the certificate does not change the suite
+  list, and no operator action is needed for it.
+- **Enable HSTS only after a trusted certificate is in place.** HSTS ships **off**: the line in
+  `nginx/hsts.conf` is a comment. When the installation serves a real trusted certificate, uncomment
+  the one line `add_header Strict-Transport-Security "max-age=31536000" always;` (Compose) or set
+  `apps.nginx.hsts.enabled: true` (the chart renders the snippet) and recreate the nginx container.
+  The value deliberately carries no `includeSubDomains` and no `preload`. The edit is a local change
+  of a tracked file, exactly like an edit of one of the files under `nginx/limits/prod/`; it survives
+  an upgrade checkout because these files do not change upstream, and the installer's nginx recreate
+  picks it up.
+- **The shipped rate limits are production values.** nginx answers `429` beyond `api_limit 200r/m`
+  with `burst=200`, `public_limit 1000r/m` with `burst=200`, and `login_limit 5r/m` with `burst=3`.
+  The four files under `nginx/limits/prod/` are the single number source for the Compose shape; the
+  nginx configs only include them, so an adjustment means editing those four files.
+  On Kubernetes the same four files are rendered from `apps.nginx.limits.*` into the nginx
+  ConfigMap and mounted at `/etc/nginx/limits` — no bind mounts, no second ConfigMap. HSTS is
+  switched with `apps.nginx.hsts.enabled: true` (default `false`). The four chart values must be
+  kept equal to `nginx/limits/prod/*.conf`; `tests/bootstrap/test_nginx_in_cluster.sh` fails on a
+  drift between the two install shapes.
+- **The object-file upload is bounded at 64 MiB at the edge.** nginx accepts a body of up to `64m`
+  on the object-file `POST`; the handler's own byte counter stays the authoritative limit (default
+  50 MB per file, administrator maximum 2048 MB). A larger per-file policy needs both the setting and
+  this edge bound raised.
 - **Restrict the administrative surface.** Administration permissions are the ones that change
   configuration and credentials; grant them to the accounts that need them and no others, and keep
   the initial administrator account's password out of the repository.
@@ -459,6 +647,14 @@ the output names every cap it applies; an unmeasured host may land below these n
 
 The default installation stays at one ARQ worker and one backend process
 (`BACKEND_WORKERS=${BACKEND_WORKERS:-1}`, one `worker` replica). Tuning is opt-in.
+
+**Several administrators on heavy pages.** A single backend process can saturate when several users
+open heavy admin pages (the schema settings and its translation check) at the same time: the
+candidate count runs through the one process and lengthens every other request while it runs. If
+more than one administrator works on these pages at once, raise `BACKEND_WORKERS` with
+`./optimization.sh` (a second backend process removes the measured delay; four roughly double the
+request throughput). The production default stays `BACKEND_WORKERS=1`; the structural fix that moves
+the candidate count out of the web process is planned for 1.1.
 
 **Run it with the target project's environment.** Every Compose call the tool makes inherits the
 caller's shell environment (or the `.env` that shell loaded), because the base file interpolates
@@ -553,11 +749,12 @@ the scheduler leader's job store adds `15`, every worker adds one advisory-lock 
 
 ```text
 required        = 30 × backend_workers + 30 × worker_count + 15 + worker_count + 13
-max_connections = ceil(required × 5 / 4), clamped to 100–500
+max_connections = ceil(required × 5 / 4), clamped to 120–500
 ```
 
 and `opt_pool_size` splits 60 % of that budget over `backend_workers + worker_count` processes, half
-pool and half overflow, within `4`–`20`. For the proposed 3 ARQ workers and 4 backend processes that
+pool and half overflow, within `4`–`20`. The lower clamp of `120` is the floor the own Postgres image
+applies on every start, so a proposal never falls below what the server runs with. For the proposed 3 ARQ workers and 4 backend processes that
 is `max_connections` 302 with pool 12 / overflow 12 (`7 × 24 + 15 + 3 + 13 = 199 ≤ 302`).
 
 Both counts enter the sum, so changing either by hand without re-running `--apply` can exhaust the
@@ -611,11 +808,37 @@ the visible result set is identical in every case below.
   at 350 500 decided ids. It is recorded, not bounded, in this release.
 - **An exhausted connection pool answers `503`, never `500`.** A request waits at most
   `DB_POOL_TIMEOUT` seconds (default `5`) for a pooled database connection; if none becomes free it is
-  answered `503` with `Retry-After: 5` and one fixed detail. Every occurrence is counted, and the log
-  line is rate-limited to one per 30 s under the stable marker `pool_timeout_503` (route, configured
-  wait, pool state) — the response body and the log line carry no connection string, credentials or
-  principal. The ARQ worker keeps waiting up to `WORKER_DB_POOL_TIMEOUT` (default 30 s), because a job
-  must not be failed by an import burst.
+  answered `503` with `Retry-After: 5` and one fixed detail. Every occurrence is counted **per
+  backend process** — the counter and the rate-limited log line live in that process, and the access
+  log and the Prometheus label carry the cross-process view. The log line is rate-limited to one per
+  30 s under the stable marker `pool_timeout_503` (route, configured wait, pool state) — the response
+  body and the log line carry no connection string, credentials or principal. `Retry-After: 5` is a
+  retry hint, not a capacity promise: it stays `5` whatever `DB_POOL_TIMEOUT` is, so clients spread
+  their retries instead of retrying in one bulk. The ARQ worker keeps waiting up to
+  `WORKER_DB_POOL_TIMEOUT` (default 30 s), and the maintenance/cut-over entrypoint keeps waiting
+  beside it through `MAINTENANCE_DB_POOL_TIMEOUT` (default 30 s) — a job or a cut-over step that
+  waits for a connection must not be failed by an import burst.
+- **Why the request-side default stays `5`.** Measured on 2026-12-01 on the 100k profile with the
+  shipped pool (10 / overflow 20) and one backend process: the `mixed` load in four stages of 60 s
+  (25, 50, 75 and 100 concurrent users, a pause of the configured wait between the stages), with
+  `DB_POOL_TIMEOUT` at 5, 10, 20 and 30 s, two rounds each. No stage of any round reached the wait:
+  no `503`, no `504`, no pool-timeout marker. Successful requests per second at 100 users were
+  49.8 / 60.5 at 5 s, 58.5 / 60.3 at 10 s, 58.4 / 56.2 at 20 s and 60.4 / 62.8 at 30 s, and the
+  p99 of the per-iteration latency (one iteration is one to five requests, so this is not a request
+  p99) 10.8–13.6 s at every value; the whole-run request p99, which mixes all four stages and
+  every response, stayed between 3.9 and 4.6 s. The spread between two rounds of one value is
+  larger than the difference between the values, so `5` stays. The limit at that load is the
+  backend process's CPU — one core fully used, PostgreSQL with headroom, at most 14 database
+  connections active at once — not the pool: more concurrent users only lengthen the queue in the
+  process, they do not empty the pool. The wait is a guard for a slow database (lock waits, a long
+  delete), and `Retry-After` stays `5` for the reason above.
+- **Four backend processes roughly double the request throughput.** In the same measurement shape
+  with `BACKEND_WORKERS=4` (pool 10 / overflow 20 per process, `max_connections` raised to hold
+  every pool), one round served about 107–112 successful requests per second from 25 to 75 users
+  and 94 at 100 users, against about 41–50 and 55 with one process at the same 5 s wait, at about half the iteration
+  p99 (7.7 s at 100 users). Four processes kept four cores busy and still never reached the pool.
+  Raise the process count through `./optimization.sh --apply` so the pool and `max_connections`
+  are derived for it.
 - **The request session is released before the OpenSearch call.** The 331.4 measurement (the `R`
   round shape: 30 reading users beside 52 CSV imports) found the backend pool fully checked out with
   `idle in transaction` sessions whose last statement was the request's `SET LOCAL lock_timeout` —
@@ -630,8 +853,8 @@ the visible result set is identical in every case below.
   after that release, raise the pool only through `./optimization.sh --apply` so
   `opt_max_connections` and `opt_pool_size` re-derive the pool and the budget together — for one
   worker and one backend process that is `required = 30 + 30 + 15 + 1 + 13 = 89`,
-  `max_connections = ceil(89 × 5/4) = 112`, pool 16 / overflow 16, and
-  `2 × 2 × 16 + 15 + 1 + 13 = 93 ≤ 112`. The 331.4 after rounds did not need it: the shipped shape
+  `max_connections = ceil(89 × 5/4) = 112`, raised to the floor `120`, pool 18 / overflow 18, and
+  `2 × 2 × 18 + 15 + 1 + 13 = 101 ≤ 120`. The 331.4 after rounds did not need it: the shipped shape
   never timed out.
 - **ARQ job results are not stored; the Task row is the outcome.** `keep_result` is `0`, so a
   finished index or remove job writes no `arq:result:` key and frees its job id immediately. The

@@ -80,7 +80,7 @@ Updating is a deliberate replace, never an overwrite: remove the installed plugi
 
 ## Prerequisites
 
-- **Git**, **Docker Engine** with the **Compose v2 plugin** (Compose `2.20` or newer — the stack relies on `depends_on.required`), and **`openssl`**.
+- **Git**, **Docker Engine** with the **Compose v2 plugin** (Compose `2.39` or newer — the stack sets `build.provenance` and relies on `depends_on.required`), and **`openssl`**.
 - About **4 GB of memory** available to the Docker daemon; OpenSearch alone reserves up to a 2 GB heap. Nothing else is needed on the host: no Python and no Node installation is required, because the backend image and the frontend bundle are built inside Docker.
 
 **No prebuilt images are published for 1.0.0.** The backend image and the frontend bundle are built locally from the repository on the first run, so the first start compiles rather than pulls and therefore takes noticeably longer than a pull would.

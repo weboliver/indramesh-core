@@ -187,24 +187,204 @@ preflight_required_values() {  # preflight_required_values <env_file> <key...> �
 # for BOTH stacks (Phase 311.1 D-01a). The env file is never sourced, so a value
 # can never be executed.
 #
-# _normalize_env_value is the SINGLE definition of "the value this file assigns
-# to a key" wherever that value decides a placeholder question (D-07). It
-# removes a trailing carriage return (a CRLF .env — the Git-for-Windows
-# core.autocrlf default, or a Windows-side edit, and this repository ships no
-# .gitattributes), one layer of matching surrounding quotes and surrounding
-# whitespace. Comparing the raw remainder instead made `CHANGE_ME` carrying a
-# CR, or `"CHANGE_ME"`, look like an already-set value: the installer then
-# filled nothing, reported success and left the placeholder in every guarded
-# key. scripts/publish.sh's own env reader already strips the CR (see
-# check_env_overlap); this is that convention, defined ONCE for the installer
-# path — a second copy is how the comparison drifts back apart.
+# _env_assignment_parse is the ONE parser for every env-file reader (Phase 336
+# CR-01/WR-03/WR-07). It is the only place that knows which line spellings an
+# assignment can take:
 #
-# It lives in this base library because both stacks already source it
-# (scripts/docker/lib/common.sh sources this file): the shared secret-generation
-# core (scripts/lib/secrets.sh) reaches every value through these two functions
-# and must be usable from either stack without depending on the other one's
-# library (Phase 311.1 D-01a).
+#     [export]KEY[= ]value
+#
+# with surrounding blanks, an optional `export` prefix, optional blanks before
+# '=' and a plain, single-quoted or double-quoted value. Compose accepts all of
+# them, so every consumer — the installer fill and gates, the backup redactor,
+# the manifest fingerprints, --status — must read the same value from the same
+# spelling. A fourth ad-hoc regex is exactly what let a spelling be redacted but
+# not read (WR-03, WR-07).
+#
+# A value that opens a quote and does not close on the same physical line, or
+# that ends with a backslash continuation, is UNPARSEABLE: a line reader cannot
+# see the rest, so no consumer may pretend it read the value. Callers fail
+# closed with the named reason. The parser is POSIX-shell safe (no `local`, no
+# arrays, only `_ea_`/`ENV_ASSIGNMENT_` globals) because the POSIX backup core
+# calls it from a host script that has sourced this file first; it still runs
+# under bash unchanged.
 # ---------------------------------------------------------------------------
+
+# _env_assignment_parse <line>
+#   return 0  a KEY=value assignment: ENV_ASSIGNMENT_KEY and
+#             ENV_ASSIGNMENT_VALUE are set (the value may be empty)
+#   return 1  not an assignment (blank line, comment or any other text)
+#   return 2  assignment-looking, but the value cannot be read safely:
+#             ENV_ASSIGNMENT_KEY names the key and ENV_ASSIGNMENT_REASON the
+#             reason (no value fragment is ever included)
+_env_assignment_parse() {
+  ENV_ASSIGNMENT_KEY=""
+  ENV_ASSIGNMENT_VALUE=""
+  ENV_ASSIGNMENT_REASON=""
+  ENV_ASSIGNMENT_STATE="other"
+
+  _ea_line="$(printf '%s' "${1-}" | tr -d '\r')"
+  _ea_line="${_ea_line#"${_ea_line%%[![:space:]]*}"}"
+  case "$_ea_line" in
+    ''|'#'*) return 1 ;;
+  esac
+
+  case "$_ea_line" in
+    export[[:space:]]*)
+      _ea_line="${_ea_line#export}"
+      _ea_line="${_ea_line#"${_ea_line%%[![:space:]]*}"}"
+      ;;
+  esac
+
+  case "$_ea_line" in
+    *=*) ;;
+    *) return 1 ;;
+  esac
+
+  _ea_key_part="${_ea_line%%=*}"
+  _ea_key="${_ea_key_part%"${_ea_key_part##*[![:space:]]}"}"
+  case "$_ea_key" in
+    ''|[0-9]*|*[!A-Za-z0-9_]*) return 1 ;;
+  esac
+  case "$_ea_key" in
+    [A-Za-z_]*) ;;
+    *) return 1 ;;
+  esac
+  ENV_ASSIGNMENT_KEY="$_ea_key"
+
+  # Optional blanks after '='. Keep the untrimmed remainder too: Compose treats
+  # a '#' preceded by whitespace as the start of a comment, but '#' directly
+  # after '=' as the value.
+  _ea_after_eq="${_ea_line#*=}"
+  _ea_raw="${_ea_after_eq#"${_ea_after_eq%%[![:space:]]*}"}"
+  _ea_quoted=0
+  _ea_tail=""
+
+  case "$_ea_raw" in
+    \"*)
+      _ea_quoted=1
+      _ea_body="${_ea_raw#\"}"
+      case "$_ea_body" in
+        *\"*)
+          _ea_val="${_ea_body%%\"*}"
+          _ea_tail="${_ea_body#*\"}"
+          ;;
+        *)
+          ENV_ASSIGNMENT_STATE="unparseable"
+          ENV_ASSIGNMENT_REASON="the value assigned to $ENV_ASSIGNMENT_KEY opens a double quote that does not close on the same line"
+          return 2
+          ;;
+      esac
+      ;;
+    \'*)
+      _ea_quoted=1
+      _ea_body="${_ea_raw#\'}"
+      case "$_ea_body" in
+        *\'*)
+          _ea_val="${_ea_body%%\'*}"
+          _ea_tail="${_ea_body#*\'}"
+          ;;
+        *)
+          ENV_ASSIGNMENT_STATE="unparseable"
+          ENV_ASSIGNMENT_REASON="the value assigned to $ENV_ASSIGNMENT_KEY opens a single quote that does not close on the same line"
+          return 2
+          ;;
+      esac
+      ;;
+    *)
+      # A value that continues onto the next physical line cannot be read by a
+      # line-oriented consumer; refuse instead of reading half of it.
+      _ea_unquoted="${_ea_raw%"${_ea_raw##*[![:space:]]}"}"
+      case "$_ea_unquoted" in
+        *\\)
+          ENV_ASSIGNMENT_STATE="unparseable"
+          ENV_ASSIGNMENT_REASON="the value assigned to $ENV_ASSIGNMENT_KEY ends with a backslash and continues on the next line"
+          return 2
+          ;;
+      esac
+      case "$_ea_after_eq" in
+        [[:space:]]'#'*)
+          # `KEY=   # comment` assigns the empty value.
+          _ea_val=""
+          ;;
+        *)
+          # Strip an unquoted trailing comment (`KEY=value # note`), which is
+          # what Compose's env-file parser does.
+          _ea_val="$(printf '%s' "$_ea_raw" | sed -e 's/[[:space:]]#.*$//')"
+          ;;
+      esac
+      ;;
+  esac
+
+  if [ "$_ea_quoted" -eq 1 ]; then
+    _ea_tail="${_ea_tail#"${_ea_tail%%[![:space:]]*}"}"
+    case "$_ea_tail" in
+      ''|'#'*) ;;
+      *)
+        ENV_ASSIGNMENT_STATE="unparseable"
+        ENV_ASSIGNMENT_REASON="the value assigned to $ENV_ASSIGNMENT_KEY has unexpected text after its closing quote"
+        return 2
+        ;;
+    esac
+  fi
+
+  _ea_val="${_ea_val#"${_ea_val%%[![:space:]]*}"}"
+  _ea_val="${_ea_val%"${_ea_val##*[![:space:]]}"}"
+  ENV_ASSIGNMENT_VALUE="$_ea_val"
+  ENV_ASSIGNMENT_STATE="assignment"
+  return 0
+}
+
+# env_file_find <env_file> <key> — the ONE reader every consumer uses.
+#   return 0  the first assignment to <key> was found; ENV_ASSIGNMENT_VALUE is
+#             its normalised value (which may be empty)
+#   return 1  the key is absent (the file is missing or carries no assignment)
+#   return 2  the file cannot be read reliably: some assignment line is
+#             unparseable (ENV_ASSIGNMENT_KEY names it, ENV_ASSIGNMENT_REASON
+#             says why). The whole file is scanned, not just up to the first
+#             match, so a later multi-line duplicate of a key cannot hide a
+#             partial value from the redactor.
+# The file is never sourced; nothing is ever printed.
+env_file_find() {
+  _bs_ef_file="${1-}"
+  _bs_ef_key="${2-}"
+  ENV_ASSIGNMENT_KEY=""
+  ENV_ASSIGNMENT_VALUE=""
+  ENV_ASSIGNMENT_REASON=""
+  ENV_ASSIGNMENT_STATE="absent"
+  if [ -n "$_bs_ef_key" ]; then :; else
+    ENV_ASSIGNMENT_STATE="unparseable"
+    ENV_ASSIGNMENT_REASON="no key was requested"
+    return 2
+  fi
+  [ -f "$_bs_ef_file" ] || return 1
+
+  _bs_ef_found=0
+  _bs_ef_value=""
+  while IFS= read -r _bs_ef_line || [ -n "$_bs_ef_line" ]; do
+    _bs_ef_rc=0
+    _env_assignment_parse "$_bs_ef_line" || _bs_ef_rc=$?
+    if [ "$_bs_ef_rc" -eq 2 ]; then
+      ENV_ASSIGNMENT_STATE="unparseable"
+      return 2
+    fi
+    if [ "$_bs_ef_rc" -eq 0 ] && [ "$_bs_ef_found" -eq 0 ] && [ "$ENV_ASSIGNMENT_KEY" = "$_bs_ef_key" ]; then
+      _bs_ef_found=1
+      _bs_ef_value="$ENV_ASSIGNMENT_VALUE"
+    fi
+  done < "$_bs_ef_file"
+
+  if [ "$_bs_ef_found" -eq 1 ]; then
+    ENV_ASSIGNMENT_KEY="$_bs_ef_key"
+    ENV_ASSIGNMENT_VALUE="$_bs_ef_value"
+    ENV_ASSIGNMENT_STATE="found"
+    return 0
+  fi
+  return 1
+}
+
+# _normalize_env_value is retained for callers that already hold a raw value
+# rather than a line (a generated value, an appended default). Readers of an
+# env file go through env_file_find, not this helper.
 _normalize_env_value() {  # _normalize_env_value <raw-value> — echo the comparable value
   local value="${1-}"
   value="${value%$'\r'}"                              # CRLF line ending
@@ -219,13 +399,19 @@ _normalize_env_value() {  # _normalize_env_value <raw-value> — echo the compar
   printf '%s' "$value"
 }
 
-env_file_value() {  # env_file_value <env_file> <key> — echo the literal value, normalised ("" when absent)
-  # Stack-neutral reader (Phase 311.1 D-01a): first literal `KEY=` match, value
-  # passed through _normalize_env_value, empty when the key is absent. The
-  # Docker library's own reader survives only as a one-line wrapper around this.
-  local env_file="$1" key="$2" value
-  value="$(grep -E "^[[:space:]]*${key}=" "$env_file" 2>/dev/null | head -n1 | cut -d= -f2- || true)"
-  _normalize_env_value "$value"
+env_file_value() {  # env_file_value <env_file> <key> — echo the value, normalised ("" when absent/unparseable)
+  # Compatibility front door over env_file_find, the ONE parser (Phase 336).
+  # Callers that only need "a value or nothing" keep this shape; callers that
+  # must not treat an unparseable line as absence (all security decisions:
+  # install gates, backup redaction, manifest fingerprints, --status) call
+  # env_file_find directly and fail closed on return 2. The Docker library's
+  # own reader survives only as a one-line wrapper around this.
+  local rc=0
+  env_file_find "$1" "$2" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    printf '%s' "$ENV_ASSIGNMENT_VALUE"
+  fi
+  return 0
 }
 
 require_sudo() {  # require_sudo — fail before mutation when sudo is unavailable (D-14)

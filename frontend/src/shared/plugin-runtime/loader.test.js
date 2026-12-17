@@ -175,6 +175,115 @@ describe('credentialed plugin bundle loader', () => {
     assert.match(result.rejected[0].reason, /^entry_invalid:itemBadges:/)
   })
 
+  it('keeps a revealWith badge bound to a surviving on-demand section of the same descriptor', async () => {
+    const descriptor = {
+      objectDetailSections: [
+        { id: 'sync', label: 'Sync', presentation: 'on-demand', component: () => null },
+      ],
+      itemBadges: [
+        { id: 'bound', kinds: ['attribute'], revealWith: 'sync', resolve: () => null },
+        { id: 'plain', kinds: ['object'], resolve: () => null },
+      ],
+    }
+    const load = createBundleLoader({
+      requestBundle: async () => 'source',
+      importModule: async () => ({ default: descriptor }),
+    })
+    const result = await load({
+      name: 'seam',
+      version: '1',
+      frontend: { bundle: 'x.js', extension_points: ['objectDetailSections', 'itemBadges'] },
+    })
+
+    assert.equal(result.state, 'ready')
+    assert.deepEqual(result.faults, [])
+    assert.deepEqual(result.rejected, [])
+    assert.equal(result.contributions.objectDetailSections.length, 1)
+    assert.equal(result.contributions.objectDetailSections[0].presentation, 'on-demand')
+    assert.deepEqual(result.contributions.itemBadges.map((entry) => entry.id), ['bound', 'plain'])
+  })
+
+  it('drops a revealWith badge naming a missing, inline or rejected section while the bundle stays ready', async () => {
+    const cases = [
+      {
+        label: 'missing section',
+        extensionPoints: ['itemBadges'],
+        descriptor: {
+          itemBadges: [
+            { id: 'pull', kinds: ['attribute'], revealWith: 'sync', resolve: () => null },
+            { id: 'plain', kinds: ['object'], resolve: () => null },
+          ],
+        },
+      },
+      {
+        label: 'inline section',
+        extensionPoints: ['objectDetailSections', 'itemBadges'],
+        descriptor: {
+          objectDetailSections: [{ id: 'sync', label: 'Sync', component: () => null }],
+          itemBadges: [
+            { id: 'pull', kinds: ['attribute'], revealWith: 'sync', resolve: () => null },
+            { id: 'plain', kinds: ['object'], resolve: () => null },
+          ],
+        },
+      },
+      {
+        label: 'rejected section',
+        extensionPoints: ['objectDetailSections', 'itemBadges'],
+        descriptor: {
+          objectDetailSections: [{ id: 'sync', label: 'Sync', presentation: 'on-demand' }],
+          itemBadges: [
+            { id: 'pull', kinds: ['attribute'], revealWith: 'sync', resolve: () => null },
+            { id: 'plain', kinds: ['object'], resolve: () => null },
+          ],
+        },
+      },
+    ]
+
+    for (const testCase of cases) {
+      const load = createBundleLoader({
+        requestBundle: async () => 'source',
+        importModule: async () => ({ default: testCase.descriptor }),
+      })
+      const result = await load({
+        name: 'seam',
+        version: '1',
+        frontend: { bundle: 'x.js', extension_points: testCase.extensionPoints },
+      })
+
+      assert.equal(result.state, 'ready', testCase.label)
+      assert.deepEqual(
+        result.contributions.itemBadges.map((entry) => entry.id),
+        ['plain'],
+        testCase.label
+      )
+      const badgeFault = result.rejected.find((entry) => entry.family === 'itemBadges')
+      assert.ok(badgeFault, `${testCase.label}: no badge rejection recorded`)
+      assert.equal(badgeFault.kind, 'entry_invalid', testCase.label)
+      assert.equal(badgeFault.slot, 'itemBadges:pull', testCase.label)
+      assert.match(badgeFault.reason, /^entry_invalid:itemBadges:/, testCase.label)
+    }
+  })
+
+  it('drops a badge with a malformed revealWith through the per-entry validator', async () => {
+    const descriptor = {
+      itemBadges: [{ id: 'bad', kinds: ['attribute'], revealWith: '', resolve: () => null }],
+    }
+    const load = createBundleLoader({
+      requestBundle: async () => 'source',
+      importModule: async () => ({ default: descriptor }),
+    })
+    const result = await load({
+      name: 'seam', version: '1', frontend: { bundle: 'x.js', extension_points: ['itemBadges'] },
+    })
+
+    assert.equal(result.state, 'ready')
+    assert.deepEqual(result.contributions.itemBadges, [])
+    assert.equal(result.rejected.length, 1)
+    assert.equal(result.rejected[0].family, 'itemBadges')
+    assert.equal(result.rejected[0].slot, 'itemBadges:bad')
+    assert.match(result.rejected[0].reason, /revealWith is not a non-empty string/)
+  })
+
   it('drops an invalid navItems entry without disabling the bundle', async () => {
     const descriptor = { navItems: [{ id: 'good' }, { id: 'broken', badge: 'nope' }] }
     const load = createBundleLoader({

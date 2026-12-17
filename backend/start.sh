@@ -65,4 +65,8 @@ esac
 if [ "${ENVIRONMENT:-}" = "production" ]; then
   exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers "$backend_workers" --no-access-log
 fi
-exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --no-access-log
+# Restrict the reload watcher to the application package. Without --reload-dir,
+# Uvicorn watches the whole working directory /app, including /app/tests, so
+# every test-file edit restarts the server for nothing. Plugin code lives
+# outside /app and stays unwatched either way.
+exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --reload-dir app --no-access-log

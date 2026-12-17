@@ -26,6 +26,16 @@ spec:
       services:
         - name: nginx
           port: 8443
+          # Phase 341.2 (D-15): Traefik prepends a PROXY protocol v2 header on
+          # every new connection, so nginx learns the real client address instead
+          # of Traefik's pod IP (the passthrough carries no HTTP headers to
+          # forward). The listener in nginx.conf must be `proxy_protocol` for
+          # this to parse — together they are one change (D-18 accepts the short
+          # reconnect window of the upgrade).
+          # Traefik v3.7 deprecates this CRD field in favour of
+          # `ServersTransportTCP`; keep it until the bundled chart moves.
+          proxyProtocol:
+            version: 2
   tls:
     passthrough: true
 {{- end }}

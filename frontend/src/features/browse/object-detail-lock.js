@@ -32,16 +32,32 @@ export function collectUnsetLockedAttributes({ attributes, values, refs } = {}) 
   return { scalar: scalar.sort(bySort), reference: reference.sort(bySort) }
 }
 
-export function mergeValueAndUnsetRows(dedupedValues, unsetScalar, attributes) {
-  const attrById = new Map((attributes || []).map((attr) => [attr.id, attr]))
+// Value rows, unset locked rows and reference rows share one attribute order.
+// Reference groups are keyed by attribute name (the ref projection carries no
+// attribute id); a group without a matching attribute stays at the end.
+export function mergeValueAndUnsetRows(dedupedValues, unsetScalar, attributes, { refGroups = [], unsetReference = [] } = {}) {
+  const attrById = new Map()
+  const attrByName = new Map()
+  for (const attr of attributes || []) {
+    if (!attr) continue
+    attrById.set(attr.id, attr)
+    if (attr.name && !attrByName.has(attr.name)) attrByName.set(attr.name, attr)
+  }
   const entries = [
     ...(dedupedValues || []).map((value) => ({ kind: 'value', value })),
     ...(unsetScalar || []).map((attribute) => ({ kind: 'unset', attribute })),
+    ...(refGroups || []).map(([name, refs]) => ({ kind: 'ref', name, refs, attribute: attrByName.get(name) ?? null })),
+    ...(unsetReference || []).map((attribute) => ({ kind: 'unset_ref', attribute })),
   ]
-  const sortKey = (entry) => entry.kind === 'value'
-    ? (attrById.get(entry.value.object_type_attribute_id)?.sort ?? 0)
-    : (entry.attribute.sort ?? 0)
-  return entries.sort((a, b) => sortKey(a) - sortKey(b))
+  const sortKey = (entry) => {
+    if (entry.kind === 'value') return attrById.get(entry.value.object_type_attribute_id)?.sort ?? 0
+    if (entry.kind === 'ref') return entry.attribute ? (entry.attribute.sort ?? 0) : Number.POSITIVE_INFINITY
+    return entry.attribute.sort ?? 0
+  }
+  return entries
+    .map((entry, index) => ({ entry, index, key: sortKey(entry) }))
+    .sort((a, b) => (a.key === b.key ? a.index - b.index : a.key < b.key ? -1 : 1))
+    .map(({ entry }) => entry)
 }
 
 export function normalizeManagedBy(value) {

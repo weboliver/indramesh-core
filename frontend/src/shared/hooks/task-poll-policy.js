@@ -7,16 +7,15 @@
 // exponential backoff instead. An auth/not-found answer (401/403/404) and a
 // terminal task stop the poll — retrying them every two seconds would poll a
 // settled outcome for the lifetime of the page (331.2-16 WR-05).
+//
+// The policy decides with the active set and fails closed on everything else,
+// so it exports no terminal-status list: that list would be a second, unused
+// source of truth beside the decision (332.2 IN-03). The terminal statuses are
+// the test's own contract, not a constant the module must keep in step.
 
 export const TASK_POLL_INTERVAL_MS = 2000
 export const TASK_POLL_BACKOFF_CAP_MS = 30000
 export const TASK_POLL_STOP_HTTP_STATUSES = [401, 403, 404]
-export const TASK_POLL_TERMINAL_STATUSES = [
-  'SUCCESS',
-  'PARTIAL_SUCCESS',
-  'FAILED',
-  'DEAD_LETTER',
-]
 
 const TASK_POLL_ACTIVE_STATUSES = new Set(['PENDING', 'RUNNING'])
 

@@ -7,6 +7,8 @@ import { useSchemas } from '../../shared/hooks/use-schemas'
 import { useSources } from '../../shared/hooks/use-sources'
 import { extractErrorMessage } from '../../shared/lib/utils'
 import { interpolateDefault } from '../../shared/lib/i18n-defaults'
+import { isInternalTargetLocked, readInternalTargetFlag, withInternalTargetFlag } from '../../shared/lib/internal-target'
+import InternalTargetField from '../../shared/components/InternalTargetField'
 import {
   usePluginConnectorEditors,
   usePluginText,
@@ -32,6 +34,7 @@ export default function TargetModal({ isOpen, onClose, target }) {
   const [delimiter, setDelimiter] = useState(',')
   const [encoding, setEncoding] = useState('utf-8')
   const [configDrafts, setConfigDrafts] = useState({})
+  const [allowInternal, setAllowInternal] = useState(false)
   const [pluginDrafts, setPluginDrafts] = useState({})
   const [editorFaulted, setEditorFaulted] = useState(false)
   const [error, setError] = useState('')
@@ -67,6 +70,13 @@ export default function TargetModal({ isOpen, onClose, target }) {
   // type requires each only when its active descriptor declares the matching
   // boolean (D-05). No connector name is special-cased.
   const showUrlSchema = isContributed
+  const storedRecord = savedRecord ?? target ?? null
+  // The URL is only sent when the field is shown; otherwise the stored one stays.
+  const internalLocked = isInternalTargetLocked({
+    persistedConfig: storedRecord?.config,
+    persistedUrl: storedRecord?.target_url,
+    draftUrl: showUrlSchema ? targetUrl : '',
+  })
   const requiresUrl = activeEditor?.targetFields?.requiresUrl === true
   const requiresSchema = activeEditor?.targetFields?.requiresSchemaId === true
 
@@ -77,6 +87,7 @@ export default function TargetModal({ isOpen, onClose, target }) {
       setSchemaId(target?.schema_id || '')
       setConnectorType(target?.connector_type || 'csv')
       setConfigDrafts(target?.connector_type ? { [target.connector_type]: target.config ?? {} } : {})
+      setAllowInternal(readInternalTargetFlag(target?.config))
       setPluginDrafts({})
       setEditorFaulted(false)
       setError('')
@@ -148,7 +159,7 @@ export default function TargetModal({ isOpen, onClose, target }) {
         // A faulted editor omits config so the stored record is never
         // overwritten; on create the server applies its connector defaults.
         if (!editorFaulted) {
-          payload.config = configDrafts[connectorType] ?? {}
+          payload.config = withInternalTargetFlag(configDrafts[connectorType], internalLocked || allowInternal)
         }
       } else if (!isRawType) {
         payload.config = buildConfig()
@@ -376,6 +387,16 @@ export default function TargetModal({ isOpen, onClose, target }) {
               }
               draftFields={{ url: targetUrl }}
               onError={() => setEditorFaulted(true)}
+            />
+          )}
+
+          {activeEditor && !editorFaulted && (
+            <InternalTargetField
+              id="target-modal-allow-internal"
+              checked={allowInternal}
+              locked={internalLocked}
+              onChange={setAllowInternal}
+              disabled={saving}
             />
           )}
 

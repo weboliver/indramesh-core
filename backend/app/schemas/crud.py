@@ -1489,11 +1489,13 @@ class AQLGroupRequest(BaseModel):
 
     The aggregation parameters ride the request body instead of the query
     string: the AQL grammar keeps no ``GROUP BY`` (D-03), so a saved query's
-    vocabulary does not grow a second dialect. Field names stay camelCase like
-    ``qlQuery``/``pageSize``. The bounds are the REST group route's — ``bucketCap``
-    is ``1..100`` here (FastAPI's standard body 422), while the aggregation
-    service re-validates every semantic token and answers the AQL
-    ``VALIDATION_ERROR`` envelope for a rejected one.
+    vocabulary does not grow a second dialect. Grouping also has a statement
+    form of its own on ``POST /aql/aggregate``; these five parameters remain
+    the unchanged REST-beside-route shape, never a polymorphic request body.
+    Field names stay camelCase like ``qlQuery``/``pageSize``. The bounds are the
+    REST group route's — ``bucketCap`` is ``1..100`` here (FastAPI's standard
+    body 422), while the aggregation service re-validates every semantic token
+    and answers the AQL ``VALIDATION_ERROR`` envelope for a rejected one.
     """
 
     qlQuery: str = Field(max_length=10000)
@@ -1503,6 +1505,21 @@ class AQLGroupRequest(BaseModel):
     metricAttributeId: uuid.UUID | None = None
     bucketCap: int = Field(default=100, ge=1, le=100)
 
+
+class AQLAggregateRequest(BaseModel):
+    """Request schema for POST /api/v1/aql/aggregate.
+
+    The whole aggregation request is one AGGREGATE statement; there is no
+    ``qlQuery`` and no five-parameter body on this route (D-07). ``bucketCap``
+    is transport, like ``pageSize``: the statement says *what* is aggregated,
+    never *how much* comes back, so the cap rides the body with the REST group
+    route's ``1..100`` bounds (FastAPI's standard body 422). The 10000 length
+    cap copies ``AQLQuery.qlQuery``; the parser's own 2048 guard answers an
+    over-long statement.
+    """
+
+    statement: str = Field(max_length=10000)
+    bucketCap: int = Field(default=100, ge=1, le=100)
 
 
 class AQLResponse(BaseModel):
@@ -1522,6 +1539,7 @@ class AQLErrorDetail(BaseModel):
     message: str
     line: Optional[int] = None
     column: Optional[int] = None
+    source: Optional[str] = None
 
 
 class AQLErrorResponse(BaseModel):

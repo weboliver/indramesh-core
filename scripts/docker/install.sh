@@ -7,7 +7,7 @@
 # (D-10), and never touches a repository-root .env it did not create.
 #
 # Sequence:
-#   1. preflight: daemon reachable, Compose >= 2.20, memory (warn), the
+#   1. preflight: daemon reachable, Compose >= 2.39, memory (warn), the
 #      container-visible vm.max_map_count (warn), host ports free
 #   2. create .env from .env.example when it does not exist (never overwrite)
 #   3. pick or verify a free default-network subnet (COMPOSE_SUBNET and

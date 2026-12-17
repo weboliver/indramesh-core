@@ -1,19 +1,24 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 
-import {
+import * as policy from './task-poll-policy.js'
+
+const {
   TASK_POLL_BACKOFF_CAP_MS,
   TASK_POLL_INTERVAL_MS,
   TASK_POLL_STOP_HTTP_STATUSES,
-  TASK_POLL_TERMINAL_STATUSES,
   taskPollInterval,
-} from './task-poll-policy.js'
+} = policy
 
 function httpError(status) {
   return Object.assign(new Error(`HTTP ${status}`), { response: { status } })
 }
 
 describe('task poll policy', () => {
+  it('exports no status list it does not decide with', () => {
+    assert.equal('TASK_POLL_TERMINAL_STATUSES' in policy, false)
+  })
+
   it('keeps a 2000 ms cadence and a 30000 ms backoff cap', () => {
     assert.equal(TASK_POLL_INTERVAL_MS, 2000)
     assert.equal(TASK_POLL_BACKOFF_CAP_MS, 30000)
@@ -91,13 +96,8 @@ describe('task poll policy', () => {
   })
 
   it('stops on a terminal status', () => {
-    assert.deepEqual([...TASK_POLL_TERMINAL_STATUSES].sort(), [
-      'DEAD_LETTER',
-      'FAILED',
-      'PARTIAL_SUCCESS',
-      'SUCCESS',
-    ])
-    for (const current_status of TASK_POLL_TERMINAL_STATUSES) {
+    const TERMINAL_STATUSES = ['SUCCESS', 'PARTIAL_SUCCESS', 'FAILED', 'DEAD_LETTER']
+    for (const current_status of TERMINAL_STATUSES) {
       assert.equal(taskPollInterval({ status: 'success', data: { current_status } }), false)
     }
   })

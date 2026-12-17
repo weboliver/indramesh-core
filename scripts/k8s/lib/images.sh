@@ -67,7 +67,11 @@ build_image() {  # build_image <repo> <tag> [--no-cache] [--build-arg K=V...] â€
   [ -n "$context" ] && [ -n "$dockerfile" ] \
     || { preflight_error "images: no build spec for repo '$repo' (D-13)"; return 1; }
   local extra_arg
-  local args=(-t "$repo:$tag" --platform "linux/$PLATFORM_ARCH")
+  # MAINT-05: no provenance attestation, for the same reason Compose's `build.provenance: false`
+  # states â€” with the containerd image store the attestation carries the build time, so a fully
+  # cached rebuild minted a new index and moved the fixed wrapper tag the containers point at.
+  # `scripts/k8s/install.sh` additionally imports an already-built wrapper instead of rebuilding it.
+  local args=(-t "$repo:$tag" --platform "linux/$PLATFORM_ARCH" --provenance=false)
   for extra_arg in "$@"; do
     [ -n "$extra_arg" ] || continue
     args+=("$extra_arg")

@@ -146,6 +146,42 @@ describe('mergeValueAndUnsetRows (ordered value + unset row merge)', () => {
   it('tolerates undefined inputs', () => {
     assert.deepEqual(mergeValueAndUnsetRows(undefined, undefined, undefined), [])
   })
+
+  it('places a reference row by its attribute sort, not after all values', () => {
+    const attrs = [
+      { id: 'n', name: 'Name', sort: 1 },
+      { id: 'r', name: 'Role', sort: 2, referenced_object_type_id: 't' },
+      { id: 'd', name: 'Role Description', sort: 3 },
+    ]
+    const values = [
+      { id: 'vn', object_type_attribute_id: 'n' },
+      { id: 'vd', object_type_attribute_id: 'd' },
+    ]
+    const out = mergeValueAndUnsetRows(values, [], attrs, { refGroups: [['Role', [{ id: 'ref1' }]]] })
+    assert.deepEqual(out.map((entry) => entry.kind), ['value', 'ref', 'value'])
+    assert.equal(out[1].attribute.id, 'r')
+    assert.equal(out[2].value.id, 'vd')
+  })
+
+  it('interleaves an unset locked reference by sort', () => {
+    const attrs = [{ id: 'n', name: 'Name', sort: 1 }, { id: 'd', name: 'Description', sort: 5 }]
+    const values = [
+      { id: 'vn', object_type_attribute_id: 'n' },
+      { id: 'vd', object_type_attribute_id: 'd' },
+    ]
+    const unsetReference = [{ id: 'o', name: 'Owner', sort: 3, is_locked: true }]
+    const out = mergeValueAndUnsetRows(values, [], attrs, { unsetReference })
+    assert.deepEqual(out.map((entry) => entry.kind), ['value', 'unset_ref', 'value'])
+  })
+
+  it('keeps a reference group without a matching attribute at the end', () => {
+    const values = [{ id: 'v5', object_type_attribute_id: 'a5' }]
+    const out = mergeValueAndUnsetRows(values, [], attributes, {
+      refGroups: [['References', [{ id: 'x' }]], ['Unknown', [{ id: 'y' }]]],
+    })
+    assert.deepEqual(out.map((entry) => entry.kind), ['value', 'ref', 'ref'])
+    assert.deepEqual(out.slice(1).map((entry) => entry.name), ['References', 'Unknown'])
+  })
 })
 
 describe('normalizeManagedBy (tooltip owner normalization)', () => {

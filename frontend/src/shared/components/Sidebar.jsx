@@ -8,6 +8,7 @@ import { useSchemaLanguages } from '../hooks/use-languages'
 import { getLanguageName } from '../hooks/use-active-language'
 import { cn } from '../lib/utils'
 import { LucideIcon } from '../lib/lucide-icons'
+import { decidePreviewMode } from '../lib/preview-language'
 import { Button } from './Button'
 import { DropdownMenu, DropdownMenuItem } from './DropdownMenu'
 import { useLanguagePreview } from './LanguagePreviewProvider'
@@ -187,12 +188,17 @@ export default function Sidebar({ className }) {
   )
   const defaultLanguageCode = activeSchema?.default_language_code ?? null
   const isMultilingual = !!activeSchema?.multilingual
+  const previewDecision = decidePreviewMode({ previewLang, defaultLanguageCode, schemaLanguages })
 
   useEffect(() => {
-    if (previewLang && schemaLanguages.length > 0 && !schemaLanguages.some(l => l.code === previewLang)) {
+    // D-15: a preview language that became the schema's default (or is no
+    // longer active/known) falls back to the default mode. While the refreshed
+    // schema or language list is still loading the decision is 'pending' and
+    // nothing is reset (fail toward the current locked state).
+    if (previewLang && previewDecision.state === 'default') {
       resetPreview()
     }
-  }, [previewLang, schemaLanguages, resetPreview])
+  }, [previewDecision.state, previewLang, resetPreview])
 
   useEffect(() => {
     if (pendingNav && objectTypes.length > 0) {

@@ -994,7 +994,7 @@ async def group_objects(
     group_by: str | None = None,
     date_unit: str | None = None,
     metrics: list[str] | None = None,
-    metric_attribute_id: uuid.UUID | None = None,
+    metric_attribute_id: uuid.UUID | str | None = None,
     bucket_cap: int = MAX_BUCKET_CAP,
     object_type_id: uuid.UUID | None = None,
     object_type_ids: list[uuid.UUID] | None = None,
@@ -1073,8 +1073,9 @@ async def group_objects(
     metric_attribute = None
     metric_data_type: str | None = None
     if metric_functions:
-        # The route's UUID type check is the only shape check upstream; every
-        # semantic rejection is the service's (AQL/GraphQL read the same text).
+        # The value is a UUID from the REST /objects/groups and GraphQL callers
+        # and a raw attribute name from the AGGREGATE statement route; both
+        # spellings resolve through the same service-level check.
         raw_metric_token = str(metric_attribute_id)
         metric_attribute, metric_data_type = await _resolve_metric_attribute(
             db,

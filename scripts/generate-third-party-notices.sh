@@ -22,9 +22,8 @@
 #     repository's virtualenv (.venv) and <frontend>/node_modules/<package>/package.json
 #   * the `image:` references of docker-compose.yml, for the container-image table
 #   * the final stage of the Dockerfile behind each locally built Compose image
-#     (deploy/k8s-images/frontend/Dockerfile, deploy/k8s-images/nginx/Dockerfile,
-#     deploy/docker-images/docker-socket-proxy/Dockerfile), for the tables of the runtime bases
-#     those images ship
+#     (deploy/k8s-images/frontend/Dockerfile, deploy/k8s-images/nginx/Dockerfile), for the
+#     tables of the runtime bases those images ship
 #   * plugin mode only: plugins/<name>/plugin.toml and the committed bundles under
 #     plugins/<name>/static/
 #
@@ -284,9 +283,10 @@ IMAGE_LINE_RE = re.compile(r"^[ \t]+image:[ \t]*([^ \t#]+)[ \t]*$", re.MULTILINE
 # valkey/valkey, grafana/loki, grafana/alloy, grafana/grafana - the project's LICENSE file at the
 #   tag the Compose file names; nginx - the LICENSE file at the release tag (two-clause BSD);
 # opensearchproject/opensearch - the OpenSearch project's Apache-2.0 LICENSE at the tag the Compose
-#   service's wrapper image pins (and the image's own org.opencontainers.image.licenses label).
-# The socket proxy's repository is NOT recorded here any more: its service builds the wrapper, so
-# the upstream reference left the `image:` scan and its record lives in RUNTIME_STAGE_LICENSES.
+#   service's wrapper image pins (and the image's own org.opencontainers.image.licenses label);
+# ghcr.io/tecnativa/docker-socket-proxy - the image's own org.opencontainers.image.licenses label
+#   and the upstream repository's license metadata (Apache-2.0). Since 1.0.3 the socket proxy runs
+#   the upstream tag@digest directly, so its repository reaches this scan again.
 IMAGE_LICENSES = {
     "postgres": "PostgreSQL License (permissive, similar to MIT/BSD)",
     "valkey/valkey": "BSD-3-Clause",
@@ -295,6 +295,8 @@ IMAGE_LICENSES = {
     "grafana/loki": "AGPL-3.0",
     "grafana/alloy": "Apache-2.0",
     "grafana/grafana": "AGPL-3.0",
+    "ghcr.io/tecnativa/docker-socket-proxy": "Apache-2.0",
+    "rclone/rclone": "MIT",
 }
 
 # First-party images: `docker-compose.yml` names them with `image:` on a service that also declares
@@ -316,13 +318,8 @@ IMAGE_LICENSES = {
 # `indramesh-nginx` is the Compose `nginx` service since the 1.0.2 CVE round; it builds the SAME
 # `deploy/k8s-images/nginx/Dockerfile` the k3s release builds, so its upstream base is derived in
 # NGINX_RUNTIME_SECTION below for the same reason.
-# `indramesh-docker-socket-proxy` is the Compose-only `docker-socket-proxy` service since the 1.0.2
-# CVE round; it builds `deploy/docker-images/docker-socket-proxy/Dockerfile` (pinned upstream base
-# plus one `apk upgrade` layer, same shape as nginx), so its upstream base is derived in
-# SOCKET_PROXY_RUNTIME_SECTION below.
 LOCALLY_BUILT_IMAGE_REPOSITORIES = (
     "indramesh-backend",
-    "indramesh-docker-socket-proxy",
     "indramesh-nginx",
     "indramesh-release-frontend",
     "indramesh-stateful-postgres",
@@ -359,27 +356,23 @@ def image_rows(compose_path):
 
 # The Dockerfile behind a first-party Compose image. The service names its built image *and*
 # declares `build:`, so `image_rows()` skips it as first-party; the base the built image runs on
-# is therefore only visible here. Three such images exist: the static frontend (Phase 323 D-14),
-# the nginx wrapper, which Compose and the k3s release share since the 1.0.2 CVE round, and the
-# Compose-only docker-socket-proxy wrapper of the same round.
+# is therefore only visible here. Two such images exist: the static frontend (Phase 323 D-14) and
+# the nginx wrapper, which Compose and the k3s release share since the 1.0.2 CVE round. (The
+# socket proxy was the third until 1.0.3; its service names the upstream tag@digest directly, so
+# the image reaches the container table and needs no Dockerfile derivation.)
 FRONTEND_DOCKERFILE = "deploy/k8s-images/frontend/Dockerfile"
 NGINX_DOCKERFILE = "deploy/k8s-images/nginx/Dockerfile"
-SOCKET_PROXY_DOCKERFILE = "deploy/docker-images/docker-socket-proxy/Dockerfile"
 
 # License of every image repository a distributed runtime stage may be built on, keyed by the
 # repository part of the image reference (no tag, no digest). Recorded when the base entered the
 # build file: caddy - the Caddy project's Apache-2.0 LICENSE at the pinned tag (the image also
 # carries the org.opencontainers.image.licenses label); nginx - the nginx LICENSE at the release
-# tag (two-clause BSD, the same record the container-image table above uses);
-# ghcr.io/tecnativa/docker-socket-proxy - the image's own license label and the upstream
-# repository's license metadata (Apache-2.0, the same record the container-image table above used
-# before the service started building the wrapper). A runtime base that is not recorded here
-# aborts the run, so a Dockerfile that changes its final `FROM` cannot reach the published tree
-# with a guessed license - the same fail-closed shape as `IMAGE_LICENSES` above.
+# tag (two-clause BSD, the same record the container-image table above uses). A runtime base that
+# is not recorded here aborts the run, so a Dockerfile that changes its final `FROM` cannot reach
+# the published tree with a guessed license - the same fail-closed shape as `IMAGE_LICENSES` above.
 RUNTIME_STAGE_LICENSES = {
     "caddy": "Apache-2.0",
     "nginx": "BSD-2-Clause",
-    "ghcr.io/tecnativa/docker-socket-proxy": "Apache-2.0",
 }
 
 
@@ -536,7 +529,7 @@ image:
 
 | Component | Version (pinned) | License |
 |---|---|---|
-| Valkey | 9.1.4 (`valkey/valkey:9.1.4-alpine` base image) | BSD-3-Clause |
+| Valkey | 9.2.2 (`valkey/valkey:9.2.2-alpine` base image) | BSD-3-Clause |
 """
 
 FRONTEND_RUNTIME_SECTION = """## Own frontend image from this repository
@@ -564,21 +557,6 @@ front doors carry the same Alpine package updates. The wrapper only applies `apk
 --no-cache` and adds Alpine's `openssl` package (the CLI the Compose entrypoint uses to generate
 the self-signed development certificate) on top of the pinned upstream base; the nginx
 configuration is mounted from the repository at run time and is never baked into the image.
-
-The base the shipped image actually runs on is:
-
-| Component | Version (pinned) | License |
-|---|---|---|
-%s
-"""
-
-SOCKET_PROXY_RUNTIME_SECTION = """## Own Docker socket proxy image from this repository
-
-`docker-compose.yml`'s `docker-socket-proxy` service builds `indramesh-docker-socket-proxy` from
-`deploy/docker-images/docker-socket-proxy/Dockerfile` - a Compose-only wrapper (no Kubernetes path
-runs a socket proxy). The wrapper only applies `apk upgrade --no-cache` on top of the pinned
-upstream base; the entrypoint, user, configuration and API-section grants are the upstream
-image's own.
 
 The base the shipped image actually runs on is:
 
@@ -683,15 +661,6 @@ def nginx_runtime_section(dockerfile_path):
     return NGINX_RUNTIME_SECTION % "\n".join(rows)
 
 
-def socket_proxy_runtime_section(dockerfile_path):
-    """Render SOCKET_PROXY_RUNTIME_SECTION from the Compose-only wrapper's runtime stage."""
-    rows = [
-        "| %s | %s (`%s` runtime stage) | %s |" % (component, version, reference, label)
-        for component, version, reference, label in runtime_stage_rows(dockerfile_path)
-    ]
-    return SOCKET_PROXY_RUNTIME_SECTION % "\n".join(rows)
-
-
 def render_core():
     backend = table(python_rows(REPO / "backend" / "requirements.txt"))
     frontend = table(npm_rows(REPO / "frontend" / "package.json", "npm ci --prefix frontend"))
@@ -717,8 +686,6 @@ def render_core():
             frontend_runtime_section(REPO / FRONTEND_DOCKERFILE),
             "\n",
             nginx_runtime_section(REPO / NGINX_DOCKERFILE),
-            "\n",
-            socket_proxy_runtime_section(REPO / SOCKET_PROXY_DOCKERFILE),
             "\n",
             K8S_SECTION,
             "\n",

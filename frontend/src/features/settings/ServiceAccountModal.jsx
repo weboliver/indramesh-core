@@ -7,7 +7,9 @@ import { useCreateServiceAccount, useUpdateServiceAccount } from '../../shared/h
 import { extractErrorMessage } from '../../shared/lib/utils'
 import { useTranslation } from 'react-i18next'
 
-export default function ServiceAccountModal({ isOpen, onClose, account }) {
+// `initialSourceId`/`initialTargetId` preselect the scope of a new account and
+// `onSaved` receives the stored row (the Jira connector editor uses both).
+export default function ServiceAccountModal({ isOpen, onClose, account, initialSourceId = '', initialTargetId = '', onSaved }) {
   const { t } = useTranslation()
   const isEditing = !!account
   const [name, setName] = useState('')
@@ -31,15 +33,15 @@ export default function ServiceAccountModal({ isOpen, onClose, account }) {
     if (isOpen) {
       setName(account?.name || '')
       setUsername(account?.username || '')
-      setSourceId(account?.source_id || '')
-      setTargetId(account?.target_id || '')
+      setSourceId(account ? account.source_id || '' : initialSourceId || '')
+      setTargetId(account ? account.target_id || '' : initialTargetId || '')
       // Bearer tokens are write-only (encrypted, never returned by the API) —
       // left blank on edit; only sent if the user types a new value.
       setSourceBearerToken('')
       setTargetBearerToken('')
       setError('')
     }
-  }, [isOpen, account])
+  }, [isOpen, account, initialSourceId, initialTargetId])
 
   const handleSubmit = async (e) => {
     e.preventDefault()
@@ -64,11 +66,10 @@ export default function ServiceAccountModal({ isOpen, onClose, account }) {
       if (sourceId && sourceBearerToken) payload.source_bearer_token = sourceBearerToken
       if (targetId && targetBearerToken) payload.target_bearer_token = targetBearerToken
 
-      if (isEditing) {
-        await updateAccount.mutateAsync({ id: account.id, ...payload })
-      } else {
-        await createAccount.mutateAsync(payload)
-      }
+      const saved = isEditing
+        ? await updateAccount.mutateAsync({ id: account.id, ...payload })
+        : await createAccount.mutateAsync(payload)
+      onSaved?.(saved)
       onClose()
     } catch (err) {
        setError(extractErrorMessage(err, t('settings.service_accounts.save_failed', 'Failed to save service account. Check your connection and try again.')))

@@ -1,3 +1,14 @@
+"""Record-level permission resolution: the deny-wins cascade and its caches.
+
+Answers "may this user read/update/delete this record?" from explicit
+``record_permissions`` rows along the object -> object_type -> schema -> source
+chain (``attribute_type``/``source`` are single-level). One precedence rule
+(``_reduce_depth_decisions`` + the ``_denied_*_sql`` fragments) serves the
+per-record resolver, the batched resolvers, the list filters and the public API;
+this module also owns the decision cache keys/tags and their invalidation.
+"""
+
+import asyncio
 import re
 import uuid
 from typing import Iterable
@@ -1133,6 +1144,196 @@ async def resolve_record_permissions_cached(
     else:
         async with async_session_maker() as session:
             await _resolve_misses(session)
+
+    return decisions
+
+
+# The statement chunk of the batched cascade resolver: the page authorizes in
+# batches of this order, and the resolver never runs more ids in one statement
+# without a cooperation point.
+_CASCADED_DECISION_CHUNK = 500
+
+
+async def resolve_record_permissions_cascaded(
+    user_id: str,
+    entity_type: str,
+    record_ids: Iterable[uuid.UUID],
+    action: str = "read",
+    *,
+    db: AsyncSession | None = None,
+    role_ids: list[uuid.UUID] | None = None,
+) -> dict[uuid.UUID, bool | None]:
+    """Resolve a whole id set through the ONE record-permission rule, cached.
+
+    The batch access to the same rule the per-record resolver applies: for
+    ``schema``/``object_type``/``object`` it walks the ancestor chain exactly as
+    ``_resolve_record_permission_from_db`` does (the recursive CTE anchored on
+    ``unnest(:record_ids)``, reduced by ``_reduce_depth_decisions``); for
+    ``source``/``attribute_type`` it evaluates the single-level rows at depth 0.
+    It exists so a page never asks the per-record path once per entity — it is a
+    second *access*, not a second rule.
+
+    Cache-through like ``resolve_record_permission``: every id is read under
+    ``cache:record_permission:{user}:{entity_type}:{record_id}:{action}`` and a
+    miss is written back under the same key and
+    ``tag:record_permission:{entity_type}:{record_id}`` with the same 60 s TTL,
+    so an internal route and this helper can never disagree about one record.
+
+    Bounded: misses are answered in statements of at most
+    ``_CASCADED_DECISION_CHUNK`` ids, with an ``await asyncio.sleep(0)`` between
+    chunks; the write-back is one pipeline. ``db`` is the caller's session (the
+    page hands its own over, so a miss opens no second connection);
+    ``role_ids`` lets a caller that resolved the roles once hand them in.
+
+    A cascade type is supported here and still refused by
+    ``resolve_record_permissions_cached``, whose single flat statement has no
+    ancestor walk.
+    """
+    if entity_type not in VALID_RECORD_ENTITY_TYPES:
+        raise ValueError(f"Unsupported entity_type: {entity_type}")
+
+    ids = [record_id for record_id in record_ids if record_id is not None]
+    if not ids:
+        return {}
+
+    decisions: dict[uuid.UUID, bool | None] = {}
+    misses: list[uuid.UUID] = []
+    for record_id in ids:
+        cached = await cache_service.get_cached(
+            _build_record_permission_cache_key(user_id, entity_type, record_id, action)
+        )
+        if cached is not None:
+            decisions[record_id] = cached.get("result")
+        else:
+            misses.append(record_id)
+
+    if not misses:
+        return decisions
+
+    accepted_actions = _expand_action(action)
+
+    async def _resolve_misses(session: AsyncSession) -> None:
+        resolved_role_ids = role_ids
+        if resolved_role_ids is None:
+            resolved_role_ids = await _resolve_user_role_ids(session, user_id)
+        if not resolved_role_ids:
+            # No roles: no record permission can apply (the per-record path's
+            # permissive default, kept identical).
+            for record_id in misses:
+                decisions[record_id] = None
+            return
+
+        for index in range(0, len(misses), _CASCADED_DECISION_CHUNK):
+            if index:
+                await asyncio.sleep(0)
+            chunk = misses[index:index + _CASCADED_DECISION_CHUNK]
+            rows_by_id: dict[uuid.UUID, list[tuple[bool, str, int]]] = {}
+
+            if entity_type in _SINGLE_LEVEL_TABLES:
+                # Same flat statement as resolve_record_permissions_cached: one
+                # level, reduced at depth 0 — no cascade to drop.
+                result = await session.execute(
+                    text("""
+                        SELECT rp.record_id, rp.is_deny, rp.action
+                        FROM record_permissions rp
+                        WHERE rp.record_entity_type = :entity_type
+                          AND rp.record_id = ANY(CAST(:record_ids AS UUID[]))
+                          AND rp.role_id = ANY(CAST(:role_ids AS UUID[]))
+                          AND (rp.action = ANY(CAST(:actions AS VARCHAR[])) OR rp.action = '*')
+                    """),
+                    {
+                        "entity_type": entity_type,
+                        "record_ids": chunk,
+                        "role_ids": resolved_role_ids,
+                        "actions": list(accepted_actions),
+                    },
+                )
+                for row in result.all():
+                    rows_by_id.setdefault(row[0], []).append((row[1], row[2], 0))
+            else:
+                # The ancestor walk of _resolve_record_permission_from_db, one
+                # statement for the whole chunk: the anchor unrolls the id set,
+                # the recursive branch walks object -> object_type -> schema ->
+                # source exactly as the per-record CTE does.
+                result = await session.execute(
+                    text("""
+                        WITH RECURSIVE ancestor_chain AS (
+                            SELECT
+                                CAST(rid.record_id AS UUID) AS record_id,
+                                CAST(rid.record_id AS UUID) AS id,
+                                CAST(:entity_type AS VARCHAR) AS entity_type,
+                                0 AS depth
+                            FROM unnest(CAST(:record_ids AS UUID[])) AS rid(record_id)
+
+                            UNION ALL
+
+                            SELECT
+                                ac.record_id,
+                                CASE
+                                    WHEN ac.entity_type = 'object'       THEN o.object_type_id
+                                    WHEN ac.entity_type = 'object_type'  THEN ot.schema_id
+                                    WHEN ac.entity_type = 'schema'       THEN s.source_id
+                                END,
+                                CASE
+                                    WHEN ac.entity_type = 'object'       THEN 'object_type'
+                                    WHEN ac.entity_type = 'object_type'  THEN 'schema'
+                                    WHEN ac.entity_type = 'schema'       THEN 'source'
+                                END,
+                                ac.depth + 1
+                            FROM ancestor_chain ac
+                            LEFT JOIN objects o      ON o.id = ac.id AND ac.entity_type = 'object'
+                            LEFT JOIN object_types ot ON ot.id = ac.id AND ac.entity_type = 'object_type'
+                            LEFT JOIN schemas s      ON s.id = ac.id AND ac.entity_type = 'schema'
+                            WHERE ac.depth < 100
+                              AND ac.entity_type IN ('object', 'object_type', 'schema')
+                        )
+                        SELECT ac.record_id, rp.is_deny, rp.action, ac.depth
+                        FROM ancestor_chain ac
+                        LEFT JOIN record_permissions rp
+                            ON rp.record_entity_type = ac.entity_type
+                            AND rp.record_id = ac.id
+                            AND rp.role_id = ANY(CAST(:role_ids AS UUID[]))
+                            AND (rp.action = ANY(CAST(:actions AS VARCHAR[])) OR rp.action = '*')
+                        ORDER BY ac.record_id, ac.depth ASC
+                    """),
+                    {
+                        "record_ids": chunk,
+                        "entity_type": entity_type,
+                        "role_ids": resolved_role_ids,
+                        "actions": list(accepted_actions),
+                    },
+                )
+                for row in result.all():
+                    rows_by_id.setdefault(row[0], []).append((row[1], row[2], row[3]))
+
+            for record_id in chunk:
+                decisions[record_id] = _reduce_depth_decisions(
+                    rows_by_id.get(record_id, []), accepted_actions
+                )
+
+    if db is not None:
+        await _resolve_misses(db)
+    else:
+        async with async_session_maker() as session:
+            await _resolve_misses(session)
+
+    # One pipeline, same key/tag/TTL builders as the per-record resolver, so
+    # internal routes and the invalidation see exactly what they expect.
+    await cache_service.set_cached_many_with_tags(
+        [
+            (
+                _build_record_permission_cache_key(
+                    user_id, entity_type, record_id, action
+                ),
+                {"result": decisions[record_id]},
+                [_build_record_permission_tag(entity_type, record_id)],
+            )
+            for record_id in misses
+        ],
+        ttl=CACHE_TTL_RECORD_PERMISSION,
+        entity_type="record_permission",
+        is_list=False,
+    )
 
     return decisions
 

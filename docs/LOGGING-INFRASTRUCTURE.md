@@ -380,9 +380,9 @@ after the pinned Loki install. Loki stays without a published port.
   small persistent volume if that gap matters.
 - **Image air-gap (A2-like):** with `configReloader.enabled=false` and
   `crds.create=false`, the only image the release needs is `grafana/alloy`
-  (tag override `v1.21.3`). The Loki release keeps the pinned chart 18.13.8 —
+  (tag override `v1.23.0`). The Loki release keeps the pinned chart 18.13.8 —
   whose appVersion is 3.7.8 — and raises the image through the checked-in
-  `loki.image.tag: "3.7.9"` override in `scripts/k8s/loki-values.yaml`, so the
+  `loki.image.tag: "3.7.11"` override in `scripts/k8s/loki-values.yaml`, so the
   patched Loki image is the only one the import list carries.
 - **Hermetic check (in-phase):** `bash tests/bootstrap/helm_bin.sh template indramesh
   deploy/helm/indramesh` renders the chart — including the backend→Loki egress

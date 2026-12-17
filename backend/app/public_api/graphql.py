@@ -91,8 +91,8 @@ async def enforce_public_graphql_rate_limit(request: Request) -> None:
         return
     key = get_rate_limit_key(request)
     request.state.view_rate_limit = (_PUBLIC_GQL_RATE_ITEM, [key])
-    if not hit_with_fail_open(
-        limiter, _PUBLIC_GQL_RATE_ITEM, key, gate="public GraphQL per-token gate"
+    if not await hit_with_fail_open(
+        _PUBLIC_GQL_RATE_ITEM, key, gate="public GraphQL per-token gate"
     ):
         raise RateLimitExceeded(
             Limit(

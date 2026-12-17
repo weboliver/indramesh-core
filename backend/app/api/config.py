@@ -13,7 +13,7 @@ Two LLM routes, both gated by the existing ``config:read`` permission (D-05):
 
 from fastapi import APIRouter, Depends
 
-from app.llm import get_llm_client
+from app.llm import get_llm_client_async
 from app.llm.probe import run_llm_connection_test
 from app.schemas.auth import UserResponse
 from app.services.auth_service import require_permission
@@ -36,7 +36,9 @@ async def get_llm_config(
     current_user: UserResponse = Depends(require_permission("config", "read")),
 ):
     """Provider-aware, key-free LLM status (D-08)."""
-    client = get_llm_client()
+    # 341.2 (WR-01): the facade build may wait on a bounded DNS lookup; the
+    # async entry point runs it off the event loop.
+    client = await get_llm_client_async()
     return {
         "provider": client.provider,
         "model": client.model,

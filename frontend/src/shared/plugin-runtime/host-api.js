@@ -38,9 +38,18 @@ export { useTargets, useTarget } from '../../shared/hooks/use-targets'
 export { useObjects, useObject } from '../../shared/hooks/use-objects'
 export { useObjectTypeAttributes, useTasks, useTask, useServiceAccounts } from '../../shared/hooks/use-other-resources'
 export { useTaskTypes } from '../../shared/hooks/use-task-types'
+// Core 1.0.3: the host's own service-account dialog, so a connector editor can
+// create an account for the open Source/Target in place. Plugins that must load
+// on 1.0.2 read it through a namespace import and treat it as optional.
+export { default as ServiceAccountModal } from '../../features/settings/ServiceAccountModal'
 // Phase 305 (LOGX-02/LOGX-03, FEEXT-03 identity re-export): the explorer rows and
 // axis use the host's row-time formatters so log lines share
 // `settings.default_timezone` with the Core task log. A missing named export here
 // would fail the whole plugin module at runtime (the import map serves this file
 // as an ES module), so these stay identity re-exports — never a plugin-local copy.
 export { useFormatDate, useFormatTime, useFormatDateTime } from '../../shared/hooks/use-format-date'
+// MAINT-06: identity re-export per FEEXT-03, so the log-explorer resolves the
+// interface language exactly as the Core does instead of asking Intl for the
+// browser default. `useUiLanguage` stays core-only: it is null outside its
+// provider and would throw in a plugin.
+export { resolveDateLocale } from '../../shared/hooks/use-date-locale'

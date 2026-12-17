@@ -1,14 +1,15 @@
 import math
 import uuid
 from fastapi import APIRouter, Depends, Query, status
-from sqlalchemy import select, func, or_, and_
+from sqlalchemy import select, func, or_, and_, exists
 from sqlalchemy.orm import aliased
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db import async_session_maker
+from app.db import get_db
 from app.models.attribute_type import AttributeType
 from app.models.audit_log import AuditLog
 from app.models.object import Object
+from app.models.object_ref import ObjectRef
 from app.models.object_value import ObjectValue
 from app.models.object_type_attribute import ObjectTypeAttribute
 from app.models.user import User, UserProfile
@@ -27,11 +28,6 @@ router = APIRouter(prefix="/audit-logs", tags=["audit-logs"])
 # Constants
 DEFAULT_PAGE_SIZE = 50
 MAX_PAGE_SIZE = 200
-
-
-async def get_db() -> AsyncSession:
-    async with async_session_maker() as session:
-        yield session
 
 
 @router.get("", response_model=AuditLogPaginatedResponse)
@@ -120,20 +116,26 @@ async def list_audit_logs(
 
     if start_date:
         try:
-            from datetime import datetime
+            from datetime import datetime, timezone
             dt_from = datetime.fromisoformat(start_date)
             if dt_from.tzinfo is not None:
-                dt_from = dt_from.replace(tzinfo=None)
+                # IN-04: an offset-bearing bound names an instant, not a wall
+                # clock. Convert it, so a `+02:00` bound means the same instant
+                # as the `Z` bound the UI sends. Only the naive case keeps the
+                # historical naive-UTC reading.
+                dt_from = dt_from.astimezone(timezone.utc).replace(tzinfo=None)
             conditions.append(AuditLog.created_at >= dt_from)
         except (ValueError, TypeError):
             pass  # Invalid date format — ignore filter
 
     if end_date:
         try:
-            from datetime import datetime
+            from datetime import datetime, timezone
             dt_to = datetime.fromisoformat(end_date)
             if dt_to.tzinfo is not None:
-                dt_to = dt_to.replace(tzinfo=None)
+                # IN-04: see `start_date` — an offset is converted, never
+                # discarded; the naive reading is unchanged.
+                dt_to = dt_to.astimezone(timezone.utc).replace(tzinfo=None)
             conditions.append(AuditLog.created_at <= dt_to)
         except (ValueError, TypeError):
             pass  # Invalid date format — ignore filter
@@ -180,15 +182,35 @@ async def list_audit_logs(
             is_superuser=False,
             role_ids=role_ids,
         )
-        # Fail closed on a reference row whose stored attribute id does not
-        # resolve: a nameless reference, or a legacy row the backfill could
-        # not prove, names an attribute nobody can show is visible, so it is
-        # hidden from a non-superuser. Scoped to `object_refs` on purpose —
-        # the schema/object-type/attribute-type CRUD rows have no owning
-        # attribute and must stay visible (D-12).
+        # Fail closed on a reference row whose owning attribute cannot be
+        # proven. Four populations are at stake (IN-05, D-09):
+        #   (a) the reference row is gone — hidden;
+        #   (b) its `from_attribute_name` no longer resolves to an attribute —
+        #       hidden;
+        #   (c) a nameless SDK reference (no `from_attribute_name`) has no
+        #       owning attribute whose right would have to be proven — visible
+        #       again, exactly as before 1.0.2, through the "no owning
+        #       attribute" arm below;
+        #   (d) its stored attribute id names no live `object_type_attributes`
+        #       row — hidden, because the resolved side of the outer join is
+        #       NULL. That is why the test below is `ObjectTypeAttribute.id`,
+        #       never the stored `AuditLog.object_type_attribute_id`: a
+        #       stored-column test would call a dangling id resolvable,
+        #       coalesce `owner_attr_type` to NULL and expose the row through
+        #       the "no owning attribute" arm.
+        # Scoped to `object_refs` on purpose — the schema/object-type/
+        # attribute-type CRUD rows have no owning attribute and must stay
+        # visible (D-12).
+        nameless_reference = exists(
+            select(ObjectRef.id).where(
+                ObjectRef.id == AuditLog.entity_id,
+                ObjectRef.from_attribute_name.is_(None),
+            )
+        )
         ref_row_is_resolvable = or_(
             AuditLog.entity_type != "object_refs",
             ObjectTypeAttribute.id.is_not(None),
+            nameless_reference,
         )
         if attr_clause is not None:
             visible_attr_types = select(AttributeType.id).where(attr_clause)

@@ -34,6 +34,14 @@ const FULL_DESCRIPTOR = {
 
 const ALL_FAMILIES = Object.keys(SLOT_CONFLICT_KEYS)
 
+describe('contribution family list (D-02 compatibility)', () => {
+  it('keeps exactly the fifteen families and both seam families', () => {
+    assert.equal(ALL_FAMILIES.length, 15)
+    assert.ok(ALL_FAMILIES.includes('objectDetailSections'))
+    assert.ok(ALL_FAMILIES.includes('itemBadges'))
+  })
+})
+
 describe('validateDescriptor (manifest extension_points is a binding contract, D-06)', () => {
   it('rejects a descriptor family absent from frontend.extension_points and names the offending family', () => {
     const result = validateDescriptor({ pages: [], actionButtons: [] }, ['pages'])
@@ -89,6 +97,27 @@ describe('validateDescriptor (manifest extension_points is a binding contract, D
     assert.equal(result.state, 'ready')
     assert.deepEqual(result.contributions, {})
     assert.deepEqual(result.faults, [])
+  })
+
+  it('keeps a descriptor carrying both new optional fields ready and registers its entries', () => {
+    const result = validateDescriptor(
+      {
+        objectDetailSections: [
+          { id: 'alpha-detail', label: 'Alpha', presentation: 'on-demand', component: () => null },
+        ],
+        itemBadges: [
+          { id: 'alpha-badge', kinds: ['attribute'], revealWith: 'alpha-detail', resolve: () => null },
+        ],
+      },
+      ['objectDetailSections', 'itemBadges']
+    )
+
+    assert.equal(result.state, 'ready')
+    assert.deepEqual(result.faults, [])
+    assert.deepEqual(result.rejected, [])
+    assert.equal(result.contributions.objectDetailSections.length, 1)
+    assert.equal(result.contributions.objectDetailSections[0].presentation, 'on-demand')
+    assert.equal(result.contributions.itemBadges.length, 1)
   })
 })
 
@@ -264,6 +293,45 @@ describe('createContributionRegistry (D-07 first registration wins per conflict 
     assert.deepEqual(registry.getConflicts(), [])
   })
 
+  it('registers on-demand section and revealWith badge entries with the host-stamped owner and unchanged conflict key', () => {
+    const registry = createContributionRegistry()
+    registry.register('alpha', {
+      objectDetailSections: [
+        { id: 'shared-section', label: 'Alpha', presentation: 'on-demand', component: () => null },
+      ],
+      itemBadges: [
+        {
+          id: 'shared-badge',
+          kinds: ['attribute'],
+          revealWith: 'shared-section',
+          resolve: () => null,
+        },
+      ],
+    })
+
+    const contributions = registry.getContributions()
+    assert.equal(contributions.objectDetailSections[0].pluginName, 'alpha')
+    assert.equal(contributions.objectDetailSections[0].presentation, 'on-demand')
+    assert.equal(contributions.itemBadges[0].pluginName, 'alpha')
+    assert.equal(contributions.itemBadges[0].revealWith, 'shared-section')
+    assert.deepEqual(registry.getConflicts(), [])
+
+    // The objectDetailSections conflict key is still the bare id.
+    registry.register('beta', {
+      objectDetailSections: [
+        { id: 'shared-section', label: 'Beta', presentation: 'on-demand', component: () => null },
+      ],
+    })
+
+    const conflicts = registry.getConflicts()
+    assert.equal(conflicts.length, 1)
+    assert.equal(conflicts[0].kind, 'slot_conflict')
+    assert.equal(conflicts[0].slot, 'objectDetailSections:shared-section')
+    assert.equal(conflicts[0].pluginName, 'beta')
+    assert.equal(registry.getContributions().objectDetailSections.length, 1)
+    assert.equal(registry.getContributions().objectDetailSections[0].pluginName, 'alpha')
+  })
+
   it('re-registering a plugin replaces its previous contributions idempotently', () => {
     const registry = createContributionRegistry()
     registry.register('alpha', FULL_DESCRIPTOR)
@@ -298,6 +366,74 @@ describe('createContributionRegistry (D-07 first registration wins per conflict 
 
     assert.equal(registry.getContributions().navItems.length, 1)
     assert.equal(registry.getContributions().navItems[0].pluginName, 'alpha')
+  })
+
+  it('rejects a badge bound to a section the plugin lost to another owner', () => {
+    const registry = createContributionRegistry()
+    registry.register('alpha', {
+      objectDetailSections: [{ id: 'sync', presentation: 'on-demand', component: 'AlphaSync' }],
+      itemBadges: [{ id: 'alpha-badge', kinds: ['object'], revealWith: 'sync', resolve: 'AlphaResolve' }],
+    })
+    registry.register('beta', {
+      objectDetailSections: [{ id: 'sync', presentation: 'on-demand', component: 'BetaSync' }],
+      itemBadges: [
+        { id: 'beta-bound', kinds: ['object'], revealWith: 'sync', resolve: 'BetaBound' },
+        { id: 'beta-free', kinds: ['object'], resolve: 'BetaFree' },
+      ],
+    })
+
+    const contributions = registry.getContributions()
+    assert.deepEqual(
+      contributions.objectDetailSections.map((entry) => entry.pluginName),
+      ['alpha']
+    )
+    assert.deepEqual(
+      contributions.itemBadges.map((entry) => entry.id),
+      ['alpha-badge', 'beta-free']
+    )
+    const conflicts = registry.getConflicts()
+    assert.deepEqual(
+      conflicts.map((entry) => [entry.kind, entry.slot, entry.pluginName]),
+      [
+        ['slot_conflict', 'objectDetailSections:sync', 'beta'],
+        ['entry_invalid', 'itemBadges:beta-bound', 'beta'],
+      ]
+    )
+    assert.match(conflicts[1].reason, /^entry_invalid:itemBadges:/)
+  })
+
+  it('restores the bound badge once the section owner unregisters', () => {
+    const registry = createContributionRegistry()
+    registry.register('alpha', {
+      objectDetailSections: [{ id: 'sync', presentation: 'on-demand', component: 'AlphaSync' }],
+    })
+    registry.register('beta', {
+      objectDetailSections: [{ id: 'sync', presentation: 'on-demand', component: 'BetaSync' }],
+      itemBadges: [{ id: 'beta-bound', kinds: ['object'], revealWith: 'sync', resolve: 'BetaBound' }],
+    })
+    registry.unregister('alpha')
+
+    const contributions = registry.getContributions()
+    assert.equal(contributions.objectDetailSections[0].pluginName, 'beta')
+    assert.deepEqual(contributions.itemBadges.map((entry) => entry.id), ['beta-bound'])
+    assert.deepEqual(registry.getConflicts(), [])
+  })
+
+  it('keeps a bound badge when the plugin repeats its own section id', () => {
+    const registry = createContributionRegistry()
+    registry.register('alpha', {
+      objectDetailSections: [
+        { id: 'sync', presentation: 'on-demand', component: 'AlphaSync' },
+        { id: 'sync', presentation: 'on-demand', component: 'AlphaSyncAgain' },
+      ],
+      itemBadges: [{ id: 'alpha-badge', kinds: ['object'], revealWith: 'sync', resolve: 'AlphaResolve' }],
+    })
+
+    assert.deepEqual(registry.getContributions().itemBadges.map((entry) => entry.id), ['alpha-badge'])
+    assert.deepEqual(
+      registry.getConflicts().map((entry) => entry.kind),
+      ['slot_conflict']
+    )
   })
 })
 

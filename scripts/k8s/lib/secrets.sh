@@ -134,9 +134,25 @@ require_mandatory_env_secrets() {  # require_mandatory_env_secrets <env_file> �
     return 1
   fi
   [ -f "$env_file" ] || { preflight_error "environment file missing: $env_file"; return 1; }
-  local key value failed=0
+  local key value failed=0 rc
   for key in "${ENV_SECRET_KEYS[@]}"; do
-    value="$(env_file_value "$env_file" "$key")"
+    rc=0
+    env_file_find "$env_file" "$key" || rc=$?
+    # A value that opens a quote and does not close on the same line, or that
+    # continues with a backslash, cannot be read by a line-oriented consumer
+    # (Phase 336 CR-01/WR-03): refuse by key name instead of treating it as
+    # absent. Never print the value.
+    if [ "$rc" -eq 2 ]; then
+      preflight_error "preflight: mandatory secret '$key' in $(basename "$env_file") is not a single-line assignment: $ENV_ASSIGNMENT_REASON — fix the line so the value closes on the same line and rerun"
+      failed=1
+      continue
+    fi
+    if [ "$rc" -ne 0 ]; then
+      preflight_error "preflight: mandatory secret '$key' is missing or empty in $(basename "$env_file") — set it in the env file and rerun (D-02)"
+      failed=1
+      continue
+    fi
+    value="$ENV_ASSIGNMENT_VALUE"
     if [ -z "$value" ]; then
       preflight_error "preflight: mandatory secret '$key' is missing or empty in $(basename "$env_file") — set it in the env file and rerun (D-02)"
       failed=1
@@ -146,7 +162,38 @@ require_mandatory_env_secrets() {  # require_mandatory_env_secrets <env_file> �
       preflight_error "preflight: mandatory secret '$key' still holds the $SECRET_PLACEHOLDER placeholder in $(basename "$env_file") — set it in the env file and rerun (D-03)"
       failed=1
     fi
+    # Phase 336 D-09/D-24 (BAK-05): a backup set's env copy carries
+    # BACKUP_ENV_REDACTED_MARKER in place of FERNET_KEY / FERNET_KEY_OLD. That
+    # value means "the key exists and is in the operator's custody", so it is
+    # never a Secret value: this gate runs before Secret reconciliation, and
+    # refusing here keeps a redacted copy from creating or comparing any
+    # Secret. The message names the key and the rule only — never the value —
+    # and the loop continues, so every offending key is reported in
+    # ENV_SECRET_KEYS order in a single run.
+    if [ "$value" = "$BACKUP_ENV_REDACTED_MARKER" ]; then
+      preflight_error "preflight: mandatory secret '$key' holds the backup-set custody marker in $(basename "$env_file") — restore the real value from key custody and rerun; a redacted backup-set copy is never reconciled into a Secret (D-09)"
+      failed=1
+    fi
   done
+  # Phase 336 D-24 (WR-03): FERNET_KEY_OLD is optional, so it is not in
+  # ENV_SECRET_KEYS — but the custody marker there is exactly as fatal: both
+  # install paths pass the key to the backend/worker, which refuse an invalid
+  # Fernet key at startup, and a redacted copy must never be reconciled into a
+  # Secret. The same parser as the shared fill reads every spelling the
+  # redactor accepts (`export FERNET_KEY_OLD=…`, `FERNET_KEY_OLD = …`), so a
+  # marker cannot pass by spelling. Refuse it by name, never printing the value.
+  rc=0
+  env_file_find "$env_file" FERNET_KEY_OLD || rc=$?
+  if [ "$rc" -eq 2 ]; then
+    preflight_error "preflight: optional secret 'FERNET_KEY_OLD' in $(basename "$env_file") is not a single-line assignment: $ENV_ASSIGNMENT_REASON — fix the line so the value closes on the same line and rerun"
+    failed=1
+  elif [ "$rc" -eq 0 ]; then
+    value="$ENV_ASSIGNMENT_VALUE"
+    if [ "$value" = "$BACKUP_ENV_REDACTED_MARKER" ]; then
+      preflight_error "preflight: optional secret 'FERNET_KEY_OLD' holds the backup-set custody marker in $(basename "$env_file") — restore the real value from key custody or remove the line and rerun; a redacted backup-set copy is never reconciled into a Secret (D-24)"
+      failed=1
+    fi
+  fi
   [ "$failed" -eq 0 ]
 }
 

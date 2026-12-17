@@ -93,13 +93,15 @@ opt_max_wal_size_mb() {
 # opt_max_connections <worker_count> <backend_workers> — the connection budget:
 # 30 per application process (backend and worker pools), the leader's job-store
 # engine, one lock connection per worker, 3 reserved slots and 10 for tooling,
-# with a quarter of headroom, within [100, 500].
+# with a quarter of headroom, within [120, 500]. The lower bound is the floor the
+# own Postgres image applies on every start (indramesh-pg-settings.sh); a lower
+# proposal would be raised there on the next restart and fail the read-back.
 opt_max_connections() {
   local workers="${1:?worker_count required}" backend="${2:?backend_workers required}"
   local required value
   required=$(( 30 * backend + 30 * workers + 15 + workers + 13 ))
   value=$(( (required * 5 + 3) / 4 ))
-  if (( value < 100 )); then value=100; fi
+  if (( value < 120 )); then value=120; fi
   if (( value > 500 )); then value=500; fi
   printf '%s\n' "$value"
 }

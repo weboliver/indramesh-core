@@ -16,7 +16,11 @@ from typing import Any, Optional
 
 from pydantic import BaseModel
 
-from app.llm.client import EGRESS_HINT, classify_exception, get_llm_client
+from app.llm.client import (
+    EGRESS_HINT,
+    classify_exception,
+    get_llm_client_async,
+)
 from app.llm.errors import LLMError
 
 # The probe's response model: a single trivial field. The structured call only
@@ -66,7 +70,9 @@ async def run_llm_connection_test(*, transport: Any = None) -> dict:
     ``max_retries=0`` is deliberate: a connection test must issue exactly one
     provider request, never a re-ask loop (D-06, review correction 2).
     """
-    client = get_llm_client(transport=transport)
+    # 341.2 (WR-01): a transport-bound build still runs the LLM_BASE_URL guard;
+    # the async entry point keeps its bounded lookup off the event loop.
+    client = await get_llm_client_async(transport=transport)
 
     if not client.is_configured():
         # No key or an invalid env means no active call is meaningful.

@@ -7,7 +7,7 @@ import EmptyState from '../../shared/components/EmptyState'
 // Wraps the machine-readable key only at `.` boundaries (never mid-word) by
 // inserting zero-width spaces after every dot, matching the UI-SPEC's "wrap
 // only at `.` boundaries; never truncate the only copy of a key" rule.
-function wrapKeyForDisplay(key) {
+export function wrapKeyForDisplay(key) {
   return key.split('.').join('.\u200b')
 }
 

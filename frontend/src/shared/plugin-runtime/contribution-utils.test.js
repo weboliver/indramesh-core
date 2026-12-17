@@ -9,16 +9,21 @@ import {
   frameContribution,
   frameSchemaWizardEntry,
   isPermitted,
+  isRevealAllowed,
   mergeTranslationDraft,
   normalizeBadgeMap,
   normalizeDraftProposals,
   normalizeNavBadge,
   parsePermission,
   pluginNamespace,
+  SCHEMA_SETTINGS_PRESENTATIONS,
+  selectRevealableBadges,
   selectVisibleEntries,
   sortByPluginName,
   sortContributions,
   splitItemBadges,
+  splitSchemaSettingsSections,
+  splitSectionsByPresentation,
   translationPairKey,
   validateContributionEntry,
   validateTranslations,
@@ -30,6 +35,10 @@ describe('contribution constants', () => {
   it('exposes the item badge kinds and connector roles the descriptor contracts allow', () => {
     assert.deepEqual(ITEM_BADGE_KINDS, ['object', 'comment', 'file', 'attribute'])
     assert.deepEqual(CONNECTOR_ROLES, ['source', 'target'])
+  })
+
+  it('exposes inline and tab as the schema-settings presentations', () => {
+    assert.deepEqual(SCHEMA_SETTINGS_PRESENTATIONS, ['inline', 'tab'])
   })
 })
 
@@ -265,6 +274,86 @@ describe('validateContributionEntry', () => {
     }
   })
 
+  it('validates the optional presentation field on the two families that declare it', () => {
+    const base = { id: 's', label: 'Section', component: fn }
+    assert.equal(validateContributionEntry('objectDetailSections', base), null)
+    assert.equal(
+      validateContributionEntry('objectDetailSections', { ...base, presentation: 'inline' }),
+      null
+    )
+    assert.equal(
+      validateContributionEntry('objectDetailSections', { ...base, presentation: 'on-demand' }),
+      null
+    )
+    assert.equal(
+      validateContributionEntry('objectDetailSections', { ...base, presentation: 'row' }),
+      'presentation must be inline or on-demand'
+    )
+    assert.equal(
+      validateContributionEntry('objectDetailSections', { ...base, presentation: 7 }),
+      'presentation must be inline or on-demand'
+    )
+    // The object-detail vocabulary does not leak into the tab field.
+    assert.equal(
+      validateContributionEntry('objectDetailSections', { ...base, presentation: 'tab' }),
+      'presentation must be inline or on-demand'
+    )
+
+    // Schema settings: absent stays a section, both declared values pass, and
+    // anything else drops that entry alone.
+    assert.equal(validateContributionEntry('schemaSettingsSections', base), null)
+    assert.equal(
+      validateContributionEntry('schemaSettingsSections', { ...base, presentation: 'inline' }),
+      null
+    )
+    assert.equal(
+      validateContributionEntry('schemaSettingsSections', { ...base, presentation: 'tab' }),
+      null
+    )
+    assert.equal(
+      validateContributionEntry('schemaSettingsSections', { ...base, presentation: 'on-demand' }),
+      'presentation must be inline or tab'
+    )
+    assert.equal(
+      validateContributionEntry('schemaSettingsSections', { ...base, presentation: 7 }),
+      'presentation must be inline or tab'
+    )
+
+    // The extension is scoped: the object-type settings family accepts and
+    // ignores the field exactly like the isPresent scoping proof above.
+    assert.equal(
+      validateContributionEntry('objectTypeSettingsSections', {
+        ...base,
+        presentation: 'on-demand',
+      }),
+      null
+    )
+    assert.equal(
+      validateContributionEntry('objectTypeSettingsSections', {
+        ...base,
+        presentation: 'tab',
+      }),
+      null
+    )
+  })
+
+  it('tolerates an unknown entry field additively (a 1.0.2-host-shaped validator)', () => {
+    const base = { id: 's', label: 'Section', component: fn }
+    assert.equal(
+      validateContributionEntry('objectDetailSections', { ...base, futureField: true }),
+      null
+    )
+    assert.equal(
+      validateContributionEntry('itemBadges', {
+        id: 'b',
+        kinds: ['object'],
+        resolve: fn,
+        futureField: true,
+      }),
+      null
+    )
+  })
+
   it('requires id, a resolve function and a kinds subset for itemBadges', () => {
     assert.equal(
       validateContributionEntry('itemBadges', { id: 'b', kinds: ['object', 'comment'], resolve: fn }),
@@ -276,6 +365,23 @@ describe('validateContributionEntry', () => {
       validateContributionEntry('itemBadges', { id: 'b', kinds: ['object', 'row'], resolve: fn })
     )
     assert.ok(validateContributionEntry('itemBadges', { id: 'b', kinds: ['object'], resolve: 'nope' }))
+  })
+
+  it('validates the optional revealWith binding as a non-empty string', () => {
+    const base = { id: 'b', kinds: ['attribute'], resolve: fn }
+    assert.equal(validateContributionEntry('itemBadges', base), null)
+    assert.equal(
+      validateContributionEntry('itemBadges', { ...base, revealWith: 'sync' }),
+      null
+    )
+    assert.equal(
+      validateContributionEntry('itemBadges', { ...base, revealWith: '' }),
+      'revealWith is not a non-empty string'
+    )
+    assert.equal(
+      validateContributionEntry('itemBadges', { ...base, revealWith: 7 }),
+      'revealWith is not a non-empty string'
+    )
   })
 
   it('accepts the v19 navItems shape and validates only the new optional fields', () => {
@@ -349,6 +455,158 @@ describe('validateContributionEntry', () => {
     // The extension is scoped: another family never validates isPresent.
     assert.equal(validateContributionEntry('objectDetailSections', { ...section, isPresent: true }), null)
     assert.equal(validateContributionEntry('taskDetailActions', { id: 'x', label: 'X', permission: 'a:b', component: fn, isPresent: true }), null)
+  })
+})
+
+describe('splitSectionsByPresentation (D-01/D-05 pure presentation split)', () => {
+  const section = (id, extra = {}) => ({ id, pluginName: 'example', ...extra })
+
+  it('keeps an entry without a presentation in inline and moves only on-demand entries out', () => {
+    const { inline, onDemand } = splitSectionsByPresentation([
+      section('plain'),
+      section('gated', { presentation: 'on-demand' }),
+      section('explicit-inline', { presentation: 'inline' }),
+    ])
+
+    assert.deepEqual(inline.map((entry) => entry.id), ['plain', 'explicit-inline'])
+    assert.deepEqual(onDemand.map((entry) => entry.id), ['gated'])
+  })
+
+  it('preserves the input order inside both arrays', () => {
+    const { inline, onDemand } = splitSectionsByPresentation([
+      section('a', { presentation: 'on-demand' }),
+      section('b'),
+      section('c', { presentation: 'on-demand' }),
+      section('d'),
+    ])
+
+    assert.deepEqual(inline.map((entry) => entry.id), ['b', 'd'])
+    assert.deepEqual(onDemand.map((entry) => entry.id), ['a', 'c'])
+  })
+
+  it('returns two empty arrays for an empty input', () => {
+    assert.deepEqual(splitSectionsByPresentation([]), { inline: [], onDemand: [] })
+  })
+
+  it('returns two empty arrays for a non-array input', () => {
+    assert.deepEqual(splitSectionsByPresentation(undefined), { inline: [], onDemand: [] })
+    assert.deepEqual(splitSectionsByPresentation(null), { inline: [], onDemand: [] })
+    assert.deepEqual(splitSectionsByPresentation({ id: 'not-an-array' }), {
+      inline: [],
+      onDemand: [],
+    })
+  })
+})
+
+describe('splitSchemaSettingsSections (tab presentation split)', () => {
+  const section = (id, extra = {}) => ({ id, pluginName: 'ai-translation', ...extra })
+
+  it('keeps an entry without a presentation inline and moves only tab entries out', () => {
+    const { inline, tabs } = splitSchemaSettingsSections([
+      section('plain'),
+      section('tabbed', { presentation: 'tab' }),
+      section('explicit-inline', { presentation: 'inline' }),
+    ])
+
+    assert.deepEqual(inline.map((entry) => entry.id), ['plain', 'explicit-inline'])
+    assert.deepEqual(tabs.map((entry) => entry.id), ['tabbed'])
+  })
+
+  it('preserves the input order inside both arrays', () => {
+    const { inline, tabs } = splitSchemaSettingsSections([
+      section('a', { presentation: 'tab' }),
+      section('b'),
+      section('c', { presentation: 'tab' }),
+      section('d'),
+    ])
+
+    assert.deepEqual(inline.map((entry) => entry.id), ['b', 'd'])
+    assert.deepEqual(tabs.map((entry) => entry.id), ['a', 'c'])
+  })
+
+  it('returns two empty arrays for an empty or non-array input', () => {
+    assert.deepEqual(splitSchemaSettingsSections([]), { inline: [], tabs: [] })
+    assert.deepEqual(splitSchemaSettingsSections(undefined), { inline: [], tabs: [] })
+    assert.deepEqual(splitSchemaSettingsSections(null), { inline: [], tabs: [] })
+    assert.deepEqual(splitSchemaSettingsSections({ id: 'not-an-array' }), {
+      inline: [],
+      tabs: [],
+    })
+  })
+})
+
+describe('isRevealAllowed (D-10/D-11 three-state reveal gate)', () => {
+  const gated = { pluginName: 'jira', id: 'jira-attribute-badges', revealWith: 'jira-object-sync' }
+
+  it('always allows an ungated entry, even with no open section', () => {
+    const plain = { pluginName: 'jira', id: 'plain' }
+    assert.equal(isRevealAllowed(plain, null), true)
+    assert.equal(isRevealAllowed(plain, 'jira:other'), true)
+    assert.equal(isRevealAllowed(undefined, null), true)
+    assert.equal(isRevealAllowed(null, 'anything'), true)
+  })
+
+  it('treats an omitted key as no gate at this call site and a null key as wired-and-closed', () => {
+    assert.equal(isRevealAllowed(gated, undefined), true)
+    assert.equal(isRevealAllowed(gated, null), false)
+  })
+
+  it('reveals only for the exact host-stamped pluginName:revealWith key', () => {
+    assert.equal(isRevealAllowed(gated, 'jira:jira-object-sync'), true)
+    assert.equal(isRevealAllowed(gated, 'other:jira-object-sync'), false)
+    assert.equal(isRevealAllowed(gated, 'jira:another-section'), false)
+  })
+
+  it('distinguishes the three states for the same gated entry', () => {
+    assert.equal(isRevealAllowed(gated, undefined), true)
+    assert.equal(isRevealAllowed(gated, null), false)
+    assert.equal(isRevealAllowed(gated, 'jira:jira-object-sync'), true)
+  })
+})
+
+describe('selectRevealableBadges (D-05/D-12 binding over surviving entries)', () => {
+  // The section array a descriptor-level check receives is already filtered, so
+  // an absent id stands for missing, inline and rejected sections alike.
+  const sections = [
+    { pluginName: 'jira', id: 'sync', presentation: 'on-demand' },
+    { pluginName: 'jira', id: 'inline-section' },
+  ]
+
+  it('keeps an ungated badge and one bound to a surviving on-demand section', () => {
+    const { kept, rejected } = selectRevealableBadges(sections, [
+      { id: 'plain', pluginName: 'jira' },
+      { id: 'bound', pluginName: 'jira', revealWith: 'sync' },
+    ])
+
+    assert.deepEqual(kept.map((entry) => entry.id), ['plain', 'bound'])
+    assert.deepEqual(rejected, [])
+  })
+
+  it('rejects a binding to a missing, inline or already-rejected section id', () => {
+    const { kept, rejected } = selectRevealableBadges(sections, [
+      { id: 'missing', pluginName: 'jira', revealWith: 'gone' },
+      { id: 'inline', pluginName: 'jira', revealWith: 'inline-section' },
+      { id: 'rejected', pluginName: 'jira', revealWith: 'dropped-section' },
+    ])
+
+    assert.deepEqual(kept, [])
+    assert.deepEqual(rejected.map((entry) => entry.id), ['missing', 'inline', 'rejected'])
+  })
+
+  it('preserves the input order in both arrays for mixed input', () => {
+    const { kept, rejected } = selectRevealableBadges(sections, [
+      { id: 'b1', pluginName: 'jira', revealWith: 'sync' },
+      { id: 'r1', pluginName: 'jira', revealWith: 'gone' },
+      { id: 'b2', pluginName: 'jira' },
+      { id: 'r2', pluginName: 'jira', revealWith: 'inline-section' },
+    ])
+
+    assert.deepEqual(kept.map((entry) => entry.id), ['b1', 'b2'])
+    assert.deepEqual(rejected.map((entry) => entry.id), ['r1', 'r2'])
+  })
+
+  it('tolerates undefined inputs', () => {
+    assert.deepEqual(selectRevealableBadges(undefined, undefined), { kept: [], rejected: [] })
   })
 })
 

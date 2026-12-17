@@ -102,6 +102,28 @@ async def _require_import_create(current_user: UserResponse) -> None:
     )
 
 
+async def _require_export_create(current_user: UserResponse) -> None:
+    """Require ``exports:create`` on a task route that starts an export.
+
+    ``POST /tasks/`` and ``POST /tasks/{id}/retry`` are gated by
+    ``tasks:create``, which Editor holds. An EXPORT task created or retried
+    through them starts the same worker job as ``POST /exports/``, so the export
+    capability is checked here too — ``tasks:create`` alone must not be a way
+    around the export permission. Superusers bypass, and the 403 detail matches
+    ``require_permission`` exactly.
+    """
+    if current_user.is_superuser:
+        return
+    permission_name = "exports:create"
+    if permission_name in await resolve_user_permissions(current_user.id):
+        return
+    mark_permission_denied(permission_name)
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail=f"Not authorized. Missing permission: {permission_name}.",
+    )
+
+
 def _admission_http_exception(exc: PluginTaskAdmissionError) -> HTTPException:
     """The ONE create/retry mapper for plugin admission failures (D-08/D-09).
 
@@ -142,6 +164,7 @@ async def create_task_route(
     try:
         # CSV export path (D-01/D-02): auto-create Export + Task + enqueue
         if task_data.tasktype == "EXPORT" and task_data.export_definition_id:
+            await _require_export_create(current_user)
             # Resolve ExportDefinition → ObjectType → schema_id via explicit JOIN
             # (avoids lazy-loading the object_type relationship)
             result = await db.execute(
@@ -519,6 +542,8 @@ async def retry_task_route(
             raise HTTPException(status_code=404, detail="Task not found")
         if existing.tasktype == TaskType.IMPORT.value:
             await _require_import_create(current_user)
+        elif existing.tasktype == TaskType.EXPORT.value:
+            await _require_export_create(current_user)
         # D-07: retry reauthorizes the CURRENT user — the original Task's prior
         # admission never authorizes this new start.
         new_task = await retry_task(

@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
-from app.db import async_session_maker
+from app.db import get_db
 from app.schemas.auth import UserResponse
 from app.schemas.crud import AuditLogConfigResponse, AuditLogConfigToggle
 from app.services.auth_service import require_permission
@@ -12,11 +12,6 @@ from app.services.audit_service import (
 )
 
 router = APIRouter(prefix="/audit-log-config", tags=["audit-log-config"])
-
-
-async def get_db() -> AsyncSession:
-    async with async_session_maker() as session:
-        yield session
 
 
 @router.get("", response_model=dict[str, bool])

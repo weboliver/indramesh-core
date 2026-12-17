@@ -59,13 +59,13 @@ otelcol.receiver.loki "bridge" {
   }
 }
 
-// Batching is disabled by default. The pinned Alloy v1.21.3 has NO top-level
+// Batching is disabled by default. The pinned Alloy image has NO top-level
 // exporter `batch {}` block: `batch` exists only beneath `sending_queue`
-// (re-verified against the v1.21.3 component source — `QueueArguments` carries
+// (verified against the v1.21.3 component source — `QueueArguments` carries
 // the only `alloy:"batch,block,optional"` tag; a top-level `batch {}` is
-// rejected by `alloy validate` as an unrecognized block name, unchanged from
-// 1.20.x). Batching is therefore enabled with the documented
-// `otelcol.processor.batch` component instead.
+// rejected by `alloy validate` as an unrecognized block name). Batching is
+// therefore enabled with the documented `otelcol.processor.batch` component
+// instead.
 otelcol.processor.batch "bridge" {
   output {
     logs = [otelcol.exporter.otlphttp.external.input]

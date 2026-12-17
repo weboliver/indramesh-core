@@ -183,6 +183,159 @@ describe('table edits and discards go back to the owner', () => {
   })
 })
 
+describe('review window baselines', () => {
+  function publishTwo(session, extra = {}) {
+    session.publishReview({
+      owner: 'ai-translation',
+      scopeRevision: 1,
+      rows: rowsOf(2),
+      drafts: [
+        { uiStringId: 'id-0', value: 'A', reference: 'r0' },
+        { uiStringId: 'id-1', value: 'B', reference: 'r1' },
+      ],
+      total: 2,
+      ...extra,
+    })
+  }
+
+  it('first sight sets the baseline so nothing is edited', () => {
+    const session = createTranslationReviewSession({ scopeRevision: 1 })
+    publishTwo(session)
+
+    const review = session.getReview()
+    assert.deepEqual(review.rows.map((row) => row.edited), [false, false])
+    assert.equal(session.getDirtyCount(), 0)
+  })
+
+  it('an edit raises the dirty count and marks that row only', () => {
+    const session = createTranslationReviewSession({ scopeRevision: 1 })
+    publishTwo(session)
+
+    session.setDraftValue('id-0', 'A changed')
+
+    const review = session.getReview()
+    assert.equal(review.rows.find((row) => row.uiStringId === 'id-0').edited, true)
+    assert.equal(review.rows.find((row) => row.uiStringId === 'id-1').edited, false)
+    assert.equal(session.getDirtyCount(), 1)
+  })
+
+  it('drops back to clean when the value is restored', () => {
+    const session = createTranslationReviewSession({ scopeRevision: 1 })
+    publishTwo(session)
+
+    session.setDraftValue('id-0', 'A changed')
+    assert.equal(session.getDirtyCount(), 1)
+    session.setDraftValue('id-0', 'A')
+    assert.equal(session.getDirtyCount(), 0)
+  })
+
+  it('a re-publish with the same edited value keeps the row edited', () => {
+    const session = createTranslationReviewSession({ scopeRevision: 1 })
+    publishTwo(session)
+
+    session.setDraftValue('id-0', 'A changed')
+    session.publishReview({
+      owner: 'ai-translation',
+      scopeRevision: 1,
+      rows: rowsOf(2),
+      drafts: [
+        { uiStringId: 'id-0', value: 'A changed', reference: 'r0' },
+        { uiStringId: 'id-1', value: 'B', reference: 'r1' },
+      ],
+      total: 2,
+    })
+
+    assert.equal(session.getReview().rows.find((row) => row.uiStringId === 'id-0').edited, true)
+    assert.equal(session.getDirtyCount(), 1)
+  })
+
+  it('beginReviewWindow re-baselines the current values', () => {
+    const session = createTranslationReviewSession({ scopeRevision: 1 })
+    publishTwo(session)
+
+    session.setDraftValue('id-0', 'A changed')
+    assert.equal(session.getDirtyCount(), 1)
+
+    session.beginReviewWindow()
+
+    assert.equal(session.getDirtyCount(), 0)
+    assert.deepEqual(session.getReview().rows.map((row) => row.edited), [false, false])
+  })
+
+  it('beginReviewWindow is safe before anything was published', () => {
+    const session = createTranslationReviewSession({ scopeRevision: 1 })
+    session.beginReviewWindow()
+    assert.equal(session.getDirtyCount(), 0)
+    assert.equal(session.getReview(), null)
+  })
+})
+
+describe('notifyClosed', () => {
+  function publishOne(session, extra = {}) {
+    session.publishReview({
+      owner: 'ai-translation',
+      scopeRevision: 1,
+      rows: rowsOf(1),
+      drafts: [{ uiStringId: 'id-0', value: 'A', reference: 'r0' }],
+      total: 1,
+      ...extra,
+    })
+  }
+
+  it('calls the published handler exactly once and clears the projection', () => {
+    const session = createTranslationReviewSession({ scopeRevision: 1 })
+    let calls = 0
+    publishOne(session, { onClosed: () => { calls += 1 } })
+
+    session.notifyClosed()
+
+    assert.equal(calls, 1)
+    assert.equal(session.getReview(), null)
+    assert.equal(session.isActive(), false)
+  })
+
+  it('clears the baselines so the next window starts clean', () => {
+    const session = createTranslationReviewSession({ scopeRevision: 1 })
+    publishOne(session, { onClosed: () => {} })
+    session.setDraftValue('id-0', 'A changed')
+    session.notifyClosed()
+
+    publishOne(session)
+    assert.equal(session.getDirtyCount(), 0)
+  })
+
+  it('is safe with an empty projection and still calls the handler', () => {
+    const session = createTranslationReviewSession({ scopeRevision: 1 })
+    let calls = 0
+    publishOne(session, { onClosed: () => { calls += 1 } })
+    session.publishReview({ owner: 'ai-translation', scopeRevision: 1, rows: [], total: 0 })
+
+    assert.doesNotThrow(() => session.notifyClosed())
+
+    assert.equal(calls, 1)
+    assert.equal(session.getReview(), null)
+  })
+
+  it('a publish without onClosed keeps an earlier handler', () => {
+    const session = createTranslationReviewSession({ scopeRevision: 1 })
+    let calls = 0
+    publishOne(session, { onClosed: () => { calls += 1 } })
+    publishOne(session)
+
+    session.notifyClosed()
+
+    assert.equal(calls, 1)
+  })
+
+  it('a throwing handler does not break the close', () => {
+    const session = createTranslationReviewSession({ scopeRevision: 1 })
+    publishOne(session, { onClosed: () => { throw new Error('boom') } })
+
+    assert.doesNotThrow(() => session.notifyClosed())
+    assert.equal(session.getReview(), null)
+  })
+})
+
 describe('subscribers', () => {
   it('notifies on publish, edit, remove and leave and stops after unsubscribe', () => {
     const session = createTranslationReviewSession({ scopeRevision: 1 })

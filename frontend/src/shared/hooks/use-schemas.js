@@ -7,7 +7,7 @@ const { useList, useGet, useCreate, useUpdate } = createCrudHooks(
   'schema',
   '/schemas/',
   'schemas',
-  { filterKey: 'sourceId', filterParam: 'source_id' }
+  { filterKey: 'sourceId', filterParam: 'source_id', updateRefetchType: 'all' }
 )
 
 export function useSchemas(sourceId, skip = 0, limit = 50, options) {

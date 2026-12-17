@@ -182,6 +182,8 @@ spec:
               value: {{ .Values.apps.worker.llm.baseUrl | quote }}
             - name: LLM_MODEL
               value: {{ .Values.apps.worker.llm.model | quote }}
+            - name: LLM_ALLOW_INTERNAL
+              value: {{ .Values.apps.worker.llm.allowInternal | default false | quote }}
             - name: IMPORT_UPLOAD_DIR
               value: /data/imports
             - name: EXPORT_ROOT

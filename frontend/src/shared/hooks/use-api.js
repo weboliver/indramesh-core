@@ -7,9 +7,11 @@ const api = axios.create({
   headers: { 'Content-Type': 'application/json' },
 })
 
-// The access token lives in the in-memory store (D-01) and is attached here,
-// per request. `host-api.js` re-exports this same `api` by identity, so a plugin
-// bundle gets the header automatically and never receives the token (D-02).
+// The access token lives in the in-memory store and is attached here, per
+// request. `host-api.js` re-exports this same `api` by identity, so a plugin
+// bundle gets the header automatically. The token is not handed to plugin code
+// as a value, but a plugin runs in the host origin with this same api instance
+// and the user's session, so plugins are trusted with that session.
 api.interceptors.request.use((config) => {
   const token = getToken()
   if (token) {

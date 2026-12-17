@@ -1,9 +1,13 @@
+import asyncio
 import hashlib
 import logging
 import os
 
 from fastapi import HTTPException, Request
 from limits import RateLimitItem, parse
+from limits.aio.storage import MemoryStorage, RedisStorage
+from limits.aio.strategies import FixedWindowRateLimiter
+from limits.errors import StorageError
 from redis.exceptions import RedisError
 from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
@@ -127,6 +131,108 @@ public_ip_limiter = Limiter(
 )
 
 
+# SEC-HARD-02 follow-up (341.2 / OPS-03 / D-10): the public gates hit an ASYNC ``limits`` storage.
+# ``Limiter.limiter.hit`` is synchronous and blocked the event loop for one Valkey round trip per
+# public request; the async storage yields it instead. Lazy per-process singleton: the storage
+# builds without a network call and is closed from ``app.main``'s lifespan shutdown.
+#
+# ``_async_limiter_loop`` records the event loop that built the storage (the ``_arq_pool_loop``
+# pattern of ``app/db/redis.py``): ``pytest.ini`` uses a function-scoped event loop, so a limiter
+# built in an earlier test would raise "attached to a different loop" in the next — and
+# ``hit_with_fail_open`` catches ``RuntimeError`` and allows, which would silently turn a real hit
+# into a fail-open. Production never changes loops, so the rebuild is a no-op there.
+_async_storage = None
+_async_limiter = None
+_async_limiter_loop: asyncio.AbstractEventLoop | None = None
+
+
+class _AsyncStorageUnsupported(RuntimeError):
+    """``RATE_LIMIT_STORAGE_URI`` names a scheme the async gate cannot build.
+
+    Deliberately a ``RuntimeError``: a caller that only knows the fail-open contract still allows,
+    while ``hit_with_fail_open`` catches this class first so the one warning fired at build time is
+    not repeated per request.
+    """
+
+
+# One warning per process (not per request) for an unsupported storage scheme: the throttle must
+# never be disabled silently, and a busy public realm must not flood its own log while the
+# misconfiguration lasts.
+_ASYNC_UNSUPPORTED_SCHEME_WARNED = False
+
+
+def _get_async_limiter() -> FixedWindowRateLimiter:
+    """Build the async fixed-window limiter lazily, owned by the calling event loop.
+
+    Scheme branch: there is no async ``storage_from_string`` in ``limits`` 5.8.0, and the async
+    ``RedisStorage`` registers only ``async+redis…`` schemes while the global registry maps plain
+    ``redis://`` to the sync class. ``coredis`` is not installed, so ``implementation="redispy"``
+    is required. Any other scheme logs once and raises ``_AsyncStorageUnsupported``, which the
+    caller answers as "allowed".
+    """
+    global _async_storage, _async_limiter, _async_limiter_loop
+    global _ASYNC_UNSUPPORTED_SCHEME_WARNED
+    loop = asyncio.get_running_loop()
+    if _async_limiter is not None and _async_limiter_loop is not loop:
+        # The storage's redis.asyncio connections are bound to their creating loop; a stale one
+        # cannot answer a command. Its loop is gone, so there is nothing to close — drop and
+        # rebuild for this loop (``_arq_pool_loop`` does the same).
+        _async_storage = None
+        _async_limiter = None
+    if _async_limiter is None:
+        uri = os.getenv("RATE_LIMIT_STORAGE_URI", _VALKEY_URL)
+        if uri.startswith(("redis://", "rediss://")):
+            _async_storage = RedisStorage(
+                uri, implementation="redispy", wrap_exceptions=True
+            )
+        elif uri.startswith("memory://"):
+            _async_storage = MemoryStorage()
+        else:
+            scheme = uri.split(":", 1)[0]
+            if not _ASYNC_UNSUPPORTED_SCHEME_WARNED:
+                _ASYNC_UNSUPPORTED_SCHEME_WARNED = True
+                logger.warning(
+                    "RATE_LIMIT_STORAGE_URI scheme %r is not supported by the async "
+                    "rate-limit gate; every public hit fails open until it names "
+                    "redis://, rediss:// or memory://",
+                    scheme,
+                )
+            raise _AsyncStorageUnsupported(
+                f"async rate-limit storage does not support the {scheme!r} scheme"
+            )
+        _async_limiter = FixedWindowRateLimiter(_async_storage)
+        _async_limiter_loop = loop
+    return _async_limiter
+
+
+async def _async_hit(item: RateLimitItem, key: str) -> bool:
+    """One async fixed-window hit — the single seam the unit tests patch."""
+    return await _get_async_limiter().hit(item, key, cost=1)
+
+
+async def close_async_rate_limit_storage() -> None:
+    """Close the async storage's connection pool and drop both globals.
+
+    Called from the lifespan shutdown before ``close_redis()``: the storage owns a separate pool,
+    and leaving it open leaks connections per test process and prints "Task was destroyed" noise.
+    ``MemoryStorage`` has no ``bridge`` (nothing to close); a storage from a dead loop raises on
+    ``aclose`` and is swallowed, mirroring ``close_redis``.
+    """
+    global _async_storage, _async_limiter, _async_limiter_loop
+    storage, _async_storage = _async_storage, None
+    _async_limiter = None
+    _async_limiter_loop = None
+    if storage is None:
+        return
+    client = getattr(getattr(storage, "bridge", None), "storage", None)
+    if client is None:
+        return
+    try:
+        await client.aclose()
+    except RuntimeError:
+        pass
+
+
 # A malformed limit is re-read on every public request (both gates parse at
 # call time, D-01/D-02). Without a latch one operator typo would write one
 # warning per request, and a busy public realm would flood its own json-file and
@@ -215,27 +321,29 @@ def _public_ip_limit_item() -> RateLimitItem:
         return parse(_PUBLIC_API_IP_RATE_LIMIT_FALLBACK)
 
 
-def hit_with_fail_open(
-    target: Limiter, item: RateLimitItem, key: str, *, gate: str
-) -> bool:
-    """One raw ``limits`` hit that fails OPEN on a storage error.
+async def hit_with_fail_open(item: RateLimitItem, key: str, *, gate: str) -> bool:
+    """One raw async ``limits`` hit that fails OPEN on a storage error.
 
-    ``Limiter.limiter`` is the raw ``limits`` strategy: slowapi's in-memory
-    fallback lives in ``Limiter._check_request_limit`` and is not reached from a
-    direct ``hit()``. Every gate that calls the raw strategy must therefore guard
-    the call itself — a Valkey restart must never turn the throttle into a 500
-    on every request. The public per-IP bucket and the public GraphQL per-token
-    bucket share this helper (SEC-HARD-02/CR-01/IN-03), so their outage
-    behaviour cannot drift apart again.
+    ``_async_hit`` goes through the async ``limits`` storage (see ``_get_async_limiter``), so the
+    request coroutine yields to the event loop during the Valkey round trip instead of blocking it.
+    The public per-IP bucket and the public GraphQL per-token bucket share this helper
+    (SEC-HARD-02/CR-01/IN-03), so their outage behaviour cannot drift apart.
 
-    ``gate`` only labels the debug line (a constant, never a request value). The
-    in-process fallback bucket is deliberately not substituted: it is per
-    process, so during an outage the limit would be multiplied by the worker
-    count instead of bounding anything.
+    Every gate that calls the raw strategy must guard the call itself — a Valkey restart must never
+    turn the throttle into a 500 on every request. ``StorageError`` (with ``wrap_exceptions=True``),
+    ``RedisError`` (the unwrapped async client) and the previous ``RuntimeError`` all log at debug
+    and answer "allowed". An unsupported ``RATE_LIMIT_STORAGE_URI`` scheme is caught first: its one
+    warning already fired in ``_get_async_limiter``, so it must not log per request.
+
+    ``gate`` only labels the debug line (a constant, never a request value). The in-process
+    fallback bucket is deliberately not substituted: it is per process, so during an outage the
+    limit would be multiplied by the worker count instead of bounding anything.
     """
     try:
-        return target.limiter.hit(item, key, cost=1)
-    except (RuntimeError, RedisError) as exc:
+        return await _async_hit(item, key)
+    except _AsyncStorageUnsupported:
+        return True
+    except (StorageError, RedisError, RuntimeError) as exc:
         logger.debug("%s failing open (storage unavailable): %s", gate, exc)
         return True
 
@@ -267,9 +375,7 @@ async def enforce_public_api_ip_limit(request: Request) -> None:
     key = get_remote_address(request)
     request.state.view_rate_limit = (item, [key])
     request.state.rate_limit_enforcer = public_ip_limiter
-    allowed = hit_with_fail_open(
-        public_ip_limiter, item, key, gate="public per-IP gate"
-    )
+    allowed = await hit_with_fail_open(item, key, gate="public per-IP gate")
     if not allowed:
         raise RateLimitExceeded(
             Limit(
@@ -295,8 +401,11 @@ async def enforce_public_api_auth_failure_limit(request: Request) -> None:
     effect here.
 
     The counter is a fixed 60-second window anchored at the first failure
-    (``record_public_api_auth_failure`` sets ``EXPIRE`` only when ``INCR``
-    returned 1), so the lockout is bounded and heals itself.
+    (``record_public_api_auth_failure`` increments and sets ``EXPIRE NX`` in
+    one transaction), so the lockout is bounded and heals itself. A key found
+    with ``TTL == -1`` (a counter poisoned before the atomic path or by an
+    older release) is healed here by setting the window before the check, so
+    no address can be locked out forever.
 
     The 429 uses the plain ``{"detail": ...}`` envelope, deliberately NOT the
     window-derived ``{"error": "Rate limit exceeded: ..."}`` plus
@@ -306,8 +415,9 @@ async def enforce_public_api_auth_failure_limit(request: Request) -> None:
     Check-then-increment is not atomic: a concurrent burst can overshoot the
     configured count by at most the number of in-flight requests. The per-IP
     bucket above, whose storage increment IS atomic, still bounds the burst.
-    A Redis error fails OPEN and logs at debug — the throttle must never become
-    an outage (the same asymmetry as the login throttle).
+    A Redis error fails OPEN and logs at warning without the key or address
+    value — the throttle must never become an outage (the same asymmetry as
+    the login throttle).
     """
     key = f"{PUBLIC_API_AUTH_FAILURE_PREFIX}{get_remote_address(request)}"
     amount = _parse_auth_failure_amount()
@@ -320,8 +430,15 @@ async def enforce_public_api_auth_failure_limit(request: Request) -> None:
     try:
         redis = await get_redis()
         value = await redis.get(key)
+        if value is not None:
+            ttl = await redis.ttl(key)
+            if ttl == -1:
+                await redis.expire(key, PUBLIC_API_AUTH_FAILURE_WINDOW_SECONDS)
     except (RuntimeError, RedisError) as exc:
-        logger.debug("public failed-auth gate failing open (Redis unavailable): %s", exc)
+        logger.warning(
+            "public failed-auth gate failing open (Valkey unavailable): %s",
+            type(exc).__name__,
+        )
         return
     if int(value or 0) >= amount:
         raise HTTPException(
@@ -331,17 +448,20 @@ async def enforce_public_api_auth_failure_limit(request: Request) -> None:
         )
 
 
-async def record_public_api_auth_failure(request: Request) -> None:
+async def record_public_api_auth_failure(request: Request) -> int | None:
     """SEC-HARD-02 (D-02) — count one failed imsh_ authentication for this address.
 
     Called only after the token lookup raised 401 for a presented ``imsh_``
     bearer; a successful resolution never reaches this function (a counter that
-    also counted successes would lock out an ordinary integration). The first
-    failure of a window sets the fixed 60-second ``EXPIRE``; later increments
-    never extend it, so the lockout is bounded and self-healing.
+    also counted successes would lock out an ordinary integration). ``INCR``
+    and ``EXPIRE ... NX`` run in one pipeline transaction: the first failure
+    sets the fixed 60-second window, later increments never extend it, and a
+    lost reply can neither leave a key without expiry nor drop the expiry on
+    an existing key (``EXPIRE NX`` also heals a key left at ``TTL == -1``).
 
     Same function-local import and fail-open rule as the gate: a Redis error
-    must never turn authentication into an outage.
+    logs at warning without key or address values and must never turn
+    authentication into an outage. Returns the counter value on success.
     """
     key = f"{PUBLIC_API_AUTH_FAILURE_PREFIX}{get_remote_address(request)}"
     # Function-local import binds at call time — see the gate above.
@@ -350,8 +470,14 @@ async def record_public_api_auth_failure(request: Request) -> None:
 
     try:
         redis = await get_redis()
-        count = await redis.incr(key)
-        if count == 1:
-            await redis.expire(key, PUBLIC_API_AUTH_FAILURE_WINDOW_SECONDS)
+        pipe = redis.pipeline(transaction=True)
+        pipe.incr(key)
+        pipe.expire(key, PUBLIC_API_AUTH_FAILURE_WINDOW_SECONDS, nx=True)
+        results = await pipe.execute()
+        return int(results[0])
     except (RuntimeError, RedisError) as exc:
-        logger.debug("public failed-auth counter skipping (Redis unavailable): %s", exc)
+        logger.warning(
+            "public failed-auth counter skipping (Valkey unavailable): %s",
+            type(exc).__name__,
+        )
+        return None

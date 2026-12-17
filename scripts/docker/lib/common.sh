@@ -74,7 +74,11 @@ docker_resolve_port() {  # docker_resolve_port <env_file> <fallback_env_file> <v
 # ---------------------------------------------------------------------------
 
 DOCKER_MIN_COMPOSE_MAJOR=2
-DOCKER_MIN_COMPOSE_MINOR=20
+# MAINT-05 raised this from 2.20: docker-compose.yml now sets `build.provenance: false`, and a
+# Compose that predates the key refuses the whole file ("additional property provenance is not
+# allowed"). `build.provenance` was introduced in Compose 2.39.0 (2025-07-24, "Introduce build
+# provenance and sbom attributes support"); 2.20 is still needed for `depends_on.required`.
+DOCKER_MIN_COMPOSE_MINOR=39
 DOCKER_MEMORY_FLOOR_BYTES=$((4 * 1024 * 1024 * 1024))
 DOCKER_MAX_MAP_COUNT_FLOOR=262144
 DOCKER_MAX_MAP_COUNT_RECOMMENDED=1048576
@@ -95,23 +99,23 @@ _compose_version_numbers() {  # echo "<major> <minor>" of the installed Compose 
     | awk -F. '{print $1 " " $2}'
 }
 
-docker_preflight_compose_version() {  # 0 when Compose >= 2.20 (depends_on.required)
+docker_preflight_compose_version() {  # 0 when Compose >= 2.39 (build.provenance, depends_on.required)
   local nums major minor
   nums="$(_compose_version_numbers)"
   major="${nums%% *}"
   minor="${nums##* }"
   if [ -z "$major" ] || [ -z "$minor" ]; then
-    preflight_error "could not determine the Docker Compose version ('docker compose version' produced no version string) — Docker Compose >= ${DOCKER_MIN_COMPOSE_MAJOR}.${DOCKER_MIN_COMPOSE_MINOR} is required (depends_on.required)"
+    preflight_error "could not determine the Docker Compose version ('docker compose version' produced no version string) — Docker Compose >= ${DOCKER_MIN_COMPOSE_MAJOR}.${DOCKER_MIN_COMPOSE_MINOR} is required (build.provenance)"
     return 1
   fi
   # Numeric per-component comparison: a string compare would reject a current
-  # Compose such as v5.6.0 against "2.20".
+  # Compose such as v5.6.0 against "2.39".
   if [ "$major" -gt "$DOCKER_MIN_COMPOSE_MAJOR" ] \
     || { [ "$major" -eq "$DOCKER_MIN_COMPOSE_MAJOR" ] && [ "$minor" -ge "$DOCKER_MIN_COMPOSE_MINOR" ]; }; then
     echo "[preflight] Docker Compose ${major}.${minor} satisfies the >= ${DOCKER_MIN_COMPOSE_MAJOR}.${DOCKER_MIN_COMPOSE_MINOR} floor"
     return 0
   fi
-  preflight_error "Docker Compose ${major}.${minor} is too old — >= ${DOCKER_MIN_COMPOSE_MAJOR}.${DOCKER_MIN_COMPOSE_MINOR} is required (depends_on.required was introduced in Compose ${DOCKER_MIN_COMPOSE_MAJOR}.${DOCKER_MIN_COMPOSE_MINOR})"
+  preflight_error "Docker Compose ${major}.${minor} is too old — >= ${DOCKER_MIN_COMPOSE_MAJOR}.${DOCKER_MIN_COMPOSE_MINOR} is required (build.provenance was introduced in Compose ${DOCKER_MIN_COMPOSE_MAJOR}.${DOCKER_MIN_COMPOSE_MINOR}.0, and docker-compose.yml sets it)"
   return 1
 }
 
