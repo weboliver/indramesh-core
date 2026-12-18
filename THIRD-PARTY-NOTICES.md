@@ -68,7 +68,7 @@ version can move without a change to the declared set.
 | secure | 2.0.2 | MIT |
 | slowapi | 0.1.10 | MIT |
 | SQLAlchemy | 2.0.51 | MIT |
-| starlette | 1.10.0 | BSD-3-Clause |
+| starlette | 1.11.0 | BSD-3-Clause |
 | strawberry-graphql | 0.335.0 | MIT |
 | structlog | 26.1.0 | MIT OR Apache-2.0 |
 | uvicorn | 0.52.4 | BSD-3-Clause |

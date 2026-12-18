@@ -144,6 +144,16 @@ kube-state-metrics:
 # stays unset — exactly as before; this pins the injected default so the release audit
 # measures a current ref instead of a stale one. The thirteen findings v0.42.5 still
 # reports are accepted, with the measurement, in .planning/security/cve-accepted-1.0.3.tsv.
+# The admission webhook patch job runs kube-webhook-certgen; the chart default 1.8.8 and the
+# newest 1.8 patch 1.8.9 still carry a Go toolchain with ten fixable HIGH stdlib/x-net findings.
+# 1.11.3 (published 2026-12-18) is built with Go 1.27.5 and closes all of them except the two
+# x/net advisories no published build fixes yet (measured with Trivy 0.76.2 on 2026-12-18). The
+# 1.9-1.11 releases keep the create/patch CLI the chart calls: 1.10 patches through server-side
+# apply (same `patch` verb in the chart's RBAC) and 1.11's kubernetes.io/tls secrets are opt-in.
 prometheusOperator:
   thanosImage:
     tag: "v0.42.5"
+  admissionWebhooks:
+    patch:
+      image:
+        tag: "1.11.3"
