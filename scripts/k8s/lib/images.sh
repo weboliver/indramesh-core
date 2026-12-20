@@ -71,7 +71,8 @@ build_image() {  # build_image <repo> <tag> [--no-cache] [--build-arg K=V...] â€
   # states â€” with the containerd image store the attestation carries the build time, so a fully
   # cached rebuild minted a new index and moved the fixed wrapper tag the containers point at.
   # `scripts/k8s/install.sh` additionally imports an already-built wrapper instead of rebuilding it.
-  local args=(-t "$repo:$tag" --platform "linux/$PLATFORM_ARCH" --provenance=false)
+  local args=(-t "$repo:$tag" --platform "linux/$PLATFORM_ARCH" --provenance=false \
+    --build-arg "APK_REFRESH=$(date -u +%Y%m%d)")
   for extra_arg in "$@"; do
     [ -n "$extra_arg" ] || continue
     args+=("$extra_arg")

@@ -30,7 +30,7 @@
     "graphql": "^16.15.0",
     "i18next": "26.7.2",
     "lucide-react": "1.92.0",
-    "markdown-it": "^15.1.0",
+    "markdown-it": "^15.1.1",
     "react": "19.3.1",
     "react-colorful": "^5.9.0",
     "react-day-picker": "^10.0.3",

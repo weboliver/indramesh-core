@@ -100,8 +100,10 @@ COPY 00-indramesh-server-settings.sh /docker-entrypoint-initdb.d/00-indramesh-se
 # `exec: gosu: not found` instead of silently serving as root. `rm -f` rather
 # than a package-manager removal — the binary is not apk-managed, so a package
 # removal would be a no-op that only looks like a removal.
+ARG APK_REFRESH=0
 USER root
-RUN apk upgrade --no-cache \
+RUN echo "package refresh ${APK_REFRESH}" \
+ && apk upgrade --no-cache \
  && rm -f /usr/local/bin/gosu \
  && chmod 0755 /usr/local/bin/indramesh-postgres-entrypoint.sh \
         /docker-entrypoint-initdb.d/00-indramesh-server-settings.sh \

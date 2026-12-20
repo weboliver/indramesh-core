@@ -21,8 +21,15 @@
 # Tag-pinned only — digest pinning stays FUTURE-02.
 FROM opensearchproject/opensearch:3.10.1
 
+ARG APK_REFRESH=0
+# The upstream image is built on Amazon Linux 2023, which binds dnf to the AL2023 release version
+# (releasever) the image was built from (deterministic upgrades). A security fix that ships in a
+# later AL2023 release is invisible to a plain `dnf upgrade --security`, so the release version is
+# named here and raised on purpose for each IndraMesh release (expat ALAS2023-2026-3657 needed
+# 2023.12.20261219; the base ships 2023.12.20261215).
+ARG AL2023_RELEASEVER=2023.12.20261219
 USER root
-RUN dnf upgrade -y --security && dnf clean all \
+RUN echo "package refresh ${APK_REFRESH}" && dnf upgrade -y --security --releasever="${AL2023_RELEASEVER}" && dnf clean all \
  && chmod -R g=u /usr/share/opensearch/plugins/opensearch-security/tools
 COPY --chown=1000:0 internal_users.yml /usr/share/opensearch/config/opensearch-security/internal_users.yml
 RUN chmod 0640 /usr/share/opensearch/config/opensearch-security/internal_users.yml

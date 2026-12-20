@@ -36,6 +36,7 @@
 # 1.31 mainline line is deliberately not taken for 1.0.3.
 FROM nginx:1.30.7-alpine
 
+ARG APK_REFRESH=0
 USER root
-RUN apk upgrade --no-cache && apk add --no-cache openssl && chmod -R g=u /var/cache/nginx
+RUN echo "package refresh ${APK_REFRESH}" && apk upgrade --no-cache && apk add --no-cache openssl && chmod -R g=u /var/cache/nginx
 USER 101

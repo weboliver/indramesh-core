@@ -492,6 +492,10 @@ read completely. These rows are removed without an audit entry.
    image (including the database and search images) and recreates the changed services. For a
    narrower change, `./rebuild_indramesh_docker.sh` or `docker compose up -d --build` rebuilds and
    recreates the selected services only.
+   The installer and `./rebuild_indramesh_docker.sh` pass today's date as the build argument
+   `APK_REFRESH`, so the operating-system package upgrade in each image runs again instead of coming
+   from the build cache. A bare `docker compose up -d --build` reuses that cached layer; prefix it
+   with `APK_REFRESH="$(date -u +%Y%m%d)"` to pick up the current package security fixes.
    Nginx re-resolves `backend` and `frontend` at runtime, so no manual restart or reload is needed
    after a rebuild: a recreated container is picked up within about ten seconds, and a 502 during
    that window clears by itself.

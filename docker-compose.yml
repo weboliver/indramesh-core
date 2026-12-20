@@ -42,6 +42,7 @@ x-backend-build: &backend_build
   args:
     APP_UID: ${LOCAL_UID:-1001}
     APP_GID: ${LOCAL_GID:-1001}
+    APK_REFRESH: ${APK_REFRESH:-0}
 
 services:
   postgres:
@@ -75,6 +76,8 @@ services:
       # No provenance attestation (MAINT-05): a cached rebuild would otherwise mint a new index and
       # move this fixed tag (see the x-backend-build note above).
       provenance: false
+      args:
+        APK_REFRESH: ${APK_REFRESH:-0}
     image: indramesh-stateful-postgres:18.7-age1.8.0-pgv0.8.7-r1
     restart: unless-stopped
     logging: *default_logging
@@ -136,6 +139,8 @@ services:
       # No provenance attestation (MAINT-05): a cached rebuild would otherwise mint a new index and
       # move this fixed tag (see the x-backend-build note above).
       provenance: false
+      args:
+        APK_REFRESH: ${APK_REFRESH:-0}
     image: indramesh-stateful-valkey:9.2.2-r1
     restart: unless-stopped
     logging: *default_logging
@@ -388,6 +393,8 @@ services:
       # No provenance attestation (MAINT-05): a cached rebuild would otherwise mint a new index and
       # move this fixed tag (see the x-backend-build note above).
       provenance: false
+      args:
+        APK_REFRESH: ${APK_REFRESH:-0}
     image: indramesh-stateful-opensearch:3.10.1-r1
     restart: unless-stopped
     logging: *default_logging
@@ -792,6 +799,7 @@ services:
       # move this fixed tag (see the x-backend-build note above).
       provenance: false
       args:
+        APK_REFRESH: ${APK_REFRESH:-0}
         # The static Dockerfile reads VITE_ENVIRONMENT, not ENVIRONMENT: Vite
         # bakes the value into the bundle at build time, and the Caddy runtime
         # stage reads no process environment at all. That is why this service
@@ -830,6 +838,8 @@ services:
       # No provenance attestation (MAINT-05): a cached rebuild would otherwise mint a new index and
       # move this fixed tag (see the x-backend-build note above).
       provenance: false
+      args:
+        APK_REFRESH: ${APK_REFRESH:-0}
     image: indramesh-nginx:1.30.7-r3
     restart: unless-stopped
     # The shared wrapper's default user is 101 (the k3s arbitrary-UID path); Compose binds

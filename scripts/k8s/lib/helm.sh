@@ -776,7 +776,11 @@ render_chart_nginx_files() {  # render_chart_nginx_files <helm_bin> <chart_dir> 
   # nginx.conf without them failed with `open() "/etc/nginx/limits/zones.conf"
   # failed`. Every `  <key>: |` block (indented four spaces by the template's
   # `indent 4`) is therefore cut out into <out_dir>/<key>. `helm template` is
-  # offline — no cluster contact, no sudo.
+  # offline — no cluster contact, no sudo. The rendered text reaches grep and
+  # awk as a here-string, never through `printf | grep -q`: grep -q and awk's
+  # `exit` stop reading at the match, the remaining printf writes then die of
+  # SIGPIPE, and under pipefail the found block would read as missing (the
+  # nginx.conf header sits in the first few hundred bytes).
   local helm_bin="$1" chart_dir="$2" values_file="$3" out_dir="$4" rendered key
   if ! rendered="$("$helm_bin" template "$HELM_RELEASE_NAME" "$chart_dir" -n "$HELM_NAMESPACE" \
       --values "$values_file" --show-only templates/nginx-configmap.yaml 2>&1)"; then
@@ -785,18 +789,18 @@ render_chart_nginx_files() {  # render_chart_nginx_files <helm_bin> <chart_dir> 
   fi
   mkdir -p "$out_dir" || return 1
   for key in $NGINX_CHART_FILES; do
-    if ! printf '%s\n' "$rendered" | grep -qxF "  $key: |"; then
+    if ! grep -qxF "  $key: |" <<< "$rendered"; then
       preflight_error "rebuild: the rendered nginx-configmap carries no $key block"
       return 1
     fi
-    printf '%s\n' "$rendered" | awk -v header="  $key: |" '
+    awk -v header="  $key: |" '
       found {
         if (substr($0, 1, 4) == "    ") { print substr($0, 5); next }
         if ($0 == "") { print ""; next }
         exit
       }
       $0 == header { found = 1 }
-    ' > "$out_dir/$key"
+    ' <<< "$rendered" > "$out_dir/$key"
   done
   if [ ! -s "$out_dir/nginx.conf" ]; then
     preflight_error "rebuild: the rendered nginx-configmap carries an empty nginx.conf block"

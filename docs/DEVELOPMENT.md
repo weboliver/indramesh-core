@@ -81,7 +81,7 @@ Run frontend package scripts from `frontend/`. The table lists every script in `
 | `npm run build:plugin-jira` | Builds `plugins/jira/frontend/index.jsx` using its Vite library configuration; writes `plugins/jira/static/jira.js`. |
 | `npm run preview` | Serves a built Vite bundle locally. |
 | `npm run lint` | Runs ESLint as `eslint . --max-warnings 0`. |
-| `npm run test:plugin-runtime` | Runs the loader, registry, and contribution-utils Node tests, then ESLint over `src/shared/plugin-runtime` with no warnings allowed. |
+| `npm run test:plugin-runtime` | Runs the frontend and plugin unit tests with `node --test`, then ESLint over `src/shared/plugin-runtime` with no warnings allowed. The published source tree ships no test files, so this script only runs in a development checkout that carries them. |
 | `npm run i18n:extract` | Extracts translation keys and synchronizes the primary catalog with `i18next-cli`. |
 | `npm run i18n:lint` | Validates translation keys with `i18next-cli`. |
 

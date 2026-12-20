@@ -1,5 +1,5 @@
 fastapi==0.168.1
-starlette==1.11.0
+starlette==1.11.2
 strawberry-graphql==0.335.0
 graphql-core==3.3.2
 uvicorn[standard]==0.52.4
