@@ -16,7 +16,11 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIASGIMiddleware
-from app.services.rate_limit import limiter, login_limiter
+from app.services.rate_limit import (
+    close_async_rate_limit_storage,
+    limiter,
+    login_limiter,
+)
 
 from app.api import (
     auth, sources, schemas,
@@ -65,6 +69,7 @@ from app.plugin_system.mounting import mount_plugin_routes
 from app.crypto import init_fernet
 from app.services.cache_service import invalidate_entity_cache
 from app.services.secret_validation import validate_jwt_secret_key
+from app.llm import get_llm_client_async
 from app.version import __version__
 
 logger = logging.getLogger(__name__)
@@ -169,6 +174,14 @@ async def lifespan(app: FastAPI):
     level_controller.policy.apply_all()
     await level_discovery.heartbeat(force=True)
 
+    # 341.2 (WR-01): build the LLM facade once, off the event loop. Plugin route
+    # and hook contexts reach it through `ctx.llm`, a synchronous property that
+    # cannot await, and the factory's LLM_BASE_URL guard waits up to
+    # RESOLVE_TIMEOUT_SECONDS on DNS. Priming here means that wait happens in a
+    # worker thread at startup; `await get_llm_client_async()` never raises (a
+    # refusal or a transient DNS failure becomes a facade carrying the error).
+    await get_llm_client_async()
+
     yield
 
     # Shutdown: stop the level controller BEFORE closing Redis (the poll task
@@ -179,6 +192,10 @@ async def lifespan(app: FastAPI):
     app.state.logging_discovery = None
     await close_arq_pool()
     await close_opensearch()
+    # 341.2 (OPS-03): the public rate-limit gates own an async `limits` storage with its own
+    # connection pool; close it before the shared Redis client (the storage is independent, but
+    # the order keeps the shutdown sequence's "no connection left open" reading).
+    await close_async_rate_limit_storage()
     await close_redis()
 
 
@@ -227,17 +244,17 @@ app.add_middleware(
 )
 
 def _compat_find_route_handler(routes, scope):
-    """FastAPI >= 0.141 compat for slowapi 0.1.10 (T-213-08, deferred-items.md #1).
+    """Route resolution compatibility for slowapi 0.1.10.
 
     FastAPI's include_router() wraps every included APIRouter in an
     _IncludedRouter BaseRoute dataclass that has NO .endpoint attribute.
     slowapi 0.1.10's _find_route_handler() only matches routes with
     hasattr(route, "endpoint"), so the global limiter middleware resolved
     handler=None -> _should_exempt() -> True and silently bypassed every
-    API route (regression since the Phase 210 FastAPI bump; the login
-    limiter kept working only because it is a decorator, not middleware).
-    Unwrap via _IncludedRouter.effective_route_contexts() to reach the real
-    endpoint and restore pre-0.141 middleware behavior."""
+    API route (the login limiter kept working only because it is a
+    decorator, not middleware). Unwrap via
+    _IncludedRouter.effective_route_contexts() to reach the real endpoint
+    and keep middleware enforcement on every included route."""
     from starlette.routing import Match
 
     handler = None

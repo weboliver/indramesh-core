@@ -10,5 +10,6 @@
   "objectType": "objectType = \"Server\"\nobjectType IN (\"Server\", \"Laptop\")\nobjectTypeAndChildren(\"Hardware\")",
   "reference": "object HAVING outR(objectType = \"Server\") AND object HAVING inR(objectType = \"Rack\", refType IN (\"Located In\"))",
   "orderBy": "objectType = \"Server\" ORDER BY \"Serial Number\" ASC, created DESC",
-  "relativeDate": "\"Warranty End\" >= startOfDay() AND created >= now(-30d)"
+  "relativeDate": "\"Warranty End\" >= startOfDay() AND created >= now(-30d)",
+  "aggregate": "AGGREGATE count(), sum(\"Cost\") BY \"Purchase date\" PER week WHERE \"Status\" = \"Active\""
 }

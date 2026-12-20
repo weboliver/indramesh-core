@@ -29,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.aql.compiler import execute_aql
 from app.aql.errors import AQLParseError, AQLValidationError
 from app.aql.parser import parse
+from app.aql.root import classify_statement
 from app.aql.transformer import _extract_order_by
 from app.db import get_db
 from app.public_api.object_read_service import (
@@ -346,7 +347,14 @@ async def public_aql_objects(
     # query string is parsed EXACTLY ONCE (Task 0's tree kwarg): the same
     # tree feeds orderWay derivation and the engine call.
     try:
-        tree = parse(qlQuery)
+        # D-09: the root decides here too, but this realm answers with its own
+        # plain-detail 400 and never names an internal route.
+        kind, tree = classify_statement(qlQuery, preferred="query")
+        if kind == "aggregate":
+            raise HTTPException(
+                status_code=400,
+                detail="Aggregation statements are not available on the public API",
+            )
         order_way = order_way_from_tree(tree)
         user_role = "admin" if current_user.is_superuser else "user"
         items, total = await execute_aql(

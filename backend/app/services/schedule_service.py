@@ -147,6 +147,31 @@ async def _check_declared_permission(
         )
 
 
+async def _check_export_template_permission(current_user) -> None:
+    """Require ``exports:create`` when a schedule uses an export template.
+
+    The schedules gate alone (``schedules:create``/``schedules:update``) would
+    let a role start the export worker job through a schedule, so the acting
+    user's current permissions must also hold the export capability. Raises
+    the schedule permission error the router maps to 403.
+    """
+    if current_user is not None and getattr(current_user, "is_superuser", False):
+        return
+    if current_user is None:
+        raise SchedulePermissionError(
+            "Scheduling an export requires an authenticated user with "
+            "permission: exports:create."
+        )
+
+    from app.services.auth_service import resolve_user_permissions
+
+    permissions = await resolve_user_permissions(str(current_user.id))
+    if "exports:create" not in permissions:
+        raise SchedulePermissionError(
+            "Not authorized to schedule an export: missing permission: exports:create."
+        )
+
+
 async def authorize_schedule_action(schedule: Schedule, current_user) -> None:
     """Authorize a manual run-now against the PERSISTED schedule's declaration.
 
@@ -466,6 +491,9 @@ async def _validate_schedule_data(
         return getattr(existing, field, None) if existing is not None else None
 
     tasktype = effective("tasktype")
+
+    if effective("template_type") == "export":
+        await _check_export_template_permission(current_user)
 
     # CR-01 (289-REVIEW.md, T-289-07-01): the scheduled clone executes the
     # referenced template Task's `tasktype` (scheduler_manager

@@ -41,6 +41,65 @@ export function sortByPluginName(entries) {
   )
 }
 
+// An absent presentation is inline; only an explicit 'on-demand' moves an entry
+// out of the inline region. Input order is preserved in both arrays, and a
+// non-array input yields two empty arrays.
+export function splitSectionsByPresentation(entries) {
+  const inline = []
+  const onDemand = []
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    if (entry?.presentation === 'on-demand') onDemand.push(entry)
+    else inline.push(entry)
+  }
+  return { inline, onDemand }
+}
+
+// Schema-settings entries split the same way, but into the tab strip: a 'tab'
+// entry is shown beside the core tabs and mounts its component only once the
+// user opens it, so opening the page starts none of its requests. Every other
+// entry stays in the inline region below the tab card, and the input order is
+// preserved in both arrays.
+export function splitSchemaSettingsSections(entries) {
+  const inline = []
+  const tabs = []
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    if (entry?.presentation === 'tab') tabs.push(entry)
+    else inline.push(entry)
+  }
+  return { inline, tabs }
+}
+
+// D-10/D-11: an ungated resolver is always allowed. A gated one runs only where
+// the host wired a gate for this call site — an omitted key (`undefined`) means
+// "no gate here", so the entry keeps its 1.0.2 behaviour and is never silently
+// hidden; `null` means the gate is wired and nothing is open; a string must be
+// this plugin's open key.
+export function isRevealAllowed(entry, openSectionKey) {
+  if (!entry || entry.revealWith === undefined) return true
+  if (openSectionKey === undefined) return true
+  if (openSectionKey === null) return false
+  return openSectionKey === `${entry.pluginName}:${entry.revealWith}`
+}
+
+// D-05/D-12: resolve every revealWith binding against the SURVIVING on-demand
+// sections of the same descriptor. A badge naming a missing, inline or rejected
+// section is returned as rejected, never silently ignored; an ungated badge is
+// always kept.
+export function selectRevealableBadges(sections, badges) {
+  const onDemandIds = new Set(
+    (Array.isArray(sections) ? sections : [])
+      .filter((entry) => entry?.presentation === 'on-demand')
+      .map((entry) => entry.id)
+  )
+  const kept = []
+  const rejected = []
+  for (const entry of Array.isArray(badges) ? badges : []) {
+    if (entry?.revealWith === undefined || onDemandIds.has(entry.revealWith)) kept.push(entry)
+    else rejected.push(entry)
+  }
+  return { kept, rejected }
+}
+
 // Locale-independent lexical comparison (codepoint order). Using the runtime
 // default locale (localeCompare) would let the order drift with the host
 // language, which D-06 forbids.
@@ -127,6 +186,15 @@ const SECTION_FAMILIES = [
   'objectTypeSettingsSections',
 ]
 
+// The two section presentations of the object-detail family. Absent means the
+// default 'inline'.
+export const SECTION_PRESENTATIONS = ['inline', 'on-demand']
+
+// The presentations the schema-settings family offers. Absent means 'inline' —
+// the entry stays a section below the tab card; 'tab' puts it beside the core
+// tabs, where its component mounts only when that tab is opened.
+export const SCHEMA_SETTINGS_PRESENTATIONS = ['inline', 'tab']
+
 // Carry-02/D-06: the four shared action families share one descriptor shape and
 // one required operation-permission rule. Older families keep their optional
 // permission semantics; these four fail closed on a missing/malformed one.
@@ -185,6 +253,26 @@ export function validateContributionEntry(family, entry) {
     if (family === 'schemaSettingsSections' && entry.isPresent !== undefined) {
       if (typeof entry.isPresent !== 'function') return 'isPresent is not a function'
     }
+    // Only the object-detail section family may be on-demand. An absent field
+    // is the default inline; a present but unknown value fails closed for that
+    // entry alone.
+    if (
+      family === 'objectDetailSections' &&
+      entry.presentation !== undefined &&
+      !SECTION_PRESENTATIONS.includes(entry.presentation)
+    ) {
+      return 'presentation must be inline or on-demand'
+    }
+    // Only the schema settings family may move an entry into the tab strip. An
+    // absent field is the default inline; a present but unknown value fails
+    // closed for that entry alone, the same way as the object-detail field.
+    if (
+      family === 'schemaSettingsSections' &&
+      entry.presentation !== undefined &&
+      !SCHEMA_SETTINGS_PRESENTATIONS.includes(entry.presentation)
+    ) {
+      return 'presentation must be inline or tab'
+    }
     return null
   }
 
@@ -196,6 +284,11 @@ export function validateContributionEntry(family, entry) {
     }
     if (!entry.kinds.every((kind) => ITEM_BADGE_KINDS.includes(kind))) {
       return 'kinds must be a non-empty subset of object, comment, file, attribute'
+    }
+    // D-01/D-05: optional reveal binding; the loader resolves the target within
+    // this descriptor. Applies to every kind.
+    if (entry.revealWith !== undefined && !isNonEmptyString(entry.revealWith)) {
+      return 'revealWith is not a non-empty string'
     }
     return null
   }

@@ -36,3 +36,10 @@ compactor:
   working_directory: /loki/retention
   retention_enabled: true
   delete_request_store: filesystem
+
+# Single node: no rolling update waits on this instance, so the 15s default
+# delay between "ingester ready" and a 2xx from /ready only lengthens the
+# window in which the log explorer reports the store as starting.
+ingester:
+  lifecycler:
+    min_ready_duration: 0s

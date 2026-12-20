@@ -1,3 +1,4 @@
+import asyncio
 import os
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -78,7 +79,7 @@ async def fetch_blob(bucket: str, key: str) -> StreamingResponse:
     # validation and open raises FileNotFoundError before any response
     # headers are sent — no TOCTOU window producing a truncated 200 stream.
     try:
-        f = open(final_path, "rb")
+        f = await asyncio.to_thread(open, final_path, "rb")
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="blob not found")
     # No manual Content-Length — StreamingResponse defaults to chunked encoding

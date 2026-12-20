@@ -46,9 +46,9 @@ when Dockerfiles, dependencies, or Vite build-time variables change.
 
 Two stateful services build from tracked Dockerfiles instead of pulling an upstream
 tag: `postgres` runs the repository's own PostgreSQL image (Apache AGE and pgvector
-compiled onto the unchanged `postgres:18.7-alpine` base line, plus the two baked
+compiled onto the unchanged `postgres:18.7-alpine` base line, plus the baked
 server settings — see
-[CONFIGURATION.md](./CONFIGURATION.md#the-database-image-and-its-two-baked-settings)),
+[CONFIGURATION.md](./CONFIGURATION.md#the-database-image-and-its-baked-settings)),
 and `opensearch` runs a group-readable wrapper around the upstream OpenSearch image —
 the same wrapper the cluster path imports. The cache/queue service runs the upstream
 `valkey/valkey` tag directly, and no service carries a `command:`/`args:` for a server
@@ -63,6 +63,19 @@ carried over unchanged. An installation created before the current durable-state
 must be rebuilt rather than upgraded in place, with its retired volumes removed by hand;
 the procedure for upgrading a current installation is in
 [OPERATIONS.md § Upgrade](./OPERATIONS.md#upgrade).
+
+The six core services — `postgres`, `valkey`, `opensearch`, `backend`, `frontend` and
+`nginx` — carry `restart: unless-stopped`, so a reboot of the host brings the Compose
+stack back on its own. The services that already carried the policy keep it. A
+deliberate `docker compose stop` is still honoured and nothing comes back after it —
+that is the difference to `restart: always`, which would override the stop.
+
+The disposable projects `indramesh-test` and `indramesh-load` switch the policy off for
+every service they start, in their existing `docker-compose.test.yml` and
+`docker-compose.load.yml` overlays, so a test or measurement run never leaves
+containers that return after a reboot. The reboot itself is proven in the 1.0.3
+release round on host B and the Pi (Phase 342), not in the phase that introduced the
+policy.
 
 Run Compose service operations only from the main checkout, never a Git worktree:
 the shared project name can otherwise replace running containers with worktree
@@ -645,6 +658,8 @@ Every removal step below is conditioned on the rewrite exiting `0` with the verd
 `FERNET_KEY_OLD can be removed`. Keep a private copy of the old key until the final `--check`
 passes — until then it is the only thing that can read the remaining ciphertext.
 
+A backup set records which encryption key it needs, never the key itself. The set carries the SHA-256 fingerprint of the key in use and, when one is configured, of the previous key. Keep the key material separately from the set, in custody you control. Without the matching key the encrypted values in the restored database are unrecoverable — this is a loss, not an inconvenience. When you rotate, archive the previous key before you remove it from the environment: a rotation removes it only after the rewrite reports that every stored value decrypts with the new key alone.
+
 ### Docker Compose
 
 1. Generate a new key with the route `.env.example` documents (the project's own backend image, so
@@ -1084,8 +1099,8 @@ existing matching Secrets are untouched; missing keys or different values fail
 and require explicit operator action. Rerunning the installer is not rotation.
 Provide `ADMIN_PASSWORD` for Kubernetes initial admin creation. The chart also
 references `LLM_API_KEY` from its external-API Secret even when the application
-does not need an LLM client. Keep `FERNET_KEY` with recoverable backups: changing
-it without re-encrypting stored values makes existing ciphertext unreadable. See
+does not need an LLM client. Changing `FERNET_KEY` without re-encrypting stored
+values makes existing ciphertext unreadable. See
 [Fernet Key Rotation](#fernet-key-rotation) for the only safe way to change it.
 
 ### Restricted plugin migrations
@@ -1233,7 +1248,10 @@ The Nginx workload mounts the cert-manager-managed TLS Secret named by
 4. Restore stateful data only from a backup known to be appropriate for the
    rollback. Compose persists database, Valkey, OpenSearch, Jira, and storage
    data in the named volumes listed above (`postgres18_data`, `valkey_data`,
-   `opensearch_data`, `storage_data`), but no Compose backup automation is defined.
+   `opensearch_data`, `storage_data`). `./backup_indramesh_docker.sh` builds the
+   backup set and
+   [OPERATIONS.md § Backup and Restore](./OPERATIONS.md#backup-and-restore) is
+   the procedure for it.
 
 ### k3s
 
@@ -1266,11 +1284,13 @@ written to the retained `postgres-backups` PVC. The repository provides
 scratch database without replacing the application database.
 Retention defaults are 30 days or 14 dumps, retaining the most recent complete
 dump. The CronJob uses `0 2 * * *` without an explicit `timeZone` field: verify
-controller timezone before treating this as a guaranteed UTC schedule. Database
-dumps are not a backup of storage blobs, plugin files, encryption keys, or the
-whole deployment.
-These are the pieces of state the operator runbook describes, and that document is the procedure
-to follow when a restore is actually needed: [OPERATIONS.md](./OPERATIONS.md) carries the Compose
+controller timezone before treating this as a guaranteed UTC schedule. Those
+dumps are the database-only safety net. A complete backup is the set
+`./backup_indramesh_k8s.sh` writes: database, storage blobs, plugin code, TLS
+material and the redacted environment copy, with the encryption-key fingerprints
+in its manifest and never the key. These are the pieces of state the operator runbook describes,
+and that document is the procedure to follow when a restore is actually needed:
+[OPERATIONS.md](./OPERATIONS.md) carries the Compose
 backup and restore commands, the `FERNET_KEY` requirement, both upgrade paths and the hardening
 checklist.
 

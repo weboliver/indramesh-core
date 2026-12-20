@@ -10,8 +10,8 @@
 # in _helpers.tpl) so the validation Pod passes the indramesh namespace's
 # restricted Pod Security Admission and validates against the SAME mount
 # shape the real Deployment renders — except the ConfigMap it mounts is the
-# disposable indramesh-nginx-validate copy rebuild.sh creates from the checked-in
-# nginx.conf right before applying this Pod (D-07), and the Secret is the
+# disposable indramesh-nginx-validate copy rebuild.sh creates from the chart-rendered
+# nginx.conf, limit files and hsts.conf right before applying this Pod (D-07), and the Secret is the
 # cert-manager-owned leaf indramesh-local-tls (D-03) so validation exercises the
 # exact TLS material Helm is about to deploy.
 apiVersion: v1
@@ -42,6 +42,15 @@ spec:
           mountPath: /etc/nginx/nginx.conf
           subPath: nginx.conf
           readOnly: true
+        # nginx.conf includes /etc/nginx/limits/*.conf and /etc/nginx/hsts.conf;
+        # without these two mounts `nginx -t` fails on the first include.
+        - name: nginx-limits
+          mountPath: /etc/nginx/limits
+          readOnly: true
+        - name: nginx-hsts
+          mountPath: /etc/nginx/hsts.conf
+          subPath: hsts.conf
+          readOnly: true
         - name: nginx-certs
           mountPath: /etc/nginx/certs
           readOnly: true
@@ -53,6 +62,24 @@ spec:
     - name: nginx-conf
       configMap:
         name: indramesh-nginx-validate
+    - name: nginx-limits
+      configMap:
+        name: indramesh-nginx-validate
+        items:
+          - key: zones.conf
+            path: zones.conf
+          - key: api.conf
+            path: api.conf
+          - key: login.conf
+            path: login.conf
+          - key: public.conf
+            path: public.conf
+    - name: nginx-hsts
+      configMap:
+        name: indramesh-nginx-validate
+        items:
+          - key: hsts.conf
+            path: hsts.conf
     - name: nginx-certs
       secret:
         secretName: indramesh-local-tls

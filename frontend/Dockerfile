@@ -1,7 +1,8 @@
 FROM node:24-alpine
 
 WORKDIR /app
-RUN apk upgrade --no-cache && chown node:node /app
+ARG APK_REFRESH=0
+RUN echo "package refresh ${APK_REFRESH}" && apk upgrade --no-cache && chown node:node /app
 
 # Phase 97 — Non-root container (CONTAINER-01, closes F-88-02-11)
 # node:22-alpine ships a built-in 'node' user at uid/gid 1000, which matches

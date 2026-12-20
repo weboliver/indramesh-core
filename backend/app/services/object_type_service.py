@@ -1,3 +1,4 @@
+import logging
 import uuid
 from typing import List, Optional
 
@@ -31,6 +32,8 @@ from app.db.redis import get_redis, get_arq_pool
 from app.services.audit_service import audit_log, model_to_dict
 from app.services.value_lock_service import assert_types_deletable
 from app.public_api.objecttype_schema_cache import purge_public_objecttype_schema_cache
+
+logger = logging.getLogger(__name__)
 
 
 class ObjectTypeNameConflict(ValueError):
@@ -181,7 +184,11 @@ async def create_object_type(
             _job_id=f"index_object_type_{db_object_type.id}_{uuid.uuid4().hex}",
         )
     except Exception:
-        pass  # Best-effort — ES indexing failures don't block the API response
+        logger.warning(
+            "object_type create: failed to enqueue search index refresh for %s",
+            db_object_type.id,
+            exc_info=True,
+        )
     result = await db.execute(
         select(ObjectType).options(selectinload(ObjectType.icon))
         .where(ObjectType.id == db_object_type.id)
@@ -460,7 +467,11 @@ async def update_object_type(
             _job_id=f"index_object_type_{object_type_id}_{uuid.uuid4().hex}",
         )
     except Exception:
-        pass
+        logger.warning(
+            "object_type update: failed to enqueue search index refresh for %s",
+            object_type_id,
+            exc_info=True,
+        )
     cache_key = build_cache_key("object_type", str(object_type_id))
     redis = await get_redis()
     await redis.delete(cache_key)
@@ -654,7 +665,11 @@ async def delete_object_type(
             _job_id=f"remove_object_type_{object_type_id}_{uuid.uuid4().hex}",
         )
     except Exception:
-        pass
+        logger.warning(
+            "object_type delete: failed to enqueue search index removal for %s",
+            object_type_id,
+            exc_info=True,
+        )
     # D-15 cascade: the type's own Object rows are gone along with their
     # ObjectValue/ObjectRef rows, so that entity family must be invalidated —
     # otherwise a 300s entity-cache entry keeps serving a deleted object/value/ref
@@ -665,5 +680,6 @@ async def delete_object_type(
     await invalidate_entity_cache("object")
     await invalidate_entity_cache("object_value")
     await invalidate_entity_cache("object_ref")
+    await invalidate_entity_cache("search")
     await purge_public_objecttype_schema_cache(descendant_type_ids)
     return True

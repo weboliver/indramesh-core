@@ -890,7 +890,7 @@ async def _upgrade_with_dir(
     name = result.name
     spec = result.manifest.database
 
-    if not migrations_dir.is_dir():
+    if not migrations_dir.is_dir():  # noqa: ASYNC240 - startup-only single stat of the plugin migrations directory
         logger.warning(
             "Plugin %r migrations dir %s does not exist", name, migrations_dir
         )

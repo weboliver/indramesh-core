@@ -43,14 +43,30 @@ def detect_delimiter(csv_content: str) -> str:
     return best if counts[best] > 0 else ","
 
 
+def status_value_id(value: ObjectValue) -> uuid.UUID | None:
+    """The Status id a STATUS value points at, or ``None``.
+
+    The canonical store is ``value_struct`` ``{"id", "name"}``; a legacy row
+    may still carry the id in ``value_simple``.
+    """
+    struct = value.value_struct if isinstance(value.value_struct, dict) else {}
+    raw = struct.get("id") or value.value_simple
+    if not raw:
+        return None
+    try:
+        return uuid.UUID(str(raw))
+    except (ValueError, AttributeError):
+        return None
+
+
 def _sanitize_csv_cell(value: str) -> str:
     """Neutralize CSV/formula injection (CWE-1236) by prefixing a leading
-    apostrophe on cell values that start with a character spreadsheet software
-    (Excel/Google Sheets) treats as a formula trigger.
+    apostrophe on values or headers that start with a character spreadsheet
+    software (Excel/Google Sheets) treats as a formula trigger.
 
-    WR-10: user-controlled text (Object.name, free-text attribute values) is
-    written as-is into export CSVs; without this, opening the export in a
-    spreadsheet app can execute attacker-controlled formulas.
+    User-controlled text (Object.name, free-text attribute values and export
+    mapping headers) is written into export CSVs; without this, opening the
+    export in a spreadsheet app can execute attacker-controlled formulas.
     """
     if value and value[0] in _FORMULA_INJECTION_PREFIXES:
         return "'" + value
@@ -121,7 +137,9 @@ class CsvExportConnector:
 
         A mapping whose attribute is not in ``attr_cache`` is skipped and
         reported; a reference attribute contributes the ``_name``/``_uuid``
-        header pair.
+        header pair. Every full header — including both reference columns —
+        passes through ``_sanitize_csv_cell`` so a user-configured column name
+        cannot become a spreadsheet formula.
         """
         sorted_mappings = sorted(field_mappings, key=lambda m: m["column_order"])
 
@@ -138,10 +156,10 @@ class CsvExportConnector:
             valid_mappings.append(mapping)
             data_type = type_cache.get(attr_id)
             if data_type == AttributeTypeDataType.REFERENCE.value:
-                headers.append(f'{mapping["csv_column"]}_name')
-                headers.append(f'{mapping["csv_column"]}_uuid')
+                headers.append(_sanitize_csv_cell(f'{mapping["csv_column"]}_name'))
+                headers.append(_sanitize_csv_cell(f'{mapping["csv_column"]}_uuid'))
             else:
-                headers.append(mapping["csv_column"])
+                headers.append(_sanitize_csv_cell(mapping["csv_column"]))
 
         return headers, valid_mappings, skipped
 
@@ -411,13 +429,14 @@ class CsvExportConnector:
                 return ""
             return val.value_datetime.isoformat()
         elif dtype == AttributeTypeDataType.STATUS.value:
-            if not val.value_simple:
-                return ""
-            try:
-                status_uuid = uuid.UUID(val.value_simple)
-            except (ValueError, AttributeError):
-                return val.value_simple
-            return status_cache.get(status_uuid, val.value_simple)
+            # The current Status name wins; the name stored with the value and
+            # then the raw text are fallbacks for a deleted Status.
+            status_uuid = status_value_id(val)
+            struct = val.value_struct if isinstance(val.value_struct, dict) else {}
+            fallback = struct.get("name") or val.value_simple or ""
+            if status_uuid is None:
+                return str(fallback)
+            return status_cache.get(status_uuid, str(fallback or status_uuid))
         elif dtype == AttributeTypeDataType.SELECT.value:
             # D-12/D-15: post-migration value_simple holds the option id —
             # resolve to the base display value via the caller-built select_cache

@@ -6,7 +6,8 @@
 //  - src/shared/plugin-runtime/host-*.js are loaded by URL from the import map
 //    in frontend/index.html (they are the bare-specifier hosts for plugin
 //    bundles) — no source file imports them, so they must be declared entries.
-//  - src/**/*.test.js are the node --test host suites run by
+//  - src/shared/lib/*.test.js and src/shared/plugin-runtime/*.test.js (plus
+//    ../plugins/*/frontend/*.test.js) are the node --test suites run by
 //    `npm run test:plugin-runtime`; without them as entries their imports
 //    (loadPluginModule, injectPluginStyles, releaseOwner, ...) look unused.
 //

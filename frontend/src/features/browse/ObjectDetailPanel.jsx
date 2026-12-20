@@ -28,7 +28,13 @@ import { Can, useCan } from '../../shared/components/Can'
 import ObjectCommentsSection from './ObjectCommentsSection'
 import ObjectFilesSection from './ObjectFilesSection'
 import ObjectHistorySection from './ObjectHistorySection'
-import { PluginSectionRegion } from '../../shared/plugin-runtime/PluginSections'
+import {
+  OnDemandSectionFrame,
+  PluginSectionLaunchers,
+  PluginSectionRegion,
+} from '../../shared/plugin-runtime/PluginSections'
+import { usePluginSections } from '../../shared/plugin-runtime/PluginProvider'
+import { splitSectionsByPresentation } from '../../shared/plugin-runtime/contribution-utils'
 import { PluginItemBadges, usePluginItemBadges } from '../../shared/plugin-runtime/PluginItemBadges'
 import { useTranslation } from 'react-i18next'
 import { interpolateDefault } from '../../shared/lib/i18n-defaults'
@@ -268,6 +274,37 @@ const ObjectDetailPanel = memo(function ObjectDetailPanel({ objectId, objectType
     return map
   }, [defaultValues])
 
+  // D-06/D-07/D-09: the on-demand section's open state is component-local and
+  // session-only, keyed by the Object it belongs to — the same identity pattern
+  // as activeSectionState below, so a stale "open" cannot fire a request for
+  // the newly selected object in the same render. Declared ABOVE the badge hook
+  // (rules of hooks and the reveal gate).
+  const [openSectionState, setOpenSectionState] = useState({ forObjectId: objectId, sectionKey: null })
+  const openSectionKey = openSectionState.forObjectId === objectId ? openSectionState.sectionKey : null
+  const prevOpenObjectIdRef = useRef(objectId)
+  useLayoutEffect(() => {
+    if (prevOpenObjectIdRef.current === objectId) return
+    prevOpenObjectIdRef.current = objectId
+    setOpenSectionState({ forObjectId: objectId, sectionKey: null })
+  }, [objectId])
+  const toggleOpenSection = (key) => setOpenSectionState((prev) => {
+    const isSameOpen = prev.forObjectId === objectId && prev.sectionKey === key
+    return isSameOpen ? { forObjectId: objectId, sectionKey: null } : { forObjectId: objectId, sectionKey: key }
+  })
+  const closeOpenSection = () => setOpenSectionState({ forObjectId: objectId, sectionKey: null })
+
+  // D-01/D-03: split the object-detail contributions once per render — inline
+  // entries keep the existing region position, on-demand entries are reachable
+  // only through the host-drawn launcher row.
+  const objectDetailSections = usePluginSections('objectDetailSections')
+  const { inline: inlineSections, onDemand: onDemandSections } = useMemo(
+    () => splitSectionsByPresentation(objectDetailSections),
+    [objectDetailSections]
+  )
+  const openOnDemandEntry = onDemandSections.find(
+    (entry) => entry.pluginName + ':' + entry.id === openSectionKey
+  )
+
   // FEEXT-01/S2: the attribute-kind batch resolves before the component's early
   // returns (rules of hooks). Ids come from the same data the rendered rows use
   // — value rows, reference rows (matched by attribute name) and the explicitly
@@ -287,7 +324,7 @@ const ObjectDetailPanel = memo(function ObjectDetailPanel({ objectId, objectType
     return ids
   }, [values, attributes, refs])
   const attributeBadgeContext = useMemo(() => ({ objectId }), [objectId])
-  const attributeBadges = usePluginItemBadges('attribute', attributeIds, attributeBadgeContext)
+  const attributeBadges = usePluginItemBadges('attribute', attributeIds, attributeBadgeContext, openSectionKey)
 
   // Shared tab-strip state driving Comments/Files/History as mutually
   // exclusive controlled panels (null | 'comments' | 'files' | 'history').
@@ -450,8 +487,11 @@ const ObjectDetailPanel = memo(function ObjectDetailPanel({ objectId, objectType
   // reference still gets a read-only `—` row; the merged list interleaves
   // those rows with the existing value rows by the shared attribute sort.
   const { scalar: unsetScalar, reference: unsetReference } = collectUnsetLockedAttributes({ attributes, values, refs })
-  const mergedRows = mergeValueAndUnsetRows(dedupedValues, unsetScalar, attributes)
-  const renderedRowCount = mergedRows.length + Object.keys(grouped).length + unsetReference.length
+  const mergedRows = mergeValueAndUnsetRows(dedupedValues, unsetScalar, attributes, {
+    refGroups: Object.entries(grouped),
+    unsetReference,
+  })
+  const renderedRowCount = mergedRows.length
 
   // Local loaded-list filtering of the inbound references surface (manifest
   // #09): the already-loaded rows are narrowed in memory by the shared
@@ -502,7 +542,21 @@ const ObjectDetailPanel = memo(function ObjectDetailPanel({ objectId, objectType
           </Button>
         </div>
         <h2 className="text-2xl font-bold tracking-tight">{obj.name}</h2>
+        <PluginSectionLaunchers
+          entries={onDemandSections}
+          openSectionKey={openSectionKey}
+          onToggle={toggleOpenSection}
+        />
       </div>
+
+      {openOnDemandEntry && (
+        <OnDemandSectionFrame
+          entry={openOnDemandEntry}
+          headingLevel="h3"
+          componentProps={{ object: obj }}
+          onClose={closeOpenSection}
+        />
+      )}
 
       <div className="rounded-lg border p-6 space-y-3">
         <h3 className="text-lg font-semibold" data-testid="attributes-section">{selectPluralKey('browse.detail.attributes_references', renderedRowCount) === 'browse.detail.attributes_references_one'
@@ -520,6 +574,58 @@ const ObjectDetailPanel = memo(function ObjectDetailPanel({ objectId, objectType
             </thead>
               <tbody>
                 {mergedRows.map((entry) => {
+                  if (entry.kind === 'ref') {
+                    const attrName = entry.name
+                    const refList = entry.refs
+                    const refAttr = entry.attribute
+                    return (
+                      <tr key={`ref-${attrName}`} className="border-b last:border-0 text-sm bg-blue-50/50 dark:bg-blue-950/20" data-testid="attribute-row">
+                        <td className="px-4 py-3">
+                          <span className="inline-flex items-center rounded bg-blue-100 dark:bg-blue-900 px-1.5 py-0.5 text-xs font-medium text-blue-700 dark:text-blue-300">
+                            {t('browse.references.ref_badge', 'Ref')}
+                          </span>
+                          {refAttr?.reference_type && <> <ReferenceTypeBadge referenceType={refAttr.reference_type} /></>}
+                          <span className="text-muted-foreground ml-1.5">{attrName}</span>
+                          <PluginItemBadges badges={attributeBadges.get(refAttr?.id)} />
+                        </td>
+                        <td className="px-4 py-3">
+                          <div className="flex items-start gap-2">
+                            <div className="min-w-0 space-y-1">
+                              {refList.map((r) => (
+                                <div key={r.id}>
+                                  <Link to={`/browse/objects/${r.to_object_id}`} className="text-primary hover:underline">
+                                    {r.to_object_name || r.to_object_id}
+                                  </Link>
+                                </div>
+                              ))}
+                            </div>
+                            {refAttr?.is_locked === true && <LockIndicator managedBy={refAttr.managed_by} />}
+                          </div>
+                        </td>
+                      </tr>
+                    )
+                  }
+                  if (entry.kind === 'unset_ref') {
+                    const attr = entry.attribute
+                    return (
+                      <tr key={`unset-ref-${attr.id}`} className="border-b last:border-0 text-sm bg-blue-50/50 dark:bg-blue-950/20" data-testid="attribute-row">
+                        <td className="px-4 py-3">
+                          <span className="inline-flex items-center rounded bg-blue-100 dark:bg-blue-900 px-1.5 py-0.5 text-xs font-medium text-blue-700 dark:text-blue-300">
+                            {t('browse.references.ref_badge', 'Ref')}
+                          </span>
+                          {attr.reference_type && <> <ReferenceTypeBadge referenceType={attr.reference_type} /></>}
+                          <span className="text-muted-foreground ml-1.5">{attr.name}</span>
+                          <PluginItemBadges badges={attributeBadges.get(attr.id)} />
+                        </td>
+                        <td className="px-4 py-3 space-y-1">
+                          <span className="inline-flex items-center gap-2">
+                            <span data-testid="unset-locked-value" className="text-muted-foreground">—</span>
+                            <LockIndicator managedBy={attr.managed_by} />
+                          </span>
+                        </td>
+                      </tr>
+                    )
+                  }
                   if (entry.kind === 'unset') {
                     const unsetAttr = entry.attribute
                     return (
@@ -610,49 +716,6 @@ const ObjectDetailPanel = memo(function ObjectDetailPanel({ objectId, objectType
                     </tr>
                   )
                 })}
-                {Object.entries(grouped).map(([attrName, refList]) => {
-                  const refAttr = attributes.find(a => a.name === attrName)
-                  return (
-                  <tr key={attrName} className="border-b last:border-0 text-sm bg-blue-50/50 dark:bg-blue-950/20" data-testid="attribute-row">
-                    <td className="px-4 py-3">
-                      <span className="inline-flex items-center rounded bg-blue-100 dark:bg-blue-900 px-1.5 py-0.5 text-xs font-medium text-blue-700 dark:text-blue-300">
-                         {t('browse.references.ref_badge', 'Ref')}
-                      </span>
-                      {refAttr?.reference_type && <> <ReferenceTypeBadge referenceType={refAttr.reference_type} /></>}
-                      <span className="text-muted-foreground ml-1.5">{attrName}</span>
-                      <PluginItemBadges badges={attributeBadges.get(refAttr?.id)} />
-                    </td>
-                    <td className="px-4 py-3 space-y-1">
-                      {refList.map((r) => (
-                        <div key={r.id}>
-                          <Link to={`/browse/objects/${r.to_object_id}`} className="text-primary hover:underline">
-                            {r.to_object_name || r.to_object_id}
-                          </Link>
-                        </div>
-                      ))}
-                      {refAttr?.is_locked === true && <LockIndicator managedBy={refAttr.managed_by} />}
-                    </td>
-                  </tr>
-                  )
-                })}
-                {unsetReference.map((attr) => (
-                  <tr key={`unset-ref-${attr.id}`} className="border-b last:border-0 text-sm bg-blue-50/50 dark:bg-blue-950/20" data-testid="attribute-row">
-                    <td className="px-4 py-3">
-                      <span className="inline-flex items-center rounded bg-blue-100 dark:bg-blue-900 px-1.5 py-0.5 text-xs font-medium text-blue-700 dark:text-blue-300">
-                        {t('browse.references.ref_badge', 'Ref')}
-                      </span>
-                      {attr.reference_type && <> <ReferenceTypeBadge referenceType={attr.reference_type} /></>}
-                      <span className="text-muted-foreground ml-1.5">{attr.name}</span>
-                      <PluginItemBadges badges={attributeBadges.get(attr.id)} />
-                    </td>
-                    <td className="px-4 py-3 space-y-1">
-                      <span className="inline-flex items-center gap-2">
-                        <span data-testid="unset-locked-value" className="text-muted-foreground">—</span>
-                        <LockIndicator managedBy={attr.managed_by} />
-                      </span>
-                    </td>
-                  </tr>
-                ))}
               </tbody>
             </Table>
         )}
@@ -736,8 +799,8 @@ const ObjectDetailPanel = memo(function ObjectDetailPanel({ objectId, objectType
             </button>
           ))}
         </div>
-        <ObjectCommentsSection objectId={objectId} active={activeSection === 'comments'} />
-        <ObjectFilesSection objectId={objectId} active={activeSection === 'files'} />
+        <ObjectCommentsSection objectId={objectId} active={activeSection === 'comments'} openSectionKey={openSectionKey} />
+        <ObjectFilesSection objectId={objectId} active={activeSection === 'files'} openSectionKey={openSectionKey} />
         <ObjectHistorySection objectId={objectId} active={activeSection === 'history'} />
       </div>
 
@@ -746,6 +809,7 @@ const ObjectDetailPanel = memo(function ObjectDetailPanel({ objectId, objectType
         headingLevel="h3"
         gapClass="space-y-4"
         componentProps={{ object: obj }}
+        entries={inlineSections}
       />
 
       <PermissionsDialog

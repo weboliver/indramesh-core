@@ -486,7 +486,9 @@ write_runtime_values() {  # write_runtime_values <tmpdir> <external_api_revision
   #   - apps.backend.llm / apps.worker.llm from LLM_PROVIDER/LLM_BASE_URL/
   #     LLM_MODEL/LLM_MODE, written only when the .env sets any of them (an
   #     empty baseUrl/mode keeps the provider preset, as on Compose; an empty
-  #     model keeps the chart default);
+  #     model keeps the chart default); allowInternal: true rides the same
+  #     runtime-values file when LLM_ALLOW_INTERNAL is exactly true — absent
+  #     leaves the chart default false (OPS-05, D-21);
   #   - networkPolicies.externalEgress from derive_external_egress.
   # Reads LLM_*_VALUE and K8S_EGRESS_ALLOW_VALUE exported by install.sh.
   # Sets RUNTIME_VALUES_FILE.
@@ -501,13 +503,16 @@ write_runtime_values() {  # write_runtime_values <tmpdir> <external_api_revision
   {
     printf 'apps:\n'
     printf '  externalApiRevision: "%s"\n' "$revision"
-    if [ -n "$provider$base_url${LLM_MODEL_VALUE:-}${LLM_MODE_VALUE:-}" ]; then
+    if [ -n "$provider$base_url${LLM_MODEL_VALUE:-}${LLM_MODE_VALUE:-}${LLM_ALLOW_INTERNAL_VALUE:-}" ]; then
       for role in backend worker; do
         printf '  %s:\n    llm:\n' "$role"
         printf '      provider: "%s"\n' "${provider:-mistral}"
         printf '      baseUrl: "%s"\n' "$base_url"
         [ -n "${LLM_MODEL_VALUE:-}" ] && printf '      model: "%s"\n' "$LLM_MODEL_VALUE"
         printf '      mode: "%s"\n' "${LLM_MODE_VALUE:-}"
+        if [ "${LLM_ALLOW_INTERNAL_VALUE:-}" = "true" ]; then
+          printf '      allowInternal: true\n'
+        fi
       done
     fi
     if [ -n "$entries" ]; then
@@ -752,7 +757,12 @@ read_endpoint_contract() {  # read_endpoint_contract <values_file> — validate 
   return 0
 }
 
-render_chart_nginx_conf() {  # render_chart_nginx_conf <helm_bin> <chart_dir> <values_file> <out_file>
+# Every file the chart's nginx ConfigMap carries, in the order the validation ConfigMap is built.
+# nginx.conf includes the four rate-limit files from /etc/nginx/limits/ and hsts.conf from
+# /etc/nginx/, so `nginx -t` can only pass when all of them are mounted beside it.
+NGINX_CHART_FILES="nginx.conf zones.conf api.conf login.conf public.conf hsts.conf"
+
+render_chart_nginx_files() {  # render_chart_nginx_files <helm_bin> <chart_dir> <values_file> <out_dir>
   # Release 1.0.1 (host-B finding): the nginx.conf Helm deploys is NOT the raw
   # chart file — templates/nginx-configmap.yaml neutralises the Grafana and
   # Headlamp proxy_pass lines to `return 404;` when their component is off (the
@@ -760,25 +770,40 @@ render_chart_nginx_conf() {  # render_chart_nginx_conf <helm_bin> <chart_dir> <v
   # `nginx -t` fail on every lean install ("host not found in upstream
   # kube-prometheus-stack-grafana…"), so the rebuild could never complete. The
   # validation input is therefore rendered from the same template with the
-  # deployed values, and the `nginx.conf: |` block (indented four spaces by the
-  # template's `indent 4`) is cut out of the rendered ConfigMap. `helm template`
-  # is offline — no cluster contact, no sudo.
-  local helm_bin="$1" chart_dir="$2" values_file="$3" out_file="$4" rendered
+  # deployed values. Release 1.0.3 (host-B finding): nginx.conf no longer stands
+  # alone — it includes limits/zones.conf, limits/{api,login,public}.conf and
+  # hsts.conf, which the same ConfigMap renders from chart values. Validating
+  # nginx.conf without them failed with `open() "/etc/nginx/limits/zones.conf"
+  # failed`. Every `  <key>: |` block (indented four spaces by the template's
+  # `indent 4`) is therefore cut out into <out_dir>/<key>. `helm template` is
+  # offline — no cluster contact, no sudo. The rendered text reaches grep and
+  # awk as a here-string, never through `printf | grep -q`: grep -q and awk's
+  # `exit` stop reading at the match, the remaining printf writes then die of
+  # SIGPIPE, and under pipefail the found block would read as missing (the
+  # nginx.conf header sits in the first few hundred bytes).
+  local helm_bin="$1" chart_dir="$2" values_file="$3" out_dir="$4" rendered key
   if ! rendered="$("$helm_bin" template "$HELM_RELEASE_NAME" "$chart_dir" -n "$HELM_NAMESPACE" \
       --values "$values_file" --show-only templates/nginx-configmap.yaml 2>&1)"; then
-    preflight_error "rebuild: rendering the chart's nginx.conf failed: $rendered"
+    preflight_error "rebuild: rendering the chart's nginx ConfigMap failed: $rendered"
     return 1
   fi
-  printf '%s\n' "$rendered" | awk '
-    found {
-      if (substr($0, 1, 4) == "    ") { print substr($0, 5); next }
-      if ($0 == "") { print ""; next }
-      exit
-    }
-    $0 == "  nginx.conf: |" { found = 1 }
-  ' > "$out_file"
-  if [ ! -s "$out_file" ]; then
-    preflight_error "rebuild: the rendered nginx-configmap carries no nginx.conf block"
+  mkdir -p "$out_dir" || return 1
+  for key in $NGINX_CHART_FILES; do
+    if ! grep -qxF "  $key: |" <<< "$rendered"; then
+      preflight_error "rebuild: the rendered nginx-configmap carries no $key block"
+      return 1
+    fi
+    awk -v header="  $key: |" '
+      found {
+        if (substr($0, 1, 4) == "    ") { print substr($0, 5); next }
+        if ($0 == "") { print ""; next }
+        exit
+      }
+      $0 == header { found = 1 }
+    ' <<< "$rendered" > "$out_dir/$key"
+  done
+  if [ ! -s "$out_dir/nginx.conf" ]; then
+    preflight_error "rebuild: the rendered nginx-configmap carries an empty nginx.conf block"
     return 1
   fi
   return 0

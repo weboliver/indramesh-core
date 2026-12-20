@@ -7,6 +7,7 @@ from starlette.exceptions import HTTPException
 from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse, Response
 
+from app.crypto import SECRET_DECRYPTION_MESSAGE, SecretDecryptionError
 from app.logging.context import get_request_state
 from app.middleware.request_context import internal_error_response
 
@@ -59,6 +60,22 @@ class ExceptionHandlerMiddleware:
                 )
             await response(scope, receive, send)
         except Exception as exc:
+            # A stored secret the configured key cannot decrypt is a bounded
+            # configuration answer: fixed detail names the cause and the
+            # diagnosis command, and one log line names the table and column.
+            # Neither the response nor the log carries a value or exception text.
+            if isinstance(exc, SecretDecryptionError):
+                logger.error(
+                    "secret decryption failed: table=%s column=%s — run "
+                    "python -m app.maintenance rotate-fernet-key --check",
+                    exc.table or "unknown",
+                    exc.column or "unknown",
+                )
+                await JSONResponse(
+                    {"detail": SECRET_DECRYPTION_MESSAGE}, status_code=500
+                )(scope, receive, send)
+                return
+
             # 331.2-13 (PERF-FIX-08): work that targets a container whose delete
             # task is active is refused with 409 at task admission. One mapping
             # for every admission surface (imports, exports, reindex, tasks).

@@ -91,6 +91,11 @@ spec:
                   key: DB_PASSWORD
             - name: DB_NAME
               value: {{ .Values.postgres.database | quote }}
+            # 335 D-09 (331.4 IN-02): `python -m app.maintenance` pins its own
+            # pool wait before `app.db` is imported, so a clear-queue that waits
+            # for a connection during a busy cut-over keeps waiting.
+            - name: MAINTENANCE_DB_POOL_TIMEOUT
+              value: {{ .Values.apps.maintenance.dbPoolTimeoutSeconds | quote }}
             # VALKEY_PASSWORD must precede VALKEY_URL: Kubernetes only expands a
             # $(VAR) reference in an env value when VAR is defined EARLIER in
             # the same env list. The password lives in the indramesh-valkey
@@ -154,6 +159,11 @@ spec:
           env:
             # Phase 298 (D-15): explicit LOG_FORMAT so the Job renders JSON.
             {{- include "indramesh.loggingEnv" . | nindent 12 }}
+            # 335 D-09 (331.4 IN-02): purge-cache touches Valkey only, but this
+            # Job still runs `python -m app.maintenance`, whose import builds the
+            # engine — so its pool wait is part of the contract. No DB_* credential.
+            - name: MAINTENANCE_DB_POOL_TIMEOUT
+              value: {{ .Values.apps.maintenance.dbPoolTimeoutSeconds | quote }}
             - name: VALKEY_PASSWORD
               valueFrom:
                 secretKeyRef:

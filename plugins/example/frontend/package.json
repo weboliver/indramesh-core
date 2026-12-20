@@ -11,10 +11,10 @@
     "verify": "node verify-bundle.mjs"
   },
   "devDependencies": {
-    "@vitejs/plugin-react": "6.0.5",
-    "postcss": "8.5.29",
-    "react": "19.2.8",
-    "react-dom": "19.2.8",
-    "vite": "8.3.5"
+    "@vitejs/plugin-react": "6.3.1",
+    "postcss": "8.5.35",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "vite": "8.4.4"
   }
 }

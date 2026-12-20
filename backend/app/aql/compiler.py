@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.aql.parser import parse
 from app.aql.errors import AQLValidationError
+from app.config import settings
 from app.aql.transformer import (
     transform,
     _tree_to_dict,
@@ -503,6 +504,7 @@ async def resolve_aql_scope(
     *,
     user_id: str | None,
     is_superuser: bool = False,
+    tree: Tree | None = None,
 ) -> AQLScope:
     """Compile an AQL query into the scope the aggregation service consumes.
 
@@ -523,17 +525,39 @@ async def resolve_aql_scope(
       sets are composed into one ``pk_filter`` with the same intersection the
       fast path applies, so a ``HAVING`` query narrows identically here.
 
+    ``tree`` is the pre-parsed query tree (the AGGREGATE statement's synthetic
+    ``query`` scope tree); when omitted, ``aql_string`` is parsed as today. A
+    tree with no children is the statement without ``WHERE``: it returns the
+    empty scope, covering the whole visible scope.
+
     ``execute_aql``, ``_execute_aql_fast_path`` and ``_resolve_branch`` stay
     untouched: this is a second entry point over the same resolution, not a
     refactor of the list path.
     """
-    tree = parse(aql_string)
+    if tree is None:
+        tree = parse(aql_string)
+    elif tree.data != "query":
+        # Defensive: the routes guarantee the root through classify_statement,
+        # so a non-query tree here is a programmer error, never user input.
+        raise AQLValidationError("resolve_aql_scope expects a query tree")
 
     role_ids = (
         await resolve_principal_roles(db, user_id, is_superuser)
         if user_id is not None
         else None
     )
+
+    if not tree.children:
+        # AGGREGATE without WHERE: the whole visible scope, no filter, no pk set.
+        return AQLScope(
+            filter_tree=None,
+            object_type_id=None,
+            object_type_ids=None,
+            candidate_object_type_ids=None,
+            pk_filter=None,
+            role_ids=role_ids,
+        )
+
     resolver = AQLResolver(
         db, user_id=user_id, is_superuser=is_superuser, role_ids=role_ids
     )
@@ -546,6 +570,18 @@ async def resolve_aql_scope(
         await _resolve_or_order_keys(tree, probe_flat, resolver)
         root_node = _ensure_filter_tree_shape(probe_flat)
         final_pks = await _resolve_branch(db, root_node, resolver)
+        # D-12: bound the PK set BEFORE it reaches the count/bucket/metric
+        # statements. ``group_objects`` runs all three under one ``pk_filter``,
+        # so an over-wide OR would make the huge ``IN (…)`` the exact cost this
+        # bound prevents. Checked after materialisation by design: it bounds the
+        # ``IN (…)`` statement, not the collection itself. The text is
+        # route-neutral because ``/aql/groups`` shares this path, and it copies
+        # the ``aql_ref_cutoff`` wording shape.
+        if len(final_pks) > settings.aql_or_pk_limit:
+            raise AQLValidationError(
+                f"The OR branches matched {len(final_pks)} objects, limit is "
+                f"{settings.aql_or_pk_limit}. Narrow the filter."
+            )
         return AQLScope(
             filter_tree=None,
             object_type_id=None,

@@ -127,6 +127,8 @@ export function useTask(id) {
     queryFn: () => api.get(`/tasks/${id}`).then(r => r.data),
     enabled: !!id,
     staleTime: 0,
+    // A deleted task answers 404 for good: retrying it only delays the page.
+    retry: (failureCount, error) => error?.response?.status !== 404 && failureCount < 3,
     refetchInterval: (query) => taskPollInterval({
       // 331.2-16 (WR-05) / 332.2 (D-13): the decision lives in the pure
       // task-poll-policy module. A 404 stops the poll, while a transient
@@ -145,7 +147,12 @@ export function useDeleteTask() {
   const qc = useQueryClient()
   return useMutation({
     mutationFn: (taskId) => api.delete(`/tasks/${taskId}`).then(r => r.data),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['tasks'] }),
+    // Drop the deleted task's own queries instead of refetching them into a
+    // 404, and refresh the lists without making the caller wait for it.
+    onSuccess: (_data, taskId) => {
+      qc.removeQueries({ queryKey: ['tasks', taskId] })
+      qc.invalidateQueries({ queryKey: ['tasks'] })
+    },
   })
 }
 export function useRetryTask() {

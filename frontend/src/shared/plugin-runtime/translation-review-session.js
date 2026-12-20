@@ -71,6 +71,10 @@ function buildRows(rows, drafts) {
 
 export function createTranslationReviewSession({ scopeRevision } = {}) {
   let state = null
+  // The dialog window's close signal and its per-window edit baselines. Both
+  // live in this closure so every scope's session carries its own state.
+  let closedHandler = null
+  let baselines = new Map()
   const listeners = new Set()
 
   function emit() {
@@ -95,7 +99,9 @@ export function createTranslationReviewSession({ scopeRevision } = {}) {
     total,
     onDraftChange,
     onDiscard,
+    onClosed,
   } = {}) {
+    if (typeof onClosed === 'function') closedHandler = onClosed
     if (incomingRevision !== scopeRevision) return false
     const normalizedRows = buildRows(rows, drafts)
     if (normalizedRows.length === 0) {
@@ -103,6 +109,13 @@ export function createTranslationReviewSession({ scopeRevision } = {}) {
       emit()
       return false
     }
+    // The value a row was first seen with in this dialog window is its edit
+    // baseline; a later publish never resets an existing one.
+    normalizedRows.forEach((row) => {
+      if (row.draft && !baselines.has(row.uiStringId)) {
+        baselines.set(row.uiStringId, row.draft.value)
+      }
+    })
     state = {
       owner,
       rows: normalizedRows,
@@ -114,9 +127,50 @@ export function createTranslationReviewSession({ scopeRevision } = {}) {
     return true
   }
 
+  function isEditedRow(row) {
+    return !!(row.draft && baselines.has(row.uiStringId) && row.draft.value !== baselines.get(row.uiStringId))
+  }
+
   function getReview() {
     if (!state) return null
-    return { owner: state.owner, rows: state.rows, drafts: getDrafts(), total: state.total }
+    return {
+      owner: state.owner,
+      rows: state.rows.map((row) => ({ ...row, edited: isEditedRow(row) })),
+      drafts: getDrafts(),
+      total: state.total,
+    }
+  }
+
+  // A new dialog window: the current values become the baselines, so only
+  // edits made from now on count as dirty.
+  function beginReviewWindow() {
+    baselines = new Map()
+    if (!state) return
+    state.rows.forEach((row) => {
+      if (row.draft) baselines.set(row.uiStringId, row.draft.value)
+    })
+  }
+
+  function getDirtyCount() {
+    if (!state) return 0
+    return state.rows.filter((row) => isEditedRow(row)).length
+  }
+
+  // The dialog's close signal. The published handler is called exactly once,
+  // even when the projection already emptied while the dialog was open.
+  function notifyClosed() {
+    const handler = closedHandler
+    closedHandler = null
+    baselines = new Map()
+    state = null
+    emit()
+    if (handler) {
+      try {
+        handler()
+      } catch {
+        // A handler throw must never break the close.
+      }
+    }
   }
 
   function getDrafts() {
@@ -176,6 +230,7 @@ export function createTranslationReviewSession({ scopeRevision } = {}) {
   }
 
   function leaveReview() {
+    baselines = new Map()
     if (!state) return
     state = null
     emit()
@@ -197,6 +252,9 @@ export function createTranslationReviewSession({ scopeRevision } = {}) {
     discardRow,
     removeRow,
     leaveReview,
+    beginReviewWindow,
+    getDirtyCount,
+    notifyClosed,
     subscribe,
   }
 }

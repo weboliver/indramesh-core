@@ -13,6 +13,7 @@ from app.plugin_system.connector_registry import (
     resolve_connector_type,
 )
 from app.schemas.crud import SourceCreate, SourceUpdate
+from app.services.endpoint_url import endpoint_url_changed
 from app.services.outbound_url_guard import (
     check_resolved_target,
     read_allow_internal_flag,
@@ -223,10 +224,7 @@ async def update_source(
     merged_config = persisted_config
     if source_update.config is not None and declaration is not None:
         merged_config = declaration.validate_config(source_update.config)
-    url_changed = (
-        source_update.source_url is not None
-        and source_update.source_url != persisted_url
-    )
+    url_changed = endpoint_url_changed(source_update.source_url, persisted_url)
     type_changed = source_update.type is not None and resolved_type != persisted_type
 
     # D-08: the internal-target waiver is a superuser grant, and a flagged row
@@ -243,9 +241,7 @@ async def update_source(
     if declaration is not None and "source" in declaration.requires_public_url:
         if url_changed or type_changed or source_update.config is not None:
             await check_resolved_target(
-                source_update.source_url
-                if source_update.source_url is not None
-                else persisted_url,
+                source_update.source_url if url_changed else persisted_url,
                 allow_internal=read_allow_internal_flag(merged_config),
             )
 
@@ -253,7 +249,7 @@ async def update_source(
         source.name = source_update.name
     if source_update.type is not None:
         source.type = resolved_type
-    if source_update.source_url is not None:
+    if url_changed:
         source.source_url = source_update.source_url
     if source_update.config is not None:
         source.config = merged_config

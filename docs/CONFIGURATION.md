@@ -53,8 +53,9 @@ in place; the procedure for upgrading a current installation is in
 | `DB_POOL_SIZE` | No | `10` | SQLAlchemy async-engine pool size. Compose and Helm pin the backend value to `10`; the worker carries no Compose pin and inherits the default, and the generated tuning overlay sets both services (see [OPERATIONS.md § Connection budget](./OPERATIONS.md#connection-budget)). |
 | `DB_MAX_OVERFLOW` | No | `20` | Connections allowed above `DB_POOL_SIZE`. |
 | `DB_POOL_RECYCLE` | No | `1800` | Seconds before a pooled connection is recycled. |
-| `DB_POOL_TIMEOUT` | No | `5` | Seconds a request waits for a pooled database connection before it is answered `503` with `Retry-After: 5`. Applies to the backend process only. |
+| `DB_POOL_TIMEOUT` | No | `5` (kept after the 2026-12-01 round of 5, 10, 20 and 30 s, in which no stage up to 100 users reached the wait; see [OPERATIONS.md](./OPERATIONS.md)) | Seconds a request waits for a pooled database connection before it is answered `503` with `Retry-After: 5`. Applies to every process that imports `app.db`; the worker and the maintenance entrypoints pin their own value (`WORKER_DB_POOL_TIMEOUT`, `MAINTENANCE_DB_POOL_TIMEOUT`) before that import. A non-integer, empty, zero or negative value falls back to this default with one warning that names the variable. |
 | `WORKER_DB_POOL_TIMEOUT` | No | `30` | Seconds an ARQ worker job waits for a pooled database connection. `app.worker_entry` sets it in the worker process and it wins over `DB_POOL_TIMEOUT` there. |
+| `MAINTENANCE_DB_POOL_TIMEOUT` | No | `30` | Seconds a `python -m app.maintenance` process (including the Compose `cutover` service and both Helm maintenance Jobs) waits for a pooled connection. Pinned by `app.maintenance.__main__` before `app.db` is imported; settable through `apps.maintenance.dbPoolTimeoutSeconds` in the chart. |
 | `DB_POOL_PRE_PING` | No | `true` | Enables connection validation before pool checkout. |
 | `PLUGIN_DB_USER` | Conditional | `indramesh_plugin` when a password is configured | Dedicated plugin migration login role, separate from the runtime `DB_APP_USER` and from `DB_USER`. Must match `^[A-Za-z_][A-Za-z0-9_]{0,62}$`. Setting a user without a password aborts deployment. |
 | `PLUGIN_DB_PASSWORD` | **For restricted plugin migrations** | unset | Password for the dedicated migration role. The shipped Jira plugin requires this boundary; both credentials absent allow only plugins that do not require a restricted role to use the privileged fallback. |
@@ -80,12 +81,12 @@ in place; the procedure for upgrading a current installation is in
 | `COOKIE_SECURE` | No | unset: `always` under `ENVIRONMENT=production`, otherwise `auto` | `Secure` flag of the `indramesh_refresh` cookie. Accepted values: `auto` follows the request scheme (what the plain-HTTP E2E path needs), `always` forces the flag even when the backend sees HTTP, `never` is the explicit opt-out. An empty or unrecognised value is treated as unset, so it can never weaken to `never`. The Kubernetes chart sets it explicitly through `apps.backend.cookieSecure` (default `always`); `.env.example` carries the key as a comment only so no install is pinned to a mode. The default Compose stack redirects :80 to HTTPS (`nginx/nginx.conf`), so `always` is safe there; an install that terminates TLS in front of an unrecognised proxy, or a developer stack reached over plain HTTP on a non-loopback host, sets `COOKIE_SECURE=auto` explicitly. |
 | `VITE_ENVIRONMENT` | No | `production` in the Compose base build | Frontend build-time flag, read as the build argument of `deploy/k8s-images/frontend/Dockerfile` — the same Dockerfile the Kubernetes release builds. The Compose base stack sets it to `production`, the development overlay to `development`. It is statically embedded by Vite, not read at runtime. |
 | `JWT_SECRET_KEY` | **Yes** | — | HS256 JWT signing secret, at least **32 characters**. The backend refuses an absent, empty or shorter value at startup with `RuntimeError` (see [Required vs Optional Settings](#required-vs-optional-settings)). |
-| `FERNET_KEY` | **Yes** | — | Fernet key used to encrypt service-account bearer tokens and plugin secret configuration fields. It must be a valid Fernet key; retain it to decrypt existing stored ciphertext. |
+| `FERNET_KEY` | **Yes** | — | Fernet key used to encrypt service-account bearer tokens and plugin secret configuration fields. It must be a valid Fernet key; retain it to decrypt existing stored ciphertext. It is custody material and is never part of a backup set — see [OPERATIONS.md § Custody of the encryption key](./OPERATIONS.md#custody-of-the-encryption-key). |
 | `FERNET_KEY_OLD` | No | unset | The previous `FERNET_KEY`, held only while a key rotation runs. When set, new writes use `FERNET_KEY` while values encrypted under the old key stay readable. It must be a valid Fernet key; an invalid value aborts startup. Remove it once `python -m app.maintenance rotate-fernet-key` exits `0` — see [DEPLOYMENT.md § Fernet Key Rotation](./DEPLOYMENT.md#fernet-key-rotation). |
 | `CORS_ALLOWED_ORIGINS` | **Yes** | — | Comma-separated trusted origins. It cannot be empty or include `*`. |
-| `NGINX_TRUSTED_IP` | **Yes** | `172.28.0.10` (Compose) | Trusted proxy address for Uvicorn `ProxyHeadersMiddleware`, and the static `ipv4_address` Compose assigns to `nginx`. One variable feeds both, so they cannot drift; Helm defaults to the cluster pod CIDR in `apps.backend.nginxTrustedIp`. That Helm default trusts every pod as a proxy, so the real boundary is the chart's `allow-backend-ingress` NetworkPolicy: outside nginx only the frontend init wait, the smoke-test hook and the monitoring Prometheus reach `backend:8000`. Disabling `networkPolicies.enabled` removes that gate and lets any pod in the range choose its own client address (the key of the public per-IP limits and of the logged request address), so narrow the value to the actual proxy source first; on a real cluster set the front-door address (`/32`) instead of the pod range. |
+| `NGINX_TRUSTED_IP` | **Yes** | `172.28.0.10` (Compose) | Trusted proxy address for Uvicorn `ProxyHeadersMiddleware`, and the static `ipv4_address` Compose assigns to `nginx`. One variable feeds both, so they cannot drift; Helm defaults to the cluster pod CIDR in `apps.backend.nginxTrustedIp`. The nginx edge itself trusts its front door (the Traefik pod range) through `apps.nginx.trustedProxyCidrs`, rendered into `set_real_ip_from` and defaulting to the same pod CIDR. That Helm default trusts every pod as a proxy, so the real boundary is the chart's `allow-backend-ingress` NetworkPolicy: outside nginx only the frontend init wait, the smoke-test hook and the monitoring Prometheus reach `backend:8000`. Disabling `networkPolicies.enabled` removes that gate and lets any pod in the range choose its own client address (the key of the public per-IP limits and of the logged request address), so narrow the value to the actual proxy source first; on a real cluster set the front-door address (`/32`) instead of the pod range. |
 | `INDRAMESH_RUNTIME_MODE` | Deployment-managed | — | Must be `compose` or `kubernetes`; other values fail closed. Compose injects `compose`; the Helm helper injects `kubernetes`. |
-| `ADMIN_PASSWORD` | **Yes** | — | Initial `admin` password, required in every runtime mode (Compose guards it with `${ADMIN_PASSWORD:?…}`). It is used **only** when the admin user is first created on a fresh database; changing it later has no effect. The installer generates and prints it once. |
+| `ADMIN_PASSWORD` | **Yes** | — | Initial `admin` password, required in every runtime mode (Compose guards it with `${ADMIN_PASSWORD:?…}`). It is used **only** when the admin user is first created on a fresh database; changing it later has no effect. Values longer than 72 UTF-8 bytes abort startup (the bcrypt limit). The installer generates and prints it once. |
 | `GRAFANA_ADMIN_PASSWORD` | **For the `observability` profile** | generated | Admin password of the optional Compose Grafana. The installer owns it: it appends the key to a fresh and to an existing `.env` and fills it with a generated value from the same alphabet as `ADMIN_PASSWORD`. Compose passes it as `GF_SECURITY_ADMIN_PASSWORD`; an empty or absent value makes the container exit 1 with a message naming the variable, so the image default never serves. The value is honoured only while the `admin` account is still the image default — changing it later does not re-password an initialised `grafana_data` volume. `.env.example` carries the key as a **comment only** (every active assignment there is a required schema key for a k3s install); the installer's append is what puts the active line into `.env`. |
 | `RATE_LIMIT_ENABLED` | No | `true` | Enables the global SlowAPI limiter. The login limiter remains enabled regardless. `.env.example` sets it to `false` for development/testing. |
 | `PUBLIC_API_RATE_LIMIT` | No | `200/minute` | Default public API per-token limit. Also the fallback default for `RATE_LIMIT_GLOBAL`. |
@@ -96,14 +97,15 @@ in place; the procedure for upgrading a current installation is in
 | `RATE_LIMIT_PASSWORD_CHANGE` | No | `5/minute` | Limit for `POST /api/v1/users/me/change-password`. |
 | `RATE_LIMIT_FALLBACK` | No | `50/minute` | In-memory fallback limit when the cache storage is unavailable. |
 | `RATE_LIMIT_STORAGE_URI` | No | `VALKEY_URL` | SlowAPI counter-storage URL override. |
-| `MAX_CONTENT_LENGTH` | Fixed limit — not an environment variable | `1048576` (1 MiB) | Request-body ceiling enforced by `MaximumBodySizeMiddleware` (`backend/app/middleware/body_limit.py`). It counts the bytes actually received, so a chunked body or a body without a `Content-Length` header is bounded as well: more than 1 048 576 received bytes answers `413 {"detail": "Request body too large"}`. A `Content-Length` value that is not ASCII digits answers `400 {"detail": "Invalid Content-Length"}` before any integer conversion. The three exempt POST paths are `/api/v1/objects/{object_id}/files/upload`, `/api/v1/imports/csv/upload` and `/api/v1/import-definitions/{definition_id}/folder-files`; their own handler-side counters stay authoritative. Nginx's `client_max_body_size 1m` is a twin limit at the edge, not the authoritative one. |
+| `MAX_CONTENT_LENGTH` | Fixed limit — not an environment variable | `1048576` (1 MiB) | Request-body ceiling enforced by `MaximumBodySizeMiddleware` (`backend/app/middleware/body_limit.py`). It counts the bytes actually received, so a chunked body or a body without a `Content-Length` header is bounded as well: more than 1 048 576 received bytes answers `413 {"detail": "Request body too large"}`. A `Content-Length` value that is not ASCII digits answers `400 {"detail": "Invalid Content-Length"}` before any integer conversion. The three exempt POST paths are `/api/v1/objects/{object_id}/files/upload`, `/api/v1/imports/csv/upload` and `/api/v1/import-definitions/{definition_id}/folder-files`; their own handler-side counters stay authoritative. Nginx's `client_max_body_size 1m` is a twin limit at the edge, not the authoritative one; each of the three exempt POST paths carries its own gateway bound of `64m` in `nginx/nginx.conf` and `deploy/helm/indramesh/nginx.conf`. |
 | `MAX_TOKEN_AGE_SECONDS` | No | disabled | Optional absolute token-age limit in seconds in addition to JWT expiration. |
 | `CLOCK_SKEW_TOLERANCE_SECONDS` | No | `10` | JWT `nbf` validation tolerance in seconds. |
 | `LLM_API_KEY` | No | unset | Enables the optional LLM client when non-empty. |
 | `LLM_PROVIDER` | No | `mistral` | Provider preset that supplies the default base URL and structured mode: `mistral`, `openai`, or `openai_compatible` (which requires an explicit `LLM_BASE_URL`). |
-| `LLM_BASE_URL` | No | unset — the provider preset supplies it | Optional endpoint override for the OpenAI-compatible client; it must include the `/v1` suffix. On Kubernetes the installer carries the `.env` value into the chart (see [Outbound connections on Kubernetes](#outbound-connections-on-kubernetes)). |
+| `LLM_BASE_URL` | No | unset — the provider preset supplies it | Optional endpoint override for the OpenAI-compatible client; it must include the `/v1` suffix. A private address — a private DNS answer, `localhost`, or a private-IP literal — is refused when the client is built unless `LLM_ALLOW_INTERNAL=true`; the opt-in is exactly what makes the documented local-LLM install (Ollama or vLLM on the host or LAN) work. The refusal names the variable and the remedy, never the endpoint. On Kubernetes the installer carries the `.env` value into the chart (see [Outbound connections on Kubernetes](#outbound-connections-on-kubernetes)). |
 | `LLM_MODEL` | — | no default — required for a working client | Bare model id (for example `mistral-small-latest`); a legacy `mistral/` provider prefix is rejected loudly, never silently split. |
 | `LLM_MODE` | No | provider preset (`mistral` → `json_schema`, `openai` → `tools`) | Structured-output mode override: `tools`, `json_schema`, `json`, or `md_json`. |
+| `LLM_ALLOW_INTERNAL` | No | `false` | Explicit opt-in for an internal `LLM_BASE_URL` (Ollama or vLLM on the host or LAN, for example `http://localhost:11434/v1` or `http://10.0.0.5:11434/v1`). It admits `localhost`/`.localhost` and private-IP literals and waives the resolved-address check. It does **not** waive the scheme check (only `http`/`https`), the missing-host check, or the link-local/metadata class (`169.254.0.0/16`, `fe80::/10`, including their `::ffff:` mapped forms), the unspecified address (`0.0.0.0`, `::`) or multicast literals — a cloud metadata endpoint is not an internal LLM endpoint. Without the flag a private `LLM_BASE_URL` is refused at client build. On Kubernetes a private endpoint needs this **and** its egress entry. |
 | `K8S_EGRESS_ALLOW` | No | unset | Kubernetes only: extra outbound targets for the backend and worker, as comma-separated `IP[/len]:port` entries (for example `10.0.5.20/32:8080` for an on-prem Jira). See [Outbound connections on Kubernetes](#outbound-connections-on-kubernetes). Compose ignores it. |
 | `GRAPHQL_MAX_DEPTH` | No | `15` | Maximum GraphQL query nesting depth. Must be at least `1`. |
 | `GRAPHQL_MAX_TOKENS` | No | `2000` | Maximum GraphQL document size in tokens; a larger document is rejected before execution. Must be at least `1`. |
@@ -114,16 +116,19 @@ in place; the procedure for upgrading a current installation is in
 | `GRAPHQL_EXECUTION_TIMEOUT` | No | `10.0` | Wall-clock backstop for one GraphQL operation, in **seconds**. Must be greater than `0` and must exceed `GRAPHQL_STATEMENT_TIMEOUT` — a pairing that does not is rejected at startup instead of starting silently; both bounds stay under nginx's 60 s read timeout. The OpenSearch search read bound is half this value, capped at 5 s. |
 | `AQL_REF_CUTOFF` | No | `10000` | Maximum nested reference keys resolved in one AQL filter branch. |
 | `AQL_MULTI_TYPE_CUTOFF` | No | `25` | Maximum ObjectTypes an AQL attribute-name condition may match. |
+| `AQL_STATEMENT_TIMEOUT` | No | `5000` | Postgres `statement_timeout` for the two aggregation routes (`POST /aql/groups` and `POST /aql/aggregate`), in **milliseconds**. Must be at least `1`. `/aql/objects` carries no statement timeout. |
+| `AQL_EXECUTION_TIMEOUT` | No | `10.0` | Wall-clock backstop for one aggregation statement, in **seconds**. Must be greater than `0` and must exceed `AQL_STATEMENT_TIMEOUT` — a pairing that does not is rejected at startup instead of starting silently; both bounds stay under nginx's 60 s read timeout. |
+| `AQL_OR_PK_LIMIT` | No | `1000` | Maximum materialised PK set an OR-path aggregate may hand to the count/bucket/metric statements. Must be at least `1`. Measured from the 1M aggregate-cost evidence: the tool's timeout fallback derived `4986`; the shipped default is the user-chosen conservative `1000` (2026-12-16 decision), accepting the known OR-path limitation for this release. |
 | `OBJECT_TYPE_GRAPH_CUTOFF` | No | `50` | Maximum nodes returned by an ObjectType relationship graph. |
 | `OBJECT_GRAPH_CUTOFF` | No | `50` | Maximum nodes returned by an Object relationship graph. |
 | `EXPORT_ROOT` | No | `/tmp/exports` | Allow-listed root for CSV export downloads. Compose and Helm mount/set this path. |
 | `IMPORT_ROOT` | No | `/tmp/imports` | Allow-listed root for import-definition folders. Compose sets `/tmp/imports`; Helm sets `/data/imports/folders`, inside the `imports-storage` claim both the backend and worker mount at `/data/imports`. |
 | `IMPORT_UPLOAD_DIR` | No | OS temporary directory | Directory for uploaded CSV files. It must be shared by backend and worker; Compose and Helm use `/data/imports`. |
-| `IMPORT_MAX_FILE_SIZE` | No | `52428800` | Maximum CSV-upload size in bytes (50 MiB), enforced by the upload handlers for both import routes. Nginx allows a bounded `64 MiB` body for those two `POST` paths, so raising this past 64 MiB also means raising `client_max_body_size` in `nginx/nginx.conf` and `deploy/helm/indramesh/nginx.conf`. |
+| `IMPORT_MAX_FILE_SIZE` | No | `52428800` | Maximum CSV-upload size in bytes (50 MiB), enforced by the upload handlers for both import routes. Nginx allows a bounded `64 MiB` body for those two `POST` paths, so raising this past 64 MiB also means raising `client_max_body_size` in `nginx/nginx.conf` and `deploy/helm/indramesh/nginx.conf`. The same operator rule applies to the `object_file_max_size_mb` setting (default `50` MB, maximum `2048` MB): the object-upload location carries `64m`, so raising that setting past 64 MB means raising the gateway bound in both files as well. |
 | `UI_TRANSLATION_EXPORT_ROOT` | No | `/workspace/frontend-locales` | Filesystem export root for UI translation dictionaries. The Compose backend sets and mounts it. |
 | `ARQ_JOB_TIMEOUT_SECONDS` | No | `1800` | ARQ job timeout in seconds. `0` maps to `86400` seconds. |
 | `ARQ_MAX_JOBS` | No | `10` | How many ARQ jobs one worker process runs concurrently — the worker's copy of the queue pool. Allowed `1`–`100`; a non-numeric or out-of-range value logs one warning and falls back to `10`. Read once at worker start, so a change needs a worker restart. The generated tuning overlay sets it for the worker (see [OPERATIONS.md § Host Tuning (optional)](#host-tuning-optional)). |
-| `BACKEND_WORKERS` | No | `1` | Number of backend Uvicorn processes. Allowed `1`–`4`; any other value logs one warning and falls back to `1`. Only the non-reload branch of `backend/start.sh` starts several processes, so the development stack keeps one. Every process holds its own connection pool: raise this only together with the pool the tuning tool proposes (see [OPERATIONS.md § Connection budget](./OPERATIONS.md#connection-budget)). |
+| `BACKEND_WORKERS` | No | `1` | Number of backend Uvicorn processes. Allowed `1`–`4`; any other value logs one warning and falls back to `1`. Only the non-reload branch of `backend/start.sh` starts several processes, so the development stack keeps one. Every process holds its own connection pool: raise this only together with the pool the tuning tool proposes (see [OPERATIONS.md § Connection budget](./OPERATIONS.md#connection-budget)). Four processes served about twice the requests of one in the 2026-12-01 measurement. |
 | `DOCKER_SOCKET_PATH` | No | `/var/run/docker.sock` | Legacy Compose-mode log-discovery socket. Core no longer reads it (Phase 305): the log stack mounts the read-only `docker-socket-proxy` for Alloy instead, and the Compose `backend` block is deliberately kept free of the raw socket. |
 | `KUBERNETES_SERVICE_HOST` / `KUBERNETES_SERVICE_PORT` | Kubernetes-injected | port `443` | In-cluster Kubernetes API connection settings. The log collector (Alloy) uses them to tail pod logs, not the backend or worker. |
 | `SLOW_REQUEST_THRESHOLD_MS` | No | `500` | Request-duration threshold for development-mode slow-request logging. |
@@ -189,6 +194,7 @@ seed row and no migration to run.
 
 | Key | Unit | Default | Range | Effect |
 |---|---|---|---|---|
+| `object_file_max_size_mb` | megabytes per file | `50` | `1`–`2048` | Per-file ceiling the object-file upload relay counts against. It is resolved per upload, so a change applies without a restart. A stored value outside the range falls back to the default instead of being honoured. nginx accepts a `64m` body at the edge for this route — deliberately above the default and the 2048 MB maximum — so raising this setting past 64 MB also means raising `client_max_body_size` in `nginx/nginx.conf` and `deploy/helm/indramesh/nginx.conf`. |
 | `import.job_timeout_seconds` | whole seconds | `1800` | `60`–`86400` | Maximum run time of one CSV import job. It is read when the job starts, so a change applies to the next job without a restart. A run that reaches the limit stops at the next block boundary and the task ends `FAILED` naming the key. |
 | `index.outbox_bundle_size` | outbox rows per ARQ job | `500` | `1`–`5000` | How many staged outbox rows one `index_objects_bundle_job` carries. It is read once per imported block, so a change applies to the next block without a restart. A row keeps its own outcome either way: one document the search backend rejects ends `FAILED` on its own row while the rest of its bundle ends `DONE`. |
 | `index.outbox_retention_days` | days | `7` | `1`–`365` | How long a finished (`DONE`) outbox row stays before the scheduled hourly purge deletes it. `FAILED` rows are never deleted, and neither are `PENDING`/`ENQUEUED` rows or a `DONE` row without a processing time — those are evidence or still owed work. It is read per purge run, so a change applies to the next run without a restart. |
@@ -206,11 +212,11 @@ import jobs finish or cancel them first
 
 ## Container Images and Server-Level Settings
 
-### The database image and its two baked settings
+### The database image and its baked settings
 
 Both install paths run the repository's own PostgreSQL image, built from
 `deploy/k8s-images/stateful/postgres/Dockerfile`: the unchanged `postgres:18.7-alpine` base line with
-Apache AGE and pgvector compiled from pinned sources, plus two server settings baked into the image.
+Apache AGE and pgvector compiled from pinned sources, plus three server settings baked into the image.
 The Compose service and the chart both run it under the project's phase tag, so both paths use the
 same image.
 
@@ -218,6 +224,7 @@ same image.
 |---|---|---|
 | `shared_preload_libraries` | contains `age` | Preloads the graph extension. An operator-configured entry (for example `pg_stat_statements`) is merged, never replaced. |
 | `wal_level` | `logical` | Enforced on every start. |
+| `max_connections` | at least `120` | A floor, applied on every start: a missing or lower value becomes `120`, a higher one (for example from `./optimization.sh --apply`) is kept. PostgreSQL's own default of 100 leaves too little headroom for one backend process, the worker and the reserved tooling slots. More backend processes need more; `optimization.sh` derives that budget. |
 
 Facts an operator needs before changing anything:
 
@@ -322,7 +329,8 @@ For a direct backend run, the following values must be present before applicatio
 `INDRAMESH_RUNTIME_MODE` must resolve to exactly `compose` or `kubernetes`; Compose and Helm
 provide it rather than relying on `.env`. `ADMIN_PASSWORD` is required in **every** runtime mode:
 Compose guards it with `${ADMIN_PASSWORD:?…}` and the backend fails closed in Compose and Kubernetes
-alike. The database, Valkey, OpenSearch, frontend port, and backend port settings are
+alike. `ADMIN_PASSWORD` longer than 72 UTF-8 bytes is refused at startup with the same message in
+Compose and Kubernetes (bcrypt reads at most 72 bytes and rejects a longer password). The database, Valkey, OpenSearch, frontend port, and backend port settings are
 required for a functioning Compose stack; use the values in `.env.example` as the local baseline.
 
 Startup validation is implemented in `backend/app/main.py`,
@@ -336,7 +344,7 @@ Startup validation is implemented in `backend/app/main.py`,
 | `CORS_ALLOWED_ORIGINS` | Missing value: `CORS_ALLOWED_ORIGINS environment variable is required but not set.` Empty parsed list is also rejected; a wildcard produces `CORS_ALLOWED_ORIGINS must not contain '*'.` |
 | `NGINX_TRUSTED_IP` | `NGINX_TRUSTED_IP environment variable is required but not set.` |
 | `INDRAMESH_RUNTIME_MODE` | `INDRAMESH_RUNTIME_MODE must be 'compose' or 'kubernetes' ...` |
-| `ADMIN_PASSWORD` | Initial-user creation fails closed when it is missing or empty, in every runtime mode, naming `ADMIN_PASSWORD` and the `.env`/Secret source. Setting it does not reset an existing admin password. |
+| `ADMIN_PASSWORD` | Initial-user creation fails closed when it is missing or empty, or when it is longer than 72 UTF-8 bytes, in every runtime mode (same message in Compose and Kubernetes), naming `ADMIN_PASSWORD`, the 72-byte limit and the `.env`/Secret source. Setting it does not reset an existing admin password. |
 
 `AppSettings` validates GraphQL depth and all numeric AQL/graph cutoffs as integers at least `1`.
 An invalid value raises a Pydantic validation error when settings are constructed. CORS validation
@@ -479,7 +487,9 @@ under arrays or schema composition and literal-dot property names are rejected r
 silently persisted unencrypted; `$ref` schemas are also rejected by the config validator.
 
 Do not change `FERNET_KEY` casually: existing plugin and service-account ciphertext depends on it.
-An undecryptable plugin value becomes `[INVALID_TOKEN]`, not a recovered credential. A real change
+An undecryptable plugin or service-account value fails loudly: reading it answers a bounded
+decryption error naming the cause and `python -m app.maintenance rotate-fernet-key --check`, and
+saving a plugin config whose stored secret cannot be decrypted is refused. A real change
 is a rotation, not an edit: follow [Fernet Key Rotation](./DEPLOYMENT.md#fernet-key-rotation), which
 keeps the old key readable under `FERNET_KEY_OLD` until
 `python -m app.maintenance rotate-fernet-key` exits `0`. The Jira
@@ -555,12 +565,24 @@ Jira instances the Jira plugin talks to — it ships two rules:
     `K8S_EGRESS_ALLOW=10.0.5.20/32:8080`. Several entries are comma-separated.
   - When `LLM_BASE_URL` points at a private address (a local Ollama or vLLM server, for example
     `http://192.168.1.50:11434/v1`), or at a public address on a port other than 443, the
-    installer resolves the host and adds the matching `/32` entry itself.
+    installer resolves the host and adds the matching `/32` entry itself. The operator must also
+    set `LLM_ALLOW_INTERNAL=true` in the same `.env`: the client refuses the private address
+    otherwise. The opt-in rides the installer's runtime values into both the backend and the
+    worker, so no separate Helm flag is needed.
 
 A NetworkPolicy matches IP addresses, not host names. A host that resolves only inside the cluster
 (a Service such as `ollama.ai.svc.cluster.local`) cannot be resolved by the installer: add its pod
 or Service range to `K8S_EGRESS_ALLOW`. Rerun `./install_indramesh_k8s.sh` after changing any of
 these values.
+
+When an `HTTP(S)_PROXY`/`ALL_PROXY` from the environment applies to the target (and `NO_PROXY`
+does not exempt it), connector requests go through that proxy without the address pin — but the
+connector still runs its connect-time verdict, which resolves the host locally and refuses a
+non-public or unanswerable answer. An installation whose only route to Jira is the proxy must
+therefore still resolve the Jira host to a public address locally; the proxy is the egress
+control point, not a waiver of the address predicate. The LLM client is the one caller that skips
+its resolved-address check when a proxy applies (the proxy resolves the target); its literal
+checks still run.
 
 A missing rule shows up as a connection failure: the Jira connection test reports "Jira could not
 be reached." and the LLM status reports an unreachable provider or a timeout. On Kubernetes both

@@ -40,38 +40,38 @@ version can move without a change to the declared set.
 
 | Package | Version | License |
 |---|---|---|
-| alembic | 1.19.0 | MIT |
+| alembic | 1.20.1 | MIT |
 | APScheduler | 3.11.3 | MIT |
 | arq | 0.28.0 | MIT |
 | asyncpg | 0.31.0 | Apache-2.0 |
-| bcrypt | 4.3.0 | Apache-2.0 |
+| bcrypt | 5.1.0 | Apache-2.0 |
 | bleach | 6.4.0 | Apache-2.0 |
-| cron_descriptor | 2.1.0 | MIT |
+| cron_descriptor | 2.3.20 | MIT |
 | cryptography | 50.0.2 | Apache-2.0 OR BSD-3-Clause |
-| fastapi | 0.141.1 | MIT |
-| graphql-core | 3.3.1 | MIT |
+| fastapi | 0.168.1 | MIT |
+| graphql-core | 3.3.2 | MIT |
 | httpx | 0.28.1 | BSD-3-Clause |
-| instructor | 1.15.4 | MIT |
+| instructor | 1.18.0 | MIT |
 | jsonschema | 4.26.0 | MIT |
 | lark | 1.3.1 | MIT |
 | openai | 2.54.0 | Apache-2.0 |
 | opensearch-py | 3.2.0 | Apache-2.0 |
-| prometheus-fastapi-instrumentator | 8.1.0 | ISC |
-| psycopg2-binary | 2.9.12 | LGPL with exceptions |
-| pydantic | 2.13.4 | MIT |
-| pydantic-settings | 2.14.2 | MIT |
+| prometheus-fastapi-instrumentator | 8.1.1 | ISC |
+| psycopg2-binary | 2.9.13 | LGPL with exceptions |
+| pydantic | 2.14.4 | MIT |
+| pydantic-settings | 2.16.4 | MIT |
 | PyJWT | 2.15.1 | MIT |
-| python-dotenv | 1.2.2 | BSD-3-Clause |
+| python-dotenv | 1.2.4 | BSD-3-Clause |
 | python-multipart | 0.0.32 | Apache-2.0 |
-| pytz | 2026.3.post1 | MIT |
+| pytz | 2026.6 | MIT |
 | redis | 5.3.1 | MIT |
-| secure | 2.0.1 | MIT |
+| secure | 2.0.2 | MIT |
 | slowapi | 0.1.10 | MIT |
 | SQLAlchemy | 2.0.51 | MIT |
-| starlette | 1.4.0 | BSD-3-Clause |
+| starlette | 1.11.2 | BSD-3-Clause |
 | strawberry-graphql | 0.335.0 | MIT |
 | structlog | 26.1.0 | MIT OR Apache-2.0 |
-| uvicorn | 0.52.1 | BSD-3-Clause |
+| uvicorn | 0.52.4 | BSD-3-Clause |
 
 ## Frontend (JavaScript/npm)
 
@@ -80,24 +80,24 @@ The direct production dependencies declared in the `dependencies` section of
 
 | Package | Version | License |
 |---|---|---|
-| @dagrejs/dagre | 3.1.0 | MIT |
-| @tanstack/react-query | 5.101.4 | MIT |
-| @xyflow/react | 12.11.2 | MIT |
-| axios | 1.20.0 | MIT |
+| @dagrejs/dagre | 3.1.5 | MIT |
+| @tanstack/react-query | 5.108.7 | MIT |
+| @xyflow/react | 12.12.1 | MIT |
+| axios | 1.22.0 | MIT |
 | clsx | 2.1.1 | MIT |
-| dompurify | 3.4.17 | MPL-2.0 OR Apache-2.0 |
+| dompurify | 3.5.1 | MPL-2.0 OR Apache-2.0 |
 | fuse.js | 7.4.2 | Apache-2.0 |
-| graphql | 16.14.2 (declared: ^16.9.0) | MIT |
-| i18next | 26.3.6 | MIT |
-| lucide-react | 1.28.0 | ISC |
-| markdown-it | 15.0.3 | MIT |
-| react | 19.2.8 | MIT |
-| react-colorful | 5.7.0 | MIT |
-| react-day-picker | 10.0.1 | MIT |
-| react-dom | 19.2.8 | MIT |
-| react-i18next | 17.0.11 | MIT |
-| react-router-dom | 7.18.2 | MIT |
-| tailwind-merge | 3.6.0 | MIT |
+| graphql | 16.15.0 | MIT |
+| i18next | 26.7.2 | MIT |
+| lucide-react | 1.92.0 | ISC |
+| markdown-it | 15.1.1 | MIT |
+| react | 19.3.1 | MIT |
+| react-colorful | 5.9.0 | MIT |
+| react-day-picker | 10.0.3 | MIT |
+| react-dom | 19.3.1 | MIT |
+| react-i18next | 17.1.13 | MIT |
+| react-router-dom | 7.18.8 (declared: ^7.18.4) | MIT |
+| tailwind-merge | 3.7.3 | MIT |
 | web-vitals | 5.3.0 | Apache-2.0 |
 
 ## Infrastructure (Docker images, not distributed with this repository)
@@ -110,9 +110,11 @@ Compose image cannot reach the published tree with a guessed license.
 
 | Image | License |
 |---|---|
-| grafana/loki:3.7.10 | AGPL-3.0 |
-| grafana/alloy:v1.21.3 | Apache-2.0 |
-| grafana/grafana:13.2.6 | AGPL-3.0 |
+| rclone/rclone:1.76.1@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134 | MIT |
+| grafana/loki:3.7.11 | AGPL-3.0 |
+| grafana/alloy:v1.23.0 | Apache-2.0 |
+| ghcr.io/tecnativa/docker-socket-proxy:3.4@sha256:0467aabfeed03217eda01a041ac7b207d764370658c6f3e1d48a08cbe2d8204d | Apache-2.0 |
+| grafana/grafana:13.2.7 | AGPL-3.0 |
 
 ## Own stateful images from this repository
 
@@ -144,7 +146,7 @@ image:
 
 | Component | Version (pinned) | License |
 |---|---|---|
-| Valkey | 9.1.4 (`valkey/valkey:9.1.4-alpine` base image) | BSD-3-Clause |
+| Valkey | 9.2.2 (`valkey/valkey:9.2.2-alpine` base image) | BSD-3-Clause |
 
 ## Own frontend image from this repository
 
@@ -176,20 +178,6 @@ The base the shipped image actually runs on is:
 | Component | Version (pinned) | License |
 |---|---|---|
 | Nginx | 1.30.7 (`nginx:1.30.7-alpine` runtime stage) | BSD-2-Clause |
-
-## Own Docker socket proxy image from this repository
-
-`docker-compose.yml`'s `docker-socket-proxy` service builds `indramesh-docker-socket-proxy` from
-`deploy/docker-images/docker-socket-proxy/Dockerfile` - a Compose-only wrapper (no Kubernetes path
-runs a socket proxy). The wrapper only applies `apk upgrade --no-cache` on top of the pinned
-upstream base; the entrypoint, user, configuration and API-section grants are the upstream
-image's own.
-
-The base the shipped image actually runs on is:
-
-| Component | Version (pinned) | License |
-|---|---|---|
-| Docker-socket-proxy | v0.5.0 (`ghcr.io/tecnativa/docker-socket-proxy:v0.5.0` runtime stage) | Apache-2.0 |
 
 ## Kubernetes Deployment Infrastructure
 

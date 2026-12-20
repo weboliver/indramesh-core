@@ -58,7 +58,7 @@ function useObjectComments(objectId, order, enabled) {
 // resolved author display names (D-04...D-06). Every tracer-visible string
 // resolves through its catalogued browse.comments.* key (280-01 contract);
 // list mutations invalidate the query — no optimistic row is ever rendered.
-function ObjectCommentsSectionInner({ objectId, active }) {
+function ObjectCommentsSectionInner({ objectId, active, openSectionKey }) {
   const { t } = useTranslation()
   const formatDate = useFormatDate()
   const queryClient = useQueryClient()
@@ -118,7 +118,7 @@ function ObjectCommentsSectionInner({ objectId, active }) {
     for (const comment of comments) itemsById[comment.id] = comment.managed_by
     return { objectId, itemsById }
   }, [objectId, comments])
-  const commentBadges = usePluginItemBadges('comment', commentIds, commentBadgeContext)
+  const commentBadges = usePluginItemBadges('comment', commentIds, commentBadgeContext, openSectionKey)
 
   const handleLoadRetry = () => {
     refetch()
@@ -464,7 +464,11 @@ function ObjectCommentsSectionInner({ objectId, active }) {
 }
 
 // D-16: single-prop, fully self-contained section contract, exactly like
-// ObjectFilesSection/ObjectHistorySection.
-export default function ObjectCommentsSection({ objectId, active }) {
-  return <ObjectCommentsSectionInner objectId={objectId} active={active} />
+// ObjectFilesSection/ObjectHistorySection. `openSectionKey` is the panel's
+// reveal gate; it is deliberately not defaulted so a future caller without it
+// keeps the ungated 1.0.2 behaviour instead of hiding badges.
+export default function ObjectCommentsSection({ objectId, active, openSectionKey }) {
+  return (
+    <ObjectCommentsSectionInner objectId={objectId} active={active} openSectionKey={openSectionKey} />
+  )
 }

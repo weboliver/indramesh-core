@@ -66,6 +66,19 @@ import argparse
 import asyncio
 import json
 import logging
+import os
+
+from app.env_reader import read_positive_int_env
+
+# 331.4 IN-02 / Phase 335 D-09: app.db builds the one engine of every process that
+# imports it — this one included, and already at the import below (app.db.redis
+# imports the package). The request-side wait must not reach maintenance/cut-over:
+# a clear-queue or a role deploy that waits for a connection must keep waiting.
+# Only this entrypoint, the worker and the request path are pinned; every other
+# importer of app.db inherits DB_POOL_TIMEOUT.
+os.environ["DB_POOL_TIMEOUT"] = str(
+    read_positive_int_env("MAINTENANCE_DB_POOL_TIMEOUT", 30)
+)
 
 from app.db.redis import close_redis, get_redis, init_redis
 from app.logging import configure_logging

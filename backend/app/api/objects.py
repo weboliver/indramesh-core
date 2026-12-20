@@ -43,7 +43,7 @@ from app.services.object_value_service import (
 from app.services.object_group_service import MAX_BUCKET_CAP, group_objects
 from app.services.sort_utils import SortValidationError, resolve_sort
 from app.services.classification_service import (
-    attach_classifications, classification_fields_differ,
+    attach_classifications, classification_fields_differ, classification_kwargs,
 )
 from app.services.value_lock_service import ValueLockConflict, released_attribute_ids
 from app.services.graph_service import get_object_graph
@@ -870,9 +870,17 @@ async def update_object_route(
     # "not values-only": an empty body and `values: []` carry no field but still
     # need `objects:update` exactly like a fields-only PATCH.
     entries = list(object_update.values or EMPTY_VALUES)
+    # IN-01 (332.2): the permission demand reads the construction that also
+    # decides the write. `classification_kwargs(..., partial=True)` is the one
+    # place that knows `personal_data: None` means "unchanged", so it is the
+    # dict — not bare presence in `model_fields_set` — that separates a
+    # values-only body from one carrying an object-side change. A null
+    # `confidentiality` (clears the family) and a real `personal_data` value
+    # stay in the dict and keep demanding `objects:update`.
+    effective_classification = classification_kwargs(object_update, partial=True)
     values_only = bool(entries) and not (
-        object_update.model_fields_set
-        & (OBJECT_FIELD_NAMES | set(CLASSIFICATION_INPUT_FIELDS))
+        (object_update.model_fields_set & OBJECT_FIELD_NAMES)
+        or effective_classification
     )
     if not values_only:
         await assert_permission(current_user, "objects", "update")

@@ -690,6 +690,16 @@
     "default_text": "Users"
   },
   {
+    "key": "aql.aggregate_description",
+    "namespace": "aql",
+    "default_text": "Groups objects and computes metrics. This statement does not run in this search tab; send it to the aggregation endpoint:"
+  },
+  {
+    "key": "aql.aggregate_statement",
+    "namespace": "aql",
+    "default_text": "Aggregation Statement"
+  },
+  {
     "key": "aql.boolean_logic",
     "namespace": "aql",
     "default_text": "Boolean Logic"
@@ -3373,6 +3383,16 @@
     "key": "profile.update_failed",
     "namespace": "profile",
     "default_text": "Failed to update profile"
+  },
+  {
+    "key": "search.aql.aggregate_body",
+    "namespace": "search",
+    "default_text": "Send this statement to the aggregation endpoint:"
+  },
+  {
+    "key": "search.aql.aggregate_title",
+    "namespace": "search",
+    "default_text": "Aggregation statements do not run in search"
   },
   {
     "key": "search.aql.no_results_description",
@@ -7476,5 +7496,24 @@
   {"key": "toasts.sources.deleted", "namespace": "toasts", "default_text": "Source \"{{name}}\" deleted."},
   {"key": "toasts.sources.delete_failed", "namespace": "toasts", "default_text": "Failed to delete source."},
   {"key": "tasks.type.delete", "namespace": "tasks", "default_text": "DELETE"},
-  {"key": "settings.schema.overview.deleting_description", "namespace": "settings", "default_text": "The delete task is running; this schema disappears when it ends."}
+  {"key": "settings.schema.overview.deleting_description", "namespace": "settings", "default_text": "The delete task is running; this schema disappears when it ends."},
+  {"key": "plugins.seams.translation.review_close_label", "namespace": "plugins", "default_text": "Close review"},
+  {"key": "plugins.seams.translation.review_dirty_body_one", "namespace": "plugins", "default_text": "You edited {{count}} suggestion that is not applied yet. If you close now, the edit is lost. The suggestion stays open for review."},
+  {"key": "plugins.seams.translation.review_dirty_body_other", "namespace": "plugins", "default_text": "You edited {{count}} suggestions that are not applied yet. If you close now, the edits are lost. The suggestions stay open for review."},
+  {"key": "plugins.seams.translation.review_dirty_cancel", "namespace": "plugins", "default_text": "Keep reviewing"},
+  {"key": "plugins.seams.translation.review_dirty_confirm", "namespace": "plugins", "default_text": "Close and lose edits"},
+  {"key": "plugins.seams.translation.review_dirty_title", "namespace": "plugins", "default_text": "Close without applying?"},
+  {"key": "plugins.seams.translation.review_edited", "namespace": "plugins", "default_text": "Edited"},
+  {"key": "plugins.seams.translation.review_empty_body", "namespace": "plugins", "default_text": "Every suggestion in this block is applied or discarded. Close this window to return to the translation table."},
+  {"key": "plugins.seams.translation.review_empty_title", "namespace": "plugins", "default_text": "Nothing left to review"},
+  {"key": "plugins.seams.translation.review_modal_hint", "namespace": "plugins", "default_text": "Edit suggestions if needed, then apply them. Nothing is saved before that, and pressing Enter does not save."},
+  {"key": "plugins.seams.translation.review_title", "namespace": "plugins", "default_text": "Review suggestions"},
+  {"key": "plugins.sections.close_named", "namespace": "plugins", "default_text": "Close {{label}}"},
+  {"key": "plugins.sections.launcher_group_label", "namespace": "plugins", "default_text": "Plugin sections"},
+  {"key": "plugins.sections.on_demand_failed", "namespace": "plugins", "default_text": "{{label}} could not be loaded. Close the section and open it again. If it keeps failing, an administrator can check the plugin under Plugins."},
+  {"key": "settings.connector.allow_internal_target", "namespace": "settings", "default_text": "Allow an internal address"},
+  {"key": "settings.connector.allow_internal_target_help", "namespace": "settings", "default_text": "Lets this connection reach a host in a private or local network, such as a Jira server in the same Docker network. The stored token is then sent to that host. Only superusers can change this."},
+  {"key": "settings.connector.allow_internal_target_locked", "namespace": "settings", "default_text": "This permission stays on while the address is unchanged. To remove it, change the URL to a public address first."},
+  {"key": "settings.schemas.keygen_label", "namespace": "settings", "default_text": "Key generator"},
+  {"key": "settings.schemas.keygen_hint", "namespace": "settings", "default_text": "Prefix for generated object keys. Leave empty to use {{keygen}}."}
 ]

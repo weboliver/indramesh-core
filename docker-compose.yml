@@ -33,9 +33,16 @@ x-log-labels: &log_labels
 x-backend-build: &backend_build
   context: ./backend
   dockerfile: Dockerfile
+  # MAINT-05: with the containerd image store BuildKit attaches a provenance attestation that
+  # carries the build time, so every build — a full cache hit included — produced a new image index
+  # and moved whatever tag pointed at it. A container that stayed on the old index then showed a
+  # bare `sha256:` in every container list (seen after a k3s build). The attestation is disabled
+  # here and in `scripts/k8s/lib/images.sh`'s build_image; a locally built image never ships.
+  provenance: false
   args:
     APP_UID: ${LOCAL_UID:-1001}
     APP_GID: ${LOCAL_GID:-1001}
+    APK_REFRESH: ${APK_REFRESH:-0}
 
 services:
   postgres:
@@ -66,7 +73,13 @@ services:
     build:
       context: ./deploy/k8s-images/stateful/postgres
       dockerfile: Dockerfile
+      # No provenance attestation (MAINT-05): a cached rebuild would otherwise mint a new index and
+      # move this fixed tag (see the x-backend-build note above).
+      provenance: false
+      args:
+        APK_REFRESH: ${APK_REFRESH:-0}
     image: indramesh-stateful-postgres:18.7-age1.8.0-pgv0.8.7-r1
+    restart: unless-stopped
     logging: *default_logging
     labels: *log_labels
     # SEC-HARD-09 (D-11): reduced runtime privilege. No capability back-add:
@@ -104,9 +117,10 @@ services:
       - data_ports
 
   valkey:
-    # Pinned 2026-11-27: Valkey 9.1.4 (BSD-licensed fork of Redis, avoids Redis 8 AGPLv3;
-    # Phase 333 plan 333-17 moved the patch level within the 9.1 line for the security fixes
-    # of 9.1.2–9.1.4, including CVE-2026-130822).
+    # Pinned 2026-12-16: Valkey 9.2.2 (BSD-licensed fork of Redis, avoids Redis 8 AGPLv3;
+    # raised from 9.1.4 in the 1.0.3 image refresh — 9.2.2 is the newest 9.x release and
+    # carries the CVE-2026-125939 fix; 9.2.0 changes path-hash deletion events, which the
+    # cache/queue workload does not use).
     # Phase 312.1 (D-15/D-17): the service, volume and variables are named after the server;
     # the valkey_data volume starts EMPTY by design — the cache and the queue are derived
     # state, so the old volume was removed by hand and nothing is carried over.
@@ -122,7 +136,13 @@ services:
     build:
       context: ./deploy/k8s-images/stateful/valkey
       dockerfile: Dockerfile
-    image: indramesh-stateful-valkey:9.1.4-r1
+      # No provenance attestation (MAINT-05): a cached rebuild would otherwise mint a new index and
+      # move this fixed tag (see the x-backend-build note above).
+      provenance: false
+      args:
+        APK_REFRESH: ${APK_REFRESH:-0}
+    image: indramesh-stateful-valkey:9.2.2-r1
+    restart: unless-stopped
     logging: *default_logging
     labels: *log_labels
     # SEC-HARD-09 (D-11): reduced runtime privilege. The server runs as the
@@ -230,13 +250,18 @@ services:
       - STORAGE_BUCKET=indramesh
       - INDRAMESH_PLUGINS_DIR=/opt/indramesh/plugins
       # SEC-HARD-08 (D-10): the LLM contract. `app.llm.settings.LLMSettings`
-      # reads all five and they reached the worker only through the removed
+      # reads all six and they reached the worker only through the removed
       # `env_file`; empty is the documented "not configured" state.
       - LLM_API_KEY=${LLM_API_KEY:-}
       - LLM_PROVIDER=${LLM_PROVIDER:-}
       - LLM_BASE_URL=${LLM_BASE_URL:-}
       - LLM_MODEL=${LLM_MODEL:-}
       - LLM_MODE=${LLM_MODE:-}
+      # OPS-05/D-21: the build-time guard reads this opt-in in the worker too —
+      # plugin tasks build the same client here (`ctx.llm`), so a private
+      # LLM_BASE_URL whose opt-in reached only the backend would build there
+      # and be refused in the worker.
+      - LLM_ALLOW_INTERNAL=${LLM_ALLOW_INTERNAL:-false}
       # SEC-HARD-08 (D-10): the worker indexes through OpenSearch itself. The
       # username default mirrors `app.db.opensearch`; an empty password is the
       # image's own default and fails closed.
@@ -246,9 +271,10 @@ services:
       # must arrive here; 52428800 is the code default (50 MiB).
       - IMPORT_MAX_FILE_SIZE=${IMPORT_MAX_FILE_SIZE:-52428800}
       # SEC-HARD-08 (D-10): pool and queue tuning. `worker_entry` derives the
-      # worker's DB_POOL_TIMEOUT from WORKER_DB_POOL_TIMEOUT (30 s), so an empty
-      # incoming DB_POOL_TIMEOUT is replaced before the engine is built. The
-      # int() readers have no empty tolerance, hence the literal code defaults.
+      # worker's DB_POOL_TIMEOUT from WORKER_DB_POOL_TIMEOUT (30 s) through the
+      # shared reader and replaces it before the engine is built; the timeout
+      # readers tolerate empty and warn by name. DB_POOL_SIZE, DB_MAX_OVERFLOW and
+      # DB_POOL_RECYCLE still use a plain int(), hence the literal code defaults.
       - WORKER_DB_POOL_TIMEOUT=${WORKER_DB_POOL_TIMEOUT:-30}
       - DB_POOL_TIMEOUT=${DB_POOL_TIMEOUT:-}
       - DB_POOL_SIZE=${DB_POOL_SIZE:-10}
@@ -364,7 +390,13 @@ services:
     build:
       context: ./deploy/k8s-images/stateful/opensearch
       dockerfile: Dockerfile
+      # No provenance attestation (MAINT-05): a cached rebuild would otherwise mint a new index and
+      # move this fixed tag (see the x-backend-build note above).
+      provenance: false
+      args:
+        APK_REFRESH: ${APK_REFRESH:-0}
     image: indramesh-stateful-opensearch:3.10.1-r1
+    restart: unless-stopped
     logging: *default_logging
     labels: *log_labels
     # SEC-HARD-09 (D-11): reduced runtime privilege. The JVM runs as the image's
@@ -413,6 +445,7 @@ services:
 
   backend:
     build: *backend_build
+    restart: unless-stopped
     # SEC-HARD-10 (D-12): root here is transient — docker-entrypoint.sh drops to
     # appuser via setpriv before exec'ing `command` below and changes no
     # permission. The ./frontend/locales bind mount must stay group-writable for
@@ -658,6 +691,10 @@ services:
       - DB_USER=${DB_USER}
       - DB_PASSWORD=${DB_PASSWORD}
       - DB_NAME=${DB_NAME}
+      # 331.4 IN-02 / 335 D-09: the cut-over chain runs the maintenance
+      # entrypoint, which pins its own pool wait. Explicit pass-through (this
+      # service has no env_file), so an operator can raise it without a rebuild.
+      - MAINTENANCE_DB_POOL_TIMEOUT=${MAINTENANCE_DB_POOL_TIMEOUT:-30}
       # Phase 322 (DEPL-02, D-09/D-12): the application identity the deploy step
       # creates and reconciles. Empty DB_APP_USER selects the DB_USER fallback.
       # DB_USER/DB_PASSWORD above stay: alembic, bootstrap_role and the deploy
@@ -708,6 +745,39 @@ services:
       - storage_internal
       - data_internal
 
+  # Phase 336 (BAK-06, D-13/D-14): the off-node copy step. A one-shot rclone
+  # container in the maintenance profile — the host script
+  # (scripts/docker/backup.sh) runs it with
+  # `docker compose --profile maintenance run -T --no-deps --rm` and supplies
+  # the backup directory and the rclone config as mounts. The service itself
+  # declares no volume: the mounts arrive at `run` time, so the release audit's
+  # `docker compose config --images` renders the whole file without any of the
+  # script's variables and without a `:?` guard.
+  backup-offsite:
+    # Pinned 2026-12-16 (1.0.3): rclone 1.76.1, official rclone org image
+    # (amd64/arm64/arm), digest sha256:62dae32d...6134 from the Docker Hub tag
+    # API and a local `docker image inspect`. The reference is tag@sha256 and
+    # not the tag alone: a re-pushed 1.76.1 must never silently change what runs.
+    image: rclone/rclone:1.76.1@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134
+    profiles:
+      - maintenance
+    # Never ${UID}:${GID}: UID is not exported in bash and GID does not exist,
+    # so Compose would render a bare colon. The host script exports
+    # BACKUP_UID/BACKUP_GID from id -u/id -g; the default keeps
+    # `docker compose config --images` (release-check --audit) resolvable
+    # without them (Pitfall 22).
+    user: "${BACKUP_UID:-1000}:${BACKUP_GID:-1000}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp
+    environment:
+      - HOME=/tmp
+      - RCLONE_CONFIG=/config/rclone/rclone.conf
+    logging: *default_logging
+    labels: *log_labels
+
   frontend:
     # Phase 323 (D-14, SESS-10/IMG-06): the base stack builds the same static
     # Caddy image the k3s release ships — repository-root context, `npm ci` +
@@ -725,7 +795,11 @@ services:
     build:
       context: .
       dockerfile: deploy/k8s-images/frontend/Dockerfile
+      # No provenance attestation (MAINT-05): a cached rebuild would otherwise mint a new index and
+      # move this fixed tag (see the x-backend-build note above).
+      provenance: false
       args:
+        APK_REFRESH: ${APK_REFRESH:-0}
         # The static Dockerfile reads VITE_ENVIRONMENT, not ENVIRONMENT: Vite
         # bakes the value into the bundle at build time, and the Caddy runtime
         # stage reads no process environment at all. That is why this service
@@ -733,6 +807,7 @@ services:
         # development image (`frontend/Dockerfile`) and the Vite dev server live
         # in docker-compose.dev.yml alone (D-16).
         VITE_ENVIRONMENT: production
+    restart: unless-stopped
     logging: *default_logging
     labels: *log_labels
     # SEC-HARD-09 (D-11): reduced runtime privilege. Caddy runs as the image's
@@ -755,11 +830,18 @@ services:
     # the same `deploy/k8s-images/nginx/Dockerfile` the k3s release builds (one shared file, one
     # `apk upgrade --no-cache` layer). Its base stays `nginx:1.30.7-alpine` — that tag carries the
     # four CRITICAL fixes — and the wrapper layer closes the seven libxml2 findings no published
-    # `nginx:1.30.x-alpine` tag carries.
+    # `nginx:1.30.x-alpine` tag carries. Revision r3 (2026-12-16) rebuilds the layer fresh so
+    # `apk upgrade` picks up the current busybox/openssl packages; the 1.31 mainline line stays held.
     build:
       context: ./deploy/k8s-images/nginx
       dockerfile: Dockerfile
-    image: indramesh-nginx:1.30.7-r2
+      # No provenance attestation (MAINT-05): a cached rebuild would otherwise mint a new index and
+      # move this fixed tag (see the x-backend-build note above).
+      provenance: false
+      args:
+        APK_REFRESH: ${APK_REFRESH:-0}
+    image: indramesh-nginx:1.30.7-r3
+    restart: unless-stopped
     # The shared wrapper's default user is 101 (the k3s arbitrary-UID path); Compose binds
     # :80/:443 and runs the entrypoint's certificate script as root, exactly as the upstream
     # nginx image did, so the service restores root explicitly.
@@ -774,6 +856,12 @@ services:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
       - ./nginx/certs:/etc/nginx/certs
       - ./nginx/docker-entrypoint.d/05-dev-cert.sh:/docker-entrypoint.d/05-dev-cert.sh:ro
+      # Phase 341.2 (D-08): the rate-limit numbers and the opt-in HSTS snippet live
+      # in included files, bind-mounted read-only so an operator edits them on the
+      # host. docker-compose.e2e.yml replaces the /etc/nginx/limits target with the
+      # loosened nginx/limits/e2e directory for the test project.
+      - ./nginx/limits/prod:/etc/nginx/limits:ro
+      - ./nginx/hsts.conf:/etc/nginx/hsts.conf:ro
     environment:
       - CERT_UID=${CERT_UID:-1000}
       - CERT_GID=${CERT_GID:-1000}
@@ -814,13 +902,15 @@ services:
   # so the app stack starts with every profile off.
   # ==========================================================================
   loki:
-    # Pinned 2026-11-04 (Phase 323, D-20): grafana/loki:3.7.10 (TSDB v13 + structured
-    # metadata). 3.7.9 was the smallest release on the running 3.7 line that closed
+    # Pinned 2026-11-29 (1.0.3, MAINT-01): grafana/loki:3.7.11 (TSDB v13 + structured
+    # metadata) — one patch step on the same 3.7 line; the release marks the containerd
+    # v2.2.10 bump as [SECURITY] (#26620) and names no CVE id. No published host port
+    # and no nginx route.
+    # History: 3.7.9 was the smallest release on the running 3.7 line that closed
     # the HIGH/CRITICAL findings measured in the 1.0.0 image — see
-    # .planning/security/trivy-323-1.0.1.txt; 1.0.2 moves one patch step to 3.7.10
-    # for the x/net finding of the 1.0.2 round. No published host port and no nginx
-    # route.
-    image: grafana/loki:3.7.10
+    # .planning/security/trivy-323-1.0.1.txt; 1.0.2 moved one patch step to 3.7.10
+    # for the x/net finding of the 1.0.2 round.
+    image: grafana/loki:3.7.11
     # Phase 311 (D-16): the log stack is optional through real profile names now;
     # the former deploy-replicas off-switch is gone and profile activation
     # replaces it. An interpolated EMPTY profile string must never be used
@@ -859,11 +949,12 @@ services:
     restart: unless-stopped
 
   alloy:
-    # Pinned 2026-11-04 (Phase 323, D-20): grafana/alloy:v1.21.3 (moby client
-    # v0.6.0). Smallest 1.21 release that closes the measured findings of the
-    # 1.0.0 image; the 1.20 → 1.21 minor is within the same major line and the
-    # sink fragments were re-checked against it (see the sinks' batching note).
-    image: grafana/alloy:v1.21.3
+    # Pinned 2026-12-16: grafana/alloy:v1.23.0 (moby client v0.6.0), the newest
+    # release on the 1.x line. The 1.22/1.23 breaking changes affect loki.enrich
+    # and otelcol HTTP receivers this configuration does not use; the collector
+    # config keeps the docker discovery, loki.source.docker, loki.process and
+    # otelcol batch/otlp(ex)porter components it already used.
+    image: grafana/alloy:v1.23.0
     # Phase 311 (D-16): the whole log stack lives behind the same two profiles.
     profiles:
       - logging
@@ -885,9 +976,9 @@ services:
     # D-02/OQ1: Alloy has no native include. The entry file is a `cat` of the
     # checked-in base fragment plus exactly one sink fragment selected by
     # $ALLOY_SINK. `$$` is Compose-escaped so the container shell expands it.
-    # NOTE: alloy v1.21.3 takes the config path as a POSITIONAL argument; the
-    # old `--config.file` flag was removed (verified: `unknown flag`; unchanged
-    # in the 1.21 line — `alloy run` is `cobra.ExactArgs(1)`).
+    # NOTE: alloy takes the config path as a POSITIONAL argument; the old
+    # `--config.file` flag was removed (`alloy run` is `cobra.ExactArgs(1)`,
+    # verified with `unknown flag` on the pinned image).
     # The image ENTRYPOINT is `/bin/alloy`, so the shell must be declared as
     # the entrypoint — a bare `command: [sh, -c, ...]` runs `alloy sh -c ...`
     # and crash-loops with `unknown command "sh"` (found 2026-10-09 while
@@ -927,8 +1018,16 @@ services:
     restart: unless-stopped
 
   docker-socket-proxy:
-    # Pinned 2026-10-06 (tag corrected 2026-10-09: upstream releases use the "v" prefix): ghcr.io/tecnativa/docker-socket-proxy:v0.5.0.
-    # The bare ":0.5.0" tag does not exist on ghcr.io and made `docker compose up` fail.
+    # Pinned 2026-12-16 (1.0.3 audit loop): upstream v0.6.0 as
+    # ghcr.io/tecnativa/docker-socket-proxy:3.4@sha256:0467aabfeed03217eda01a041ac7b207d764370658c6f3e1d48a08cbe2d8204d
+    # — HAProxy 3.4.7, and `apk upgrade` runs at upstream build time since #196. `3.4` is a
+    # rebuild channel (upstream rebuilds it on new Alpine package state), so ONLY the digest is
+    # the pin; a later `docker pull …:3.4` is expected to resolve to a different digest, which is
+    # exactly why the reference is `tag@sha256` and not the tag alone. The 2026-12-13 upstream
+    # rebuild (digest 0467aabf…) closes the busybox/openssl findings the previous 2026-11-30
+    # digest (027f9fa5…) reported; scanned 2026-12-16 with aquasec/trivy:0.76.2 — no fixable
+    # HIGH/CRITICAL. The 1.0.2 wrapper (…:v0.5.0 plus one `apk upgrade` layer) is gone.
+    #
     # Carry-D6 / T-301-01: Alloy never mounts the raw docker socket. Every API
     # section is set EXPLICITLY — no section may inherit an image default
     # (EVENTS and VERSION are granted by default upstream). CONTAINERS=1,
@@ -936,17 +1035,7 @@ services:
     # calls GET /networks unconditionally, and the moby client negotiates the
     # API version via /_ping (Docker 29.7.2 caps at API 1.55). POST=0 makes the
     # whole surface read-only by construction.
-    #
-    # 2026-11-27 (1.0.2 CVE round): the service now builds the repository's own
-    # wrapper, deploy/docker-images/docker-socket-proxy/Dockerfile — the pinned
-    # upstream base plus one `apk upgrade --no-cache` layer. The base tag is the
-    # last published GHCR release and its Alpine layer carried the seven HIGH
-    # findings no published tag closes; the wrapper layer closes them without
-    # changing the entrypoint, user or any section below.
-    build:
-      context: ./deploy/docker-images/docker-socket-proxy
-      dockerfile: Dockerfile
-    image: indramesh-docker-socket-proxy:0.5.0-r1
+    image: ghcr.io/tecnativa/docker-socket-proxy:3.4@sha256:0467aabfeed03217eda01a041ac7b207d764370658c6f3e1d48a08cbe2d8204d
     # Phase 311 (D-16): the raw-socket surface is profile-gated too — absent from
     # the default render.
     profiles:
@@ -1002,11 +1091,15 @@ services:
     restart: unless-stopped
 
   grafana:
-    # Pinned 2026-11-08: grafana/grafana:13.2.6 (Compose-only; the k8s stack
-    # reuses kube-prometheus-stack's Grafana via additionalDataSources).
+    # Pinned 2026-11-29 (1.0.3, MAINT-01): grafana/grafana:13.2.7. v13.2.7 (2026-11-24)
+    # fixes CVE-2026-107561, CVE-2026-88943 and CVE-2026-88960; the line stays 13.2.x
+    # because 13.3.2 of the same day does not fix CVE-2026-88943. Compose and k3s run the
+    # same tag: the k8s stack raises kube-prometheus-stack's Grafana through
+    # grafana.image.tag in scripts/k8s/monitoring-values.yaml (MAINT-01/D-08), keeping
+    # the chart's additionalDataSources.
     # 2026-11-27 (1.0.2 CVE round): 13.2.5 → 13.2.6 within the same 13.2 line; the
     # patch step closes all eight Go-toolchain findings of the 1.0.2 measurement.
-    image: grafana/grafana:13.2.6
+    image: grafana/grafana:13.2.7
     logging: *default_logging
     labels: *log_labels
     # SEC-HARD-09 (D-11): reduced runtime privilege. The server runs as the

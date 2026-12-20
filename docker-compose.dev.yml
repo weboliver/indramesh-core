@@ -60,6 +60,7 @@ services:
       context: ./frontend
       dockerfile: Dockerfile
       args:
+        APK_REFRESH: ${APK_REFRESH:-0}
         ENVIRONMENT: development
         VITE_ENVIRONMENT: development
     environment:

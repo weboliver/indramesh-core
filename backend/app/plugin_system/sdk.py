@@ -24,9 +24,13 @@ The surface is deliberately narrow and explicit (``__all__`` below):
   ``LLMClient`` facade type plus the typed errors a plugin may catch. A plugin
   obtains the client through ``ctx.llm`` and never the raw vendor client or the
   API key,
-* ``assert_outbound_url`` — the plugin's ONLY permitted outbound-target gate
-  (SESS-07, 321-05), plus ``OUTBOUND_RESOLVE_TIMEOUT_SECONDS``, the one timeout
-  bound it may use.
+* ``outbound_transport`` — the plugin's dialling gate (OPS-05, D-19): one call
+  vets the URL against the same outbound predicate AND returns an
+  ``httpx.AsyncBaseTransport`` that dials exactly the address the guard
+  resolved, keeping the original host for the ``Host`` header and SNI. This is
+  the path a plugin's HTTP client should use. ``assert_outbound_url`` stays
+  exported for callers that only need the verdict, plus
+  ``OUTBOUND_RESOLVE_TIMEOUT_SECONDS``, the one timeout bound both may use.
 
 Usage rules for the Core-data write surface (CORESEAM-10, D-01..D-14)
 --------------------------------------------------------------------
@@ -109,6 +113,8 @@ Deliberately NOT exported: ``get_current_user``, ``resolve_user_permissions``,
 plugin-registry/lifecycle internal. Importing those from a plugin is a boundary
 violation the AST gate fails on.
 """
+
+import httpx
 
 from app.crypto import EncryptedString
 from app.llm import (
@@ -256,12 +262,14 @@ from app.services.outbound_url_guard import (
     check_resolved_target,
     read_allow_internal_flag,
 )
+from app.services.outbound_transport import pinned_transport_for
 from app.services.task_service import TaskCredentials
 from app.plugin_system.translation_access import (
     TranslationRecordOwner,
     TranslationScopeRequest,
     TranslationScopeResult,
     authorize_translation_scope,
+    authorize_translation_scopes,
 )
 
 __all__ = [
@@ -445,6 +453,10 @@ __all__ = [
     "TranslationScopeResult",
     "TranslationRecordOwner",
     "authorize_translation_scope",
+    # Additive batched form of the scope authorization: one actor, one session,
+    # ordered results aligned to the requests, ``None`` for a refused or vanished
+    # request.
+    "authorize_translation_scopes",
     # Neutral schema entity inventory page (D-05/D-15): a keyset-paginated,
     # authorized read of authored source and raw stored targets with no Core ORM
     # import and no aggregate count.
@@ -459,11 +471,14 @@ __all__ = [
     "UiTranslationCatalogRequest",
     "UiTranslationCatalogItem",
     "UiTranslationCatalogResult",
-    # Outbound-target gate (SESS-07, D-06, 321-05): the plugin's ONLY permitted
-    # way to vet a connector URL before it dials it, plus the one timeout bound
-    # it may use. Reached through this surface so no plugin holds an ``app.*``
-    # import, a second implementation, a private timeout literal or a ``None``
-    # (unbounded) one.
+    # Outbound-target gate (SESS-07, D-06, 321-05; OPS-05, D-19): the plugin's
+    # ONLY permitted way to vet a connector URL before it dials it, plus the one
+    # timeout bound it may use. Reached through this surface so no plugin holds
+    # an ``app.*`` import, a second implementation, a private timeout literal or
+    # a ``None`` (unbounded) one. ``outbound_transport`` is the dialling gate:
+    # one call vets and pins to the guard's own answer set; ``assert_outbound_url``
+    # stays for verdict-only callers.
+    "outbound_transport",
     "assert_outbound_url",
     "OUTBOUND_RESOLVE_TIMEOUT_SECONDS",
 ]
@@ -508,6 +523,48 @@ async def assert_outbound_url(
             resolver=resolver,
             timeout=timeout,
             fail_closed=True,
+        )
+    except OutboundUrlRefused as exc:
+        raise PluginTaskError(str(exc)) from None
+
+
+async def outbound_transport(
+    url: str,
+    *,
+    config: dict | None = None,
+    resolver=None,
+    timeout: float = OUTBOUND_RESOLVE_TIMEOUT_SECONDS,
+) -> httpx.AsyncBaseTransport | None:
+    """Vet an outbound connector target AND pin it to the vetted address.
+
+    The plugin's dialling gate (OPS-05, D-19/D-20): ONE call performs the same
+    fail-closed verdict as :func:`assert_outbound_url` and builds the transport
+    from that very answer set, so the address the guard checked is the address
+    the socket reaches — there is no second resolution a DNS answer could move
+    between verdict and connect. The returned ``PinnedAsyncHTTPTransport`` keeps
+    the original hostname for the ``Host`` header and TLS SNI; pass it as
+    ``transport=`` to an ``httpx`` client.
+
+    ``None`` means "no pin, use the normal transport":
+
+    * ``config["allow_internal_target"] is True`` — the endpoint's own waiver
+      (D-19), and no lookup is performed at all;
+    * an IP-literal URL — dialled directly, nothing to resolve;
+    * an operator-configured environment proxy applies to the URL — the proxy
+      resolves the target and an explicit transport would bypass it; the
+      fail-closed verdict still ran first, so the proxy never waives a refusal.
+
+    ``config`` is the endpoint row's OWN config, so the plugin holds no copy of
+    the ``is True`` rule. ``resolver``/``timeout`` are test seams forwarded
+    unchanged; production callers pass neither. A refusal surfaces as the
+    bounded :class:`PluginTaskError` reason text, never the URL.
+    """
+    try:
+        return await pinned_transport_for(
+            url,
+            allow_internal=read_allow_internal_flag(config),
+            resolver=resolver,
+            timeout=timeout,
         )
     except OutboundUrlRefused as exc:
         raise PluginTaskError(str(exc)) from None

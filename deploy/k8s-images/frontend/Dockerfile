@@ -69,7 +69,9 @@ COPY deploy/k8s-images/frontend/Caddyfile /etc/caddy/Caddyfile
 # not permitted". We only ever bind the unprivileged port 8080 (D-03), so the
 # capability is never needed — stripping it lets the restricted context exec
 # the binary normally.
-RUN apk upgrade --no-cache \
+ARG APK_REFRESH=0
+RUN echo "package refresh ${APK_REFRESH}" \
+ && apk upgrade --no-cache \
  && apk add --no-cache libcap \
  && setcap -r /usr/bin/caddy \
  && apk del libcap

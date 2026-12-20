@@ -132,13 +132,19 @@ class PluginContext:
 
     @property
     def config(self) -> dict:
-        """This plugin's own decrypted, schema-defaulted config namespace (D-12).
+        """This plugin's own decrypted, schema-defaulted config namespace.
 
         Secret fields (``format:password``) are decrypted from their stored
         ``v1:`` ciphertext; every other key passes through unchanged; finally any
         schema-declared default fills a key the plugin never configured. The
         result is memoized — config never changes within one ``PluginContext``'s
         lifetime.
+
+        Raises:
+            SecretDecryptionError: a stored secret cannot be decrypted with the
+                configured Fernet key(s), for example after a restore under
+                another key. The error carries no stored value or key; the
+                caller fails loudly instead of receiving a placeholder.
         """
         if self._resolved_config is None:
             decrypted = copy.deepcopy(self._raw_config)

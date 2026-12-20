@@ -11,6 +11,7 @@ import SaveTemplateDialog from './SaveTemplateDialog'
 import { showToast } from '../../shared/components/Toast'
 import { useTranslation } from 'react-i18next'
 import { interpolateDefault } from '../../shared/lib/i18n-defaults'
+import { chosenKeygen, schemaNameToKeygen } from '../../shared/lib/schema-keygen'
 import { usePluginSchemaWizardEntries } from '../../shared/plugin-runtime/PluginProvider'
 import { PluginContributionBoundary } from '../../shared/plugin-runtime/PluginSlotBoundary'
 import { useCreateSchemaFromTree } from '../../shared/hooks/use-create-schema-from-tree'
@@ -96,6 +97,7 @@ export default function SchemaWizardModal({ isOpen, onClose, sourceId, onSelectS
   const [expandedIds, setExpandedIds] = useState(new Set())
   const [selectedSourceId, setSelectedSourceId] = useState(null)
   const [schemaName, setSchemaName] = useState('')
+  const [keygen, setKeygen] = useState('')
   // The Core-final editable name is prefilled once from an accepted draft's
   // optional suggestion (D-04). The suggestion is kept so the helper line shows
   // only while the editable name still equals it.
@@ -222,6 +224,7 @@ export default function SchemaWizardModal({ isOpen, onClose, sourceId, onSelectS
       userEditedSourceRef.current = false
       setSelectedSourceId(sourceIdRef.current ?? null)
       setSchemaName('')
+      setKeygen('')
       setSuggestedName('')
       setIsSaveTemplateOpen(false)
       setCreationError(null)
@@ -417,6 +420,7 @@ export default function SchemaWizardModal({ isOpen, onClose, sourceId, onSelectS
       const result = await createSchemaFromTree.mutateAsync({
         source_id: selectedSourceId,
         name: schemaName.trim(),
+        keygen: chosenKeygen(keygen),
         description: generationResult.description ?? null,
         statuses: generationResult.statuses ?? [],
         object_types: selectedOTs,
@@ -696,6 +700,29 @@ export default function SchemaWizardModal({ isOpen, onClose, sourceId, onSelectS
                       {t('plugins.seams.wizard.name_suggestion', 'Suggested with the draft. You can change it.')}
                     </p>
                   )}
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="wizard-schema-keygen" className="text-sm font-medium text-foreground">
+                    {t('settings.schemas.keygen_label', 'Key generator')}
+                  </label>
+                  <input
+                    id="wizard-schema-keygen"
+                    type="text"
+                    value={keygen}
+                    maxLength={100}
+                    onChange={e => setKeygen(e.target.value)}
+                    className="w-full rounded-md border border-input px-3 py-2 text-sm bg-background focus:outline-none focus:ring-2 focus:ring-primary focus:border-primary"
+                    placeholder={schemaNameToKeygen(schemaName)}
+                    aria-describedby="wizard-schema-keygen-hint"
+                    data-testid="wizard-schema-keygen-input"
+                  />
+                  <p id="wizard-schema-keygen-hint" className="text-xs text-muted-foreground">
+                    {interpolateDefault(
+                      t('settings.schemas.keygen_hint', 'Prefix for generated object keys. Leave empty to use {{keygen}}.'),
+                      { keygen: schemaNameToKeygen(schemaName) },
+                    )}
+                  </p>
                 </div>
 
                 <SourceSelect

@@ -71,7 +71,7 @@ if [ -f docker-compose.optimization.yml ]; then
 fi
 
 echo "rebuild: building ${RECREATE_TARGETS[*]}${NO_CACHE_FLAG:+ (--no-cache)}"
-docker compose build "${NO_CACHE_FLAG[@]}" "${RECREATE_TARGETS[@]}"
+APK_REFRESH="$(date -u +%Y%m%d)" docker compose build "${NO_CACHE_FLAG[@]}" "${RECREATE_TARGETS[@]}"
 
 echo "rebuild: recreating ${RECREATE_TARGETS[*]}"
 docker compose up -d "${RECREATE_TARGETS[@]}"

@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react'
+import { useState, useEffect, useMemo, useRef } from 'react'
 import { useParams, Link, useNavigate } from 'react-router-dom'
 import { keepPreviousData } from '@tanstack/react-query'
 import { useSchema, useUpdateSchema, useDeleteSchema } from '../../shared/hooks/use-schemas'
@@ -23,7 +23,9 @@ import EmptyState from '../../shared/components/EmptyState'
 import Table from '../../shared/components/Table'
 import TableToolbar from '../../shared/components/TableToolbar'
 import { ErrorBoundary } from '../../shared/components/ErrorBoundary'
-import { PluginSectionRegion } from '../../shared/plugin-runtime/PluginSections'
+import { PluginSectionRegion, PluginTabPanel } from '../../shared/plugin-runtime/PluginSections'
+import { usePluginSections, usePluginText } from '../../shared/plugin-runtime/PluginProvider'
+import { splitSchemaSettingsSections } from '../../shared/plugin-runtime/contribution-utils'
 import Breadcrumb from '../../shared/components/Breadcrumb'
 import { Button } from '../../shared/components/Button'
 import { LucideIcon } from '../../shared/lib/lucide-icons'
@@ -50,9 +52,11 @@ import {
   useForeignContainerDeletePoll,
 } from '../../shared/hooks/use-container-delete'
 
-// D-04 / UI-SPEC: Object Types first — the central schema content — followed
-// by the remaining supporting-configuration tabs in this exact order.
-const TABS = ['object_types', 'status', 'languages', 'references', 'icons', 'template']
+// Object Types first — the central schema content — followed by the remaining
+// supporting-configuration tabs in this exact order. Plugin tabs are appended
+// at runtime, after these.
+const DEFAULT_TAB = 'object_types'
+const TABS = [DEFAULT_TAB, 'status', 'languages', 'references', 'icons', 'template']
 
 function tabLabel(tab, t) {
   switch (tab) {
@@ -63,6 +67,19 @@ function tabLabel(tab, t) {
     case 'object_types': return t('settings.schema.tab.object_types', 'Object Types')
     default: return t('settings.schema.tab.template', 'Template')
   }
+}
+
+// The active-tab key of a plugin entry: the plugin name and the contribution id
+// stay apart, so two plugins may reuse a section id.
+function pluginTabKey(entry) {
+  return `plugin:${entry.pluginName}:${entry.id}`
+}
+
+// The DOM-id suffix of a plugin entry. Deliberately colon-free so aria-controls,
+// aria-labelledby and CSS selectors need no escaping; the state key above keeps
+// its colons.
+function pluginTabDomSuffix(entry) {
+  return `plugin-${entry.pluginName}-${entry.id}`
 }
 
 function objectTypesTitle(count, t) {
@@ -82,9 +99,37 @@ export default function SchemaSettingsPage() {
   const { schemaId } = useParams()
   const navigate = useNavigate()
   const { data: schema, isLoading: schemaLoading } = useSchema(schemaId)
-  // D-04: Object Types is the default active tab.
-  const [activeTab, setActiveTab] = useState('object_types')
+  // Object Types is the default active tab.
+  const [activeTab, setActiveTab] = useState(DEFAULT_TAB)
   const [permDialogOpen, setPermDialogOpen] = useState(false)
+  // The tab that currently owns the strip's roving tabIndex while the focus is
+  // inside the strip; null hands it back to the active tab.
+  const [focusedTabKey, setFocusedTabKey] = useState(null)
+  const tabButtonRefs = useRef(new Map())
+  const pluginText = usePluginText()
+
+  // One query for the whole family. The page splits the resolved entries once,
+  // so the tab strip and the inline region below the card show the same
+  // filtered, permitted, presence-checked list and no presence predicate runs a
+  // second time.
+  const pluginSections = usePluginSections('schemaSettingsSections', { schemaId })
+  const { inline: inlinePluginSections, tabs: pluginTabs } = useMemo(
+    () => splitSchemaSettingsSections(pluginSections),
+    [pluginSections]
+  )
+
+  // A plugin tab can disappear while it is open (the plugin is disabled or the
+  // user's right is revoked). The page then falls back to the default tab, and
+  // a focus that the removed tab or panel took with it returns to that tab.
+  useEffect(() => {
+    if (!activeTab.startsWith('plugin:')) return
+    if (pluginTabs.some((entry) => pluginTabKey(entry) === activeTab)) return
+    setActiveTab(DEFAULT_TAB)
+    setFocusedTabKey(null)
+    if (document.activeElement === null || document.activeElement === document.body) {
+      tabButtonRefs.current.get(DEFAULT_TAB)?.focus()
+    }
+  }, [activeTab, pluginTabs])
 
   const updateSchema = useUpdateSchema()
   const deleteSchema = useDeleteSchema()
@@ -143,6 +188,51 @@ export default function SchemaSettingsPage() {
     </div>
   )
    if (!schema) return <div className="text-destructive p-6">{t('settings.schemas.not_found', 'Schema not found')}</div>
+
+  // The six core tabs first, then one tab per plugin entry in the order the
+  // runtime resolved them (plugin name first).
+  const tabs = [
+    ...TABS.map((tab) => ({ key: tab, domSuffix: tab, label: tabLabel(tab, t) })),
+    ...pluginTabs.map((entry) => ({
+      key: pluginTabKey(entry),
+      domSuffix: pluginTabDomSuffix(entry),
+      label: pluginText(entry.pluginName, entry.labelKey, entry.label),
+      entry,
+    })),
+  ]
+  const activeTabRecord = tabs.find((tab) => tab.key === activeTab)
+  // While a vanished plugin tab waits for the effect above, the panel keeps the
+  // default ids so no aria attribute points at an element that is not there.
+  const activeDomSuffix = activeTabRecord?.domSuffix ?? DEFAULT_TAB
+  const activePluginEntry = activeTabRecord?.entry ?? null
+
+  const activateTab = (tab) => {
+    setActiveTab(tab.key)
+    // A tab that just became active is scrolled into view: the strip stays one
+    // line and may overflow at narrow widths.
+    tabButtonRefs.current.get(tab.key)?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }
+
+  // Arrow keys move the focus only; Home and End jump to the ends. Enter and
+  // Space are left to the button's own activation, so a key press activates
+  // exactly once, and walking the strip never mounts a plugin tab (which would
+  // start its requests).
+  const handleTabsKeyDown = (event) => {
+    const currentIndex = tabs.findIndex((tab) => tab.key === (focusedTabKey ?? activeTab))
+    if (currentIndex === -1) return
+    let nextIndex = null
+    if (event.key === 'ArrowRight') nextIndex = (currentIndex + 1) % tabs.length
+    else if (event.key === 'ArrowLeft') nextIndex = (currentIndex - 1 + tabs.length) % tabs.length
+    else if (event.key === 'Home') nextIndex = 0
+    else if (event.key === 'End') nextIndex = tabs.length - 1
+    if (nextIndex === null) return
+    event.preventDefault()
+    const nextTab = tabs[nextIndex]
+    setFocusedTabKey(nextTab.key)
+    const node = tabButtonRefs.current.get(nextTab.key)
+    node?.focus()
+    node?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }
 
   const handleDelete = async () => {
     let objectCount = null
@@ -236,24 +326,39 @@ export default function SchemaSettingsPage() {
       {/* Tabs */}
       <div className="rounded-lg border">
         <div className="border-b border-border px-6 overflow-x-auto">
-          <nav className="flex gap-6" role="tablist" aria-label={t('settings.schema.tabs_label', 'Schema configuration sections')}>
-            {TABS.map((tab) => (
+          <nav
+            className="flex gap-6"
+            role="tablist"
+            aria-label={t('settings.schema.tabs_label', 'Schema configuration sections')}
+            onKeyDown={handleTabsKeyDown}
+            onBlur={(event) => {
+              // Leaving the strip hands the roving tabIndex back to the active
+              // tab; a move inside it keeps the focused tab reachable.
+              if (!event.currentTarget.contains(event.relatedTarget)) setFocusedTabKey(null)
+            }}
+          >
+            {tabs.map((tab) => (
               <button
-                key={tab}
-                id={`schema-tab-${tab}`}
+                key={tab.key}
+                ref={(node) => {
+                  if (node) tabButtonRefs.current.set(tab.key, node)
+                  else tabButtonRefs.current.delete(tab.key)
+                }}
+                id={`schema-tab-${tab.domSuffix}`}
                 role="tab"
-                aria-selected={activeTab === tab}
-                aria-controls={`schema-tabpanel-${tab}`}
-                tabIndex={activeTab === tab ? 0 : -1}
-                onClick={() => setActiveTab(tab)}
-                data-testid={`schema-tab-${tab}`}
+                aria-selected={activeTab === tab.key}
+                aria-controls={`schema-tabpanel-${tab.domSuffix}`}
+                tabIndex={(focusedTabKey ?? activeTab) === tab.key ? 0 : -1}
+                onClick={() => activateTab(tab)}
+                onFocus={() => setFocusedTabKey(tab.key)}
+                data-testid={`schema-tab-${tab.domSuffix}`}
                 className={`py-3 whitespace-nowrap text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 ${
-                  activeTab === tab
+                  activeTab === tab.key
                     ? 'border-b-2 border-primary text-foreground'
                     : 'text-muted-foreground hover:text-foreground'
                 }`}
               >
-                 {tabLabel(tab, t)}
+                 {tab.label}
               </button>
             ))}
           </nav>
@@ -263,8 +368,8 @@ export default function SchemaSettingsPage() {
         <div
           className="p-6"
           role="tabpanel"
-          id={`schema-tabpanel-${activeTab}`}
-          aria-labelledby={`schema-tab-${activeTab}`}
+          id={`schema-tabpanel-${activeDomSuffix}`}
+          aria-labelledby={`schema-tab-${activeDomSuffix}`}
         >
            {activeTab === 'object_types' && <ObjectTypesTab schemaId={schemaId} />}
            {activeTab === 'status' && <StatusTab schemaId={schemaId} schema={schema} />}
@@ -274,18 +379,25 @@ export default function SchemaSettingsPage() {
            {activeTab === 'references' && <ReferencesTab schemaId={schemaId} sourceId={schema.source_id} schema={schema} />}
            {activeTab === 'icons' && <IconsTab schemaId={schemaId} />}
            {activeTab === 'template' && <TemplateTab schema={schema} />}
+           {/* A plugin tab mounts its component only while that tab is active —
+               like the core tabs, not hidden behind CSS — so opening the page
+               starts none of its requests. */}
+           {activePluginEntry && (
+            <PluginTabPanel entry={activePluginEntry} componentProps={{ schema }} />
+          )}
         </div>
       </div>
 
-      {/* D-01: plugin sections live after the tabbed card and outside every tab
-          panel, so they are visible whichever tab is active; no region at zero
-          contributions keeps this page pixel-identical to today. */}
+      {/* Plugin sections that are not tabs live after the tabbed card and
+          outside every tab panel, so they are visible whichever tab is active.
+          The entries are already resolved and split above; the region renders
+          nothing at zero entries, which keeps this page unchanged. */}
       <PluginSectionRegion
         family="schemaSettingsSections"
         headingLevel="h2"
         gapClass="space-y-6"
         componentProps={{ schema }}
-        presenceContext={{ schemaId }}
+        entries={inlinePluginSections}
       />
 
       <SaveTemplateDialog

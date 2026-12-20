@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -16,8 +17,7 @@ import json
 import os
 import time
 import uuid
-
-from starlette.concurrency import run_in_threadpool
+import weakref
 
 from app.db import async_session_maker, get_db
 from app.models import (
@@ -43,6 +43,16 @@ from app.services.secret_validation import validate_jwt_secret_key
 from app.services.record_permission_service import resolve_record_permission
 
 ALGORITHM = "HS256"
+# bcrypt work factor: one fixed cost for every hash this module creates,
+# including the timing-equal dummy hash below. Moving it means moving both.
+BCRYPT_COST = 12
+# bcrypt is CPU-bound (a cost-12 call takes hundreds of milliseconds), so a
+# burst of logins must not occupy the whole default asyncio executor, which
+# also serves every other asyncio.to_thread call in the process. One semaphore
+# per running loop caps concurrent bcrypt work without binding the limiter to
+# a loop that is later closed (pytest gives each async test its own loop).
+BCRYPT_MAX_CONCURRENCY = 4
+_bcrypt_semaphores: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 # D-03: the browser keeps the long-lived credential in the HttpOnly refresh
 # cookie (session_service); the bearer token is short-lived by design.
 ACCESS_TOKEN_EXPIRE_MINUTES = 15
@@ -134,7 +144,19 @@ oauth2_scheme = _LoggingOAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
 public_bearer_scheme = HTTPBearer(auto_error=False)
 
 
+def _bcrypt_semaphore() -> asyncio.Semaphore:
+    """Return the bcrypt concurrency limiter for the running event loop."""
+    loop = asyncio.get_running_loop()
+    semaphore = _bcrypt_semaphores.get(loop)
+    if semaphore is None:
+        semaphore = asyncio.Semaphore(BCRYPT_MAX_CONCURRENCY)
+        _bcrypt_semaphores[loop] = semaphore
+    return semaphore
+
+
 def verify_password(plain_password: str, hashed_password: str) -> bool:
+    # bcrypt 5 raises ValueError above the 72-byte input limit (it used to
+    # truncate silently); a too-long candidate is simply a wrong password.
     try:
         return bcrypt.checkpw(plain_password.encode(), hashed_password.encode())
     except ValueError:
@@ -142,7 +164,7 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
 
 
 def get_password_hash(password: str) -> str:
-    return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+    return bcrypt.hashpw(password.encode(), bcrypt.gensalt(rounds=BCRYPT_COST)).decode()
 
 
 async def verify_password_async(plain_password: str, hashed_password: str) -> bool:
@@ -153,14 +175,17 @@ async def verify_password_async(plain_password: str, hashed_password: str) -> bo
     module-level ``verify_password`` (looked up at call time), so it stays the
     one seam a test can patch and a non-request caller can use. Only the two
     strings cross the thread boundary — never a session, an ORM instance or a
-    lazily-loaded attribute.
+    lazily-loaded attribute. The per-loop semaphore caps concurrent bcrypt work
+    so logins cannot exhaust the default executor for other ``to_thread`` work.
     """
-    return await run_in_threadpool(verify_password, plain_password, hashed_password)
+    async with _bcrypt_semaphore():
+        return await asyncio.to_thread(verify_password, plain_password, hashed_password)
 
 
 async def get_password_hash_async(password: str) -> str:
     """Run one bcrypt hash on a worker thread; same result as the sync original."""
-    return await run_in_threadpool(get_password_hash, password)
+    async with _bcrypt_semaphore():
+        return await asyncio.to_thread(get_password_hash, password)
 
 
 def create_access_token(data: dict, expires_delta: timedelta | None = None) -> str:

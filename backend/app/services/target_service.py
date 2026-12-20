@@ -24,6 +24,7 @@ from app.services.cache_service import (
     CACHE_TTL_ENTITY,
 )
 from app.services.audit_service import audit_log, model_to_dict
+from app.services.endpoint_url import endpoint_url_changed
 from app.services.outbound_url_guard import (
     check_resolved_target,
     read_allow_internal_flag,
@@ -194,10 +195,7 @@ async def update_target(
     merged_config = persisted_config
     if target_update.config is not None and declaration is not None:
         merged_config = declaration.validate_config(target_update.config)
-    url_changed = (
-        target_update.target_url is not None
-        and target_update.target_url != persisted_url
-    )
+    url_changed = endpoint_url_changed(target_update.target_url, persisted_url)
     type_changed = (
         target_update.connector_type is not None
         and resolved_type != persisted_type
@@ -217,9 +215,7 @@ async def update_target(
     if declaration is not None and "target" in declaration.requires_public_url:
         if url_changed or type_changed or target_update.config is not None:
             await check_resolved_target(
-                target_update.target_url
-                if target_update.target_url is not None
-                else persisted_url,
+                target_update.target_url if url_changed else persisted_url,
                 allow_internal=read_allow_internal_flag(merged_config),
             )
 
@@ -234,7 +230,7 @@ async def update_target(
         target.name = target_update.name
     if target_update.connector_type is not None:
         target.connector_type = resolved_type
-    if target_update.target_url is not None:
+    if url_changed:
         target.target_url = target_update.target_url
     if target_update.config is not None:
         target.config = merged_config

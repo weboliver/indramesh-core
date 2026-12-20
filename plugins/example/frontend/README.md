@@ -94,10 +94,10 @@ The bundle's default export is a plain object with optional arrays (D-05):
 | `settingsSections` | Appended settings sections | `id`, `label`, `component` | `id` |
 | `taskForms` | Form for one plugin task type in Create Task | `id`, `tasktype`, `component` | `tasktype` |
 | `connectorConfigEditors` | Connector-specific config controls in Source/Target | `id`, `connector_type`, `label`, `component` (optional `roles`, `labelKey`) | `connector_type` |
-| `objectDetailSections` | Inline section on the object detail panel | `id`, `label`, `component` (optional `labelKey`, `permission`) | `id` |
-| `schemaSettingsSections` | Inline section on Schema settings | `id`, `label`, `component` (optional `labelKey`, `permission`) | `id` |
+| `objectDetailSections` | Section on the object detail panel (inline by default) | `id`, `label`, `component` (optional `labelKey`, `permission`, `presentation`) | `id` |
+| `schemaSettingsSections` | Section on Schema settings (inline by default) | `id`, `label`, `component` (optional `labelKey`, `permission`, `presentation`) | `id` |
 | `objectTypeSettingsSections` | Inline section on Edit Object Type | `id`, `label`, `component` (optional `labelKey`, `permission`) | `id` |
-| `itemBadges` | Batch-resolved badges next to item names | `id`, `kinds`, `resolve` (optional `permission`) | `id` |
+| `itemBadges` | Batch-resolved badges next to item names | `id`, `kinds`, `resolve` (optional `permission`, `revealWith`) | `id` |
 
 An entry in one of the six families introduced in Phase 291 that is malformed is
 dropped individually with a non-transient `entry_invalid` fault; the rest of the
@@ -128,12 +128,30 @@ Component props: a page and a settings section receive no props (they own their
 data), an attribute editor receives `{ attribute, value, onChange, error }`, and
 an action button receives `{ objectType }`.
 
+### Compatibility
+
+Both directions stay compatible, with no Core floor and no capability detection in
+a plugin.
+
+- A plugin that declares neither field behaves exactly as on 1.0.2: its sections
+  render inline and its badges are always visible.
+- A Core that predates the fields ignores `presentation` and `revealWith`: the
+  section renders inline and the badges stay visible, so the same bundle loads on
+  both lines. That covers the schema-settings `presentation` too: a Core older
+  than 1.0.3 shows a `tab` entry as an inline section, so the plugin stays usable
+  there.
+
+The reveal is applied on the object-detail panel's attribute, comment and file
+badges. The object list has no on-demand section and keeps the bound badge
+visible, so a declared `revealWith` is never hidden on a surface that carries no
+gate.
+
 ### Component props per family (Phase 291)
 
 | Family | Props | Contract |
 |---|---|---|
-| `objectDetailSections` | `{ object }` | Render inside the host frame. No own border/card; return plain elements. |
-| `schemaSettingsSections` | `{ schema }` | Same frame rules; the host draws the heading and attribution. |
+| `objectDetailSections` | `{ object }` | Render inside the host frame. No own border/card; return plain elements. An on-demand component mounts only when the user opens the section, so its own queries start then; closing the section unmounts it. |
+| `schemaSettingsSections` | `{ schema }` | Same frame rules; the host draws the heading and attribution. With `presentation: 'tab'` (Core 1.0.3) the entry becomes a tab after the six core tabs instead: the tab carries the label, the host draws no frame or heading, and the component mounts only while that tab is open. |
 | `objectTypeSettingsSections` | `{ objectType, schemaId }` | `schemaId` is the persisted schema id (never the in-progress form value). |
 | `taskForms` | `{ taskType, value, onChange, disabled }` | Controlled. `value` is `{ scope, plugin_parameters }`; call `onChange({ scope, plugin_parameters, valid })` on every change (and once on mount). Only an explicit `valid: false` keeps Trigger disabled. The host owns the type select, permanent/name fields, banners, footer and the POST; the plugin owns scope + parameters and the ownership rule (a form only applies to its own plugin's catalog type). |
 | `connectorConfigEditors` | `{ role, connectorType, value, onChange, record }` | `value` and `onChange` carry **only `config`**. The host owns Name, Type, Source URL, and (Target) Target URL/Schema (`target_url`/`schema_id`) and the CSV export folder — never put those in `config`. Optional `targetFields: { requiresUrl?, requiresSchemaId? }` independently require the host-drawn URL/Schema inputs for that type; both inputs stay visible but optional without the flags. Align the flags with your backend `ConnectorTypeDeclaration` `requires_url`/`requires_schema_id`; the server declaration is authoritative when metadata is absent or wrong. |

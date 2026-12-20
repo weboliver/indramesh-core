@@ -1,5 +1,9 @@
 import api from '../hooks/use-api.js'
-import { validateContributionEntry, validateTranslations } from './contribution-utils.js'
+import {
+  selectRevealableBadges,
+  validateContributionEntry,
+  validateTranslations,
+} from './contribution-utils.js'
 
 const SLOT_FAMILIES = [
   'pages',
@@ -101,6 +105,26 @@ export function validateDescriptor(descriptor, extensionPoints) {
       return false
     })
   })
+
+  // D-05/D-12: resolve `revealWith` bindings once per descriptor, over the
+  // SURVIVING entries — a section that was itself rejected also invalidates
+  // badges that named it. Only the offending badge drops; the bundle stays ready.
+  const { kept, rejected: rejectedBindings } = selectRevealableBadges(
+    contributions.objectDetailSections,
+    contributions.itemBadges
+  )
+  if (Array.isArray(contributions.itemBadges)) {
+    contributions.itemBadges = kept
+    rejectedBindings.forEach((entry) => {
+      rejected.push({
+        kind: 'entry_invalid',
+        family: 'itemBadges',
+        slot: `itemBadges:${entry?.id ?? '?'}`,
+        reason:
+          'entry_invalid:itemBadges:revealWith must name an on-demand objectDetailSections entry of the same plugin',
+      })
+    })
+  }
 
   const { bundles, warnings } = validateTranslations(descriptor.translations)
   return {

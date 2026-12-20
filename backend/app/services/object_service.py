@@ -6,7 +6,8 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any, List
 
-from sqlalchemy import select, func, update
+from sqlalchemy import any_, cast, select, func, update
+from sqlalchemy.dialects.postgresql import ARRAY, UUID as PGUUID
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -802,10 +803,14 @@ async def _build_object_scope_clauses(
                     )
                 )
             clauses.append(Object.id.in_(subq))
-    # pk_filter: ES-derived PK constraint (AQL hybrid path, per D-03)
-    # Applied as bound array parameter, NOT literal IN list.
+    # pk_filter: the AQL hybrid path's ES-derived PK constraint. Bound as one
+    # UUID[] array parameter, never an expanded IN list: asyncpg refuses a
+    # statement with more than 32,767 parameters, and a wide structural-OR
+    # statement materialises more PKs than that.
     if pk_filter is not None:
-        clauses.append(Object.id.in_(pk_filter))
+        clauses.append(
+            Object.id == any_(cast(list(pk_filter), ARRAY(PGUUID(as_uuid=True))))
+        )
     if user_id is not None:
         # PERF-FIX-06: the object-level DENY set is resolved ONCE per call and
         # bounded to the container scope this helper already knows — the exact

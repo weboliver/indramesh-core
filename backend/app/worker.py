@@ -15,6 +15,7 @@ from opensearchpy import RequestError as OpenSearchRequestError
 from sqlalchemy import select, update
 
 from app.crypto import init_fernet
+from app.llm import get_llm_client_async
 from app.logging import configure_logging
 from app.logging.context import bind_log_context, reset_log_context
 from app.logging.discovery import LoggingCategoryDiscovery
@@ -733,6 +734,14 @@ async def startup_recovery(ctx: dict) -> None:
         await init_plugin_registry(plugin_session, is_worker=True)
     ctx["plugin_reconcile_task"] = asyncio.create_task(_reconcile_plugin_states())
 
+    # 341.2 (WR-01): build the LLM facade once, off the event loop. Plugin task
+    # and hook coroutines reach it through `ctx.llm`, a synchronous property
+    # that cannot await, and the factory's LLM_BASE_URL guard waits up to
+    # RESOLVE_TIMEOUT_SECONDS on DNS. Priming here runs that wait in a worker
+    # thread at startup; the retry-after-an-outage window is the only later case
+    # where the sync factory can still be reached from a coroutine.
+    await get_llm_client_async()
+
     # Plugin import created new worker-side loggers; re-apply the active policy
     # and refresh the discovery report so plugin-only categories are offered.
     level_controller.policy.apply_all()
@@ -1412,7 +1421,7 @@ async def _load_outbox_state(
 async def _load_outbox_attribution(
     outbox_id: str | None,
 ) -> tuple[uuid.UUID | None, hook_origin.MutationOrigin]:
-    """Attribution-only view of :func:`_load_outbox_state` for its other readers."""
+    """Attribution-only view of :func:`_load_outbox_state`, kept for the attribution tests; there are no other readers today."""
     actor_id, origin, _status = await _load_outbox_state(outbox_id)
     return actor_id, origin
 

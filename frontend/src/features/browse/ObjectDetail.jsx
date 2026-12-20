@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useMemo, useLayoutEffect, useRef } from 'react'
 import { useParams, Link, useNavigate } from 'react-router-dom'
 import { useObject, useDeleteObject } from '../../shared/hooks/use-objects'
 import { useObjectType } from '../../shared/hooks/use-object-types'
@@ -13,9 +13,16 @@ import { LucideIcon } from '../../shared/lib/lucide-icons'
 import { useAuth } from '../../shared/hooks/use-auth'
 import { Can } from '../../shared/components/Can'
 import { ErrorBoundary } from '../../shared/components/ErrorBoundary'
-import { PluginSectionRegion } from '../../shared/plugin-runtime/PluginSections'
+import {
+  OnDemandSectionFrame,
+  PluginSectionLaunchers,
+  PluginSectionRegion,
+} from '../../shared/plugin-runtime/PluginSections'
+import { usePluginSections } from '../../shared/plugin-runtime/PluginProvider'
+import { splitSectionsByPresentation } from '../../shared/plugin-runtime/contribution-utils'
 import EditObjectModal from './EditObjectModal'
 import TypedValue from './TypedValue'
+import { mergeValueAndUnsetRows } from './object-detail-lock'
 import ObjectTypeBreadcrumb from './ObjectTypeBreadcrumb'
 import TableSkeleton from '../../shared/components/TableSkeleton'
 import { extractTypedValue } from '../../shared/lib/value-utils'
@@ -56,6 +63,37 @@ export default function ObjectDetailPage() {
       navigate(`/browse/object-types/${obj.object_type_id}?select=${objectId}`, { replace: true })
     }
   }, [obj?.object_type_id, navigate, objectId])
+
+  // D-06/D-07/D-08/D-09: the on-demand section's open state is component-local
+  // and session-only on this standalone page too, keyed by the Object it belongs
+  // to — the same identity pattern as the split-view panel, so a stale "open"
+  // cannot fire a request for a different object in the same render. Declared
+  // before the early returns (rules of hooks).
+  const [openSectionState, setOpenSectionState] = useState({ forObjectId: objectId, sectionKey: null })
+  const openSectionKey = openSectionState.forObjectId === objectId ? openSectionState.sectionKey : null
+  const prevOpenObjectIdRef = useRef(objectId)
+  useLayoutEffect(() => {
+    if (prevOpenObjectIdRef.current === objectId) return
+    prevOpenObjectIdRef.current = objectId
+    setOpenSectionState({ forObjectId: objectId, sectionKey: null })
+  }, [objectId])
+  const toggleOpenSection = (key) => setOpenSectionState((prev) => {
+    const isSameOpen = prev.forObjectId === objectId && prev.sectionKey === key
+    return isSameOpen ? { forObjectId: objectId, sectionKey: null } : { forObjectId: objectId, sectionKey: key }
+  })
+  const closeOpenSection = () => setOpenSectionState({ forObjectId: objectId, sectionKey: null })
+
+  // D-01/D-03: split the object-detail contributions once per render — inline
+  // entries keep the existing region position, on-demand entries are reachable
+  // only through the host-drawn launcher row.
+  const objectDetailSections = usePluginSections('objectDetailSections')
+  const { inline, onDemand } = useMemo(
+    () => splitSectionsByPresentation(objectDetailSections),
+    [objectDetailSections]
+  )
+  const openOnDemandEntry = onDemand.find(
+    (entry) => entry.pluginName + ':' + entry.id === openSectionKey
+  )
 
   const typeMap = {}
   for (const at of attributeTypes) {
@@ -119,8 +157,21 @@ export default function ObjectDetailPage() {
             </Button>
           </div>
         </div>
-
+        <PluginSectionLaunchers
+          entries={onDemand}
+          openSectionKey={openSectionKey}
+          onToggle={toggleOpenSection}
+        />
       </div>
+
+      {openOnDemandEntry && (
+        <OnDemandSectionFrame
+          entry={openOnDemandEntry}
+          headingLevel="h3"
+          componentProps={{ object: obj }}
+          onClose={closeOpenSection}
+        />
+      )}
 
       <div className="rounded-lg border p-6 space-y-3">
         <div className="flex items-center justify-between">
@@ -164,7 +215,38 @@ export default function ObjectDetailPage() {
                       dedupedValues.push(v)
                     }
                   }
-                  return dedupedValues.map((v) => {
+                  const grouped = {}
+                  for (const r of refs) {
+                    const key = r.from_attribute_name || 'References'
+                    if (!grouped[key]) grouped[key] = []
+                    grouped[key].push(r)
+                  }
+                  const rows = mergeValueAndUnsetRows(dedupedValues, [], attributes, { refGroups: Object.entries(grouped) })
+                  return rows.map((entry) => {
+                    if (entry.kind === 'ref') {
+                      const attrName = entry.name
+                      const refList = entry.refs
+                      return (
+                        <tr key={`ref-${attrName}`} className="border-b last:border-0 text-sm bg-blue-50/50 dark:bg-blue-950/20" data-testid="attribute-row">
+                          <td className="px-4 py-3">
+                            <span className="inline-flex items-center gap-1 rounded bg-blue-100 dark:bg-blue-900 px-1.5 py-0.5 text-xs font-medium text-blue-700 dark:text-blue-300 mr-1">
+                              {t('browse.references.ref_badge', 'Ref')}
+                            </span>
+                            <span className="text-muted-foreground">{attrName}</span>
+                          </td>
+                          <td className="px-4 py-3 space-y-1">
+                            {refList.map((r) => (
+                              <div key={r.id}>
+                                <Link to={`/browse/objects/${r.to_object_id}`} className="text-primary hover:underline">
+                                  {r.to_object_name || r.to_object_id}
+                                </Link>
+                              </div>
+                            ))}
+                          </td>
+                        </tr>
+                      )
+                    }
+                    const v = entry.value
                     const attr = attributes.find(a => a.id === v.object_type_attribute_id)
                     const attrType = attr ? (typeMap[attr.attribute_type_id] || attr.type || 'text') : 'text'
                     const allValuesForAttr = values.filter(v2 => v2.object_type_attribute_id === v.object_type_attribute_id)
@@ -221,33 +303,6 @@ export default function ObjectDetailPage() {
                     )
                   })
                 })()}
-                {(() => {
-                  const grouped = {}
-                  for (const r of refs) {
-                    const key = r.from_attribute_name || 'References'
-                    if (!grouped[key]) grouped[key] = []
-                    grouped[key].push(r)
-                  }
-                  return Object.entries(grouped).map(([attrName, refList]) => (
-                    <tr key={attrName} className="border-b last:border-0 text-sm bg-blue-50/50 dark:bg-blue-950/20" data-testid="attribute-row">
-                      <td className="px-4 py-3">
-                        <span className="inline-flex items-center gap-1 rounded bg-blue-100 dark:bg-blue-900 px-1.5 py-0.5 text-xs font-medium text-blue-700 dark:text-blue-300 mr-1">
-                           {t('browse.references.ref_badge', 'Ref')}
-                        </span>
-                        <span className="text-muted-foreground">{attrName}</span>
-                      </td>
-                      <td className="px-4 py-3 space-y-1">
-                        {refList.map((r) => (
-                          <div key={r.id}>
-                            <Link to={`/browse/objects/${r.to_object_id}`} className="text-primary hover:underline">
-                              {r.to_object_name || r.to_object_id}
-                            </Link>
-                          </div>
-                        ))}
-                      </td>
-                    </tr>
-                  ))
-                })()}
               </tbody>
             </table>
           </div>
@@ -262,6 +317,7 @@ export default function ObjectDetailPage() {
         headingLevel="h3"
         gapClass="space-y-4"
         componentProps={{ object: obj }}
+        entries={inline}
       />
 
       <EditObjectModal

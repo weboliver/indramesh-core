@@ -21,7 +21,7 @@ _lark_grammar = _grammar_path.read_text()
 _parser = Lark(
     _lark_grammar,
     parser="lalr",
-    start="query",
+    start=["query", "aggregate"],
     propagate_positions=True,
     maybe_placeholders=False,
 )
@@ -66,8 +66,21 @@ def _count_conditions(tree: Tree, max_conditions: int = _MAX_CONDITIONS) -> int:
     return count[0]
 
 
-def parse(aql_string: str) -> Tree:
-    """Parse an AQL query string into a Lark Tree.
+def _find_child(tree: Tree, name: str) -> Tree | None:
+    """First direct child of ``tree`` whose rule name is ``name``, or ``None``."""
+    for child in tree.children:
+        if isinstance(child, Tree) and child.data == name:
+            return child
+    return None
+
+
+def parse(aql_string: str, start: str = "query") -> Tree:
+    """Parse an AQL statement into a Lark Tree under the named start rule.
+
+    Args:
+        aql_string: The statement text.
+        start: ``"query"`` (default — every pre-existing caller) or
+            ``"aggregate"`` (the AGGREGATE statement).
 
     Raises:
         AQLValidationError: If the query violates safety limits
@@ -80,7 +93,7 @@ def parse(aql_string: str) -> Tree:
         )
 
     try:
-        tree = _parser.parse(aql_string)
+        tree = _parser.parse(aql_string, start=start)
     except UnexpectedCharacters as e:
         raise AQLParseError(
             f"Unexpected character '{e.char}' at position {e.pos_in_stream}",
@@ -96,7 +109,23 @@ def parse(aql_string: str) -> Tree:
     except LarkError as e:
         raise AQLParseError(str(e)) from e
 
-    _check_depth(tree)
+    # The named start must be the root the parser actually built. This is an
+    # internal invariant, never user input; a parse error is still better than
+    # a downstream "Unknown tree node".
+    if tree.data != start:
+        raise AQLParseError(f"unexpected parse root {tree.data!r} for start {start!r}")
+
+    if start == "aggregate":
+        # The aggregate wrapper adds one level, so a depth check on the whole
+        # tree would reject a WHERE filter the query form accepts. The
+        # `aggregate_where` subtree takes the place of `query` as the depth
+        # root (measured equal to the query tree's depth at every nesting
+        # level), keeping the documented depth-10 ceiling its meaning (T-341-02).
+        where = _find_child(tree, "aggregate_where")
+        if where is not None:
+            _check_depth(where)
+    else:
+        _check_depth(tree)
     _count_conditions(tree)
 
     return tree

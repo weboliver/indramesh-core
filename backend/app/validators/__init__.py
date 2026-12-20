@@ -46,7 +46,7 @@ EscapedStr = Annotated[str, BeforeValidator(_escape_str)]
 PlainStr = Annotated[str, ...]
 
 
-# D-08 (Reversibility: costly): preserve this write-time layer alongside the
+# Reversibility: costly — this write-time layer must stay alongside the
 # frontend DOMPurify render-time layer; either layer alone is a security regression.
 # If URI-bearing attributes such as href or src are allowed later, configure
 # bleach's protocols= allow-list at the same time to reject unsafe URI schemes.
@@ -56,8 +56,10 @@ TEXTAREA_HTML_ALLOWED_TAGS = ["p", "br", "b", "strong", "u", "h1", "h2", "h3"]
 def sanitize_textarea_html(raw_html: str) -> str:
     # bleach strips disallowed tags but retains their text content. Script
     # bodies have no display value, so remove complete script elements first.
+    # The end tag accepts any browser-accepted attributes/newlines (`</script x>`,
+    # `</script\n bar>`) so a malformed closing tag cannot leave the body behind.
     without_script_elements = re.sub(
-        r"(?is)<script\b[^>]*>.*?</script\s*>", "", raw_html
+        r"(?is)<script\b[^>]*>.*?</script[^>]*>", "", raw_html
     )
     return bleach.clean(
         without_script_elements,

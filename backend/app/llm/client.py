@@ -13,6 +13,7 @@ served to a normal call and no test can reach a real provider.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -35,12 +36,23 @@ from app.llm.settings import (
     ResolvedLLMConfig,
     resolve_llm_config,
 )
+from app.services.outbound_url_guard import (
+    OutboundMetadataAddressRefused,
+    OutboundResolutionUnavailable,
+    OutboundUrlRefused,
+    check_resolved_target_sync,
+)
 
 _logger = logging.getLogger("app.llm")
 
 # Explicit request timeout (D-01 keeps the env contract at four + LLM_MODE):
 # a module constant, not a new env var.
 REQUEST_TIMEOUT_SECONDS = 60.0
+
+# D-21 (review decision 2026-12-12): a resolution failure is remembered for
+# this long so an outage does not block the event loop on every LLM call, and
+# is then retried — the client is never cached for a DNS failure.
+_UNRESOLVABLE_RETRY_SECONDS = 30.0
 
 # mode string -> instructor.Mode attribute name (mapped in client.py, not
 # settings.py, so settings.py stays vendor-free).
@@ -348,6 +360,53 @@ def _build_client(
 
 
 _singleton: Optional[LLMClient] = None
+_unresolvable_until: float = 0.0
+_unresolvable_error: Optional[str] = None
+
+
+class _LLMBaseUrlUnresolvable(LLMConfigError):
+    """A transient resolution failure for ``LLM_BASE_URL`` (D-21).
+
+    Private and deliberately an ``LLMConfigError`` so the facade convention is
+    unchanged, but ``get_llm_client`` treats it as *not cacheable*: a DNS
+    outage must not pin a broken client for the process lifetime.
+    """
+
+
+def _guard_base_url(config: ResolvedLLMConfig) -> None:
+    """Vet ``LLM_BASE_URL`` at build — literal host and resolved answers.
+
+    One delegated :func:`check_resolved_target_sync` call, never an early
+    ``allow_internal`` return here: that function runs the literal check first
+    with the opt-in passed in, so the scheme and missing-host refusals hold
+    even under ``LLM_ALLOW_INTERNAL=true``, while an applicable environment
+    proxy skips only the resolved step. Raises ``LLMConfigError`` (a refusal,
+    cacheable) or the private ``_LLMBaseUrlUnresolvable`` (transient, never
+    cached).
+    """
+    if not config.base_url:
+        return
+    try:
+        check_resolved_target_sync(
+            config.base_url, allow_internal=config.allow_internal
+        )
+    except OutboundMetadataAddressRefused as exc:
+        # WR-05: the opt-in is for an internal LLM endpoint, not a metadata
+        # channel — naming "set LLM_ALLOW_INTERNAL=true" here would be wrong.
+        raise LLMConfigError(
+            "LLM_BASE_URL targets a link-local, unspecified or multicast"
+            " address; LLM_ALLOW_INTERNAL does not waive that address class."
+        ) from exc
+    except OutboundUrlRefused as exc:
+        raise LLMConfigError(
+            "LLM_BASE_URL targets a private address; set LLM_ALLOW_INTERNAL=true"
+            " to allow an internal endpoint."
+        ) from exc
+    except OutboundResolutionUnavailable as exc:
+        raise _LLMBaseUrlUnresolvable(
+            "LLM_BASE_URL could not be resolved; the LLM client is not cached"
+            " and is retried in 30 seconds."
+        ) from exc
 
 
 def get_llm_client(*, transport: Any = None) -> LLMClient:
@@ -362,6 +421,16 @@ def get_llm_client(*, transport: Any = None) -> LLMClient:
       call, never overwrites the configured client, and no test can reach a
       real provider.
 
+    The ``LLM_BASE_URL`` outbound guard runs here, at build (D-21): a private
+    or otherwise non-public literal/answer yields a facade that carries the
+    sanitized ``LLMConfigError`` and whose calls raise it — loud, never a
+    silent fallback and never a request to the endpoint. A deterministic
+    refusal is cached like any other config error; a resolution *failure* is
+    remembered for 30 seconds (``_UNRESOLVABLE_RETRY_SECONDS``) and then
+    retried, without caching a facade. An applicable environment proxy skips
+    the resolved-address step (the proxy resolves the target); the literal
+    checks still run.
+
     A missing key yields a facade whose ``is_configured()`` is False and whose
     calls raise ``LLMNotConfigured``; an invalid config yields a facade that
     carries the sanitized ``LLMConfigError`` and whose calls raise it. Neither
@@ -373,24 +442,70 @@ def get_llm_client(*, transport: Any = None) -> LLMClient:
             return LLMClient(config_error=error)
         if not config.api_key:
             return LLMClient(config=config)
+        try:
+            _guard_base_url(config)
+        except LLMConfigError as exc:
+            return LLMClient(config_error=exc)
         return _build_client(config, transport=transport)
 
-    global _singleton
+    global _singleton, _unresolvable_error, _unresolvable_until
     if _singleton is None:
+        if time.monotonic() < _unresolvable_until:
+            return LLMClient(
+                config_error=_LLMBaseUrlUnresolvable(
+                    _unresolvable_error or "LLM_BASE_URL could not be resolved."
+                )
+            )
         config, error = _resolve_or_error()
         if error is not None:
             _singleton = LLMClient(config_error=error)
         elif not config.api_key:
             _singleton = LLMClient(config=config)
         else:
-            _singleton = _build_client(config)
+            try:
+                _guard_base_url(config)
+            except _LLMBaseUrlUnresolvable as exc:
+                _unresolvable_until = (
+                    time.monotonic() + _UNRESOLVABLE_RETRY_SECONDS
+                )
+                _unresolvable_error = str(exc)
+                return LLMClient(config_error=exc)
+            except LLMConfigError as exc:
+                _singleton = LLMClient(config_error=exc)
+            else:
+                _singleton = _build_client(config)
+                _unresolvable_until = 0.0
+                _unresolvable_error = None
     return _singleton
 
 
+async def get_llm_client_async(*, transport: Any = None) -> LLMClient:
+    """The async entry point for the sync factory — never blocks the loop.
+
+    ``get_llm_client`` keeps its synchronous contract because ``ctx.llm`` is a
+    property of the plugin seam and cannot await. Its build step resolves
+    ``LLM_BASE_URL`` through a bounded (``RESOLVE_TIMEOUT_SECONDS``) blocking
+    lookup, so calling it directly from a coroutine would stall the event loop
+    for the DNS round trip — and again on every retry after the
+    ``_UNRESOLVABLE_RETRY_SECONDS`` window during a resolver outage (341.2
+    WR-01). Every async caller (the config route, the connection probe, the
+    plugin responses, the backend lifespan and the worker startup) goes through
+    this wrapper, which runs the factory in a worker thread.
+
+    The already-built singleton is returned without a thread hop, so the hot
+    path stays a plain attribute read.
+    """
+    if transport is None and _singleton is not None:
+        return _singleton
+    return await asyncio.to_thread(get_llm_client, transport=transport)
+
+
 def reset_llm_client() -> None:
-    """Clear the process singleton (tests; 302-04 relies on this)."""
-    global _singleton
+    """Clear the process singleton and the retry window (tests; 302-04)."""
+    global _singleton, _unresolvable_error, _unresolvable_until
     _singleton = None
+    _unresolvable_until = 0.0
+    _unresolvable_error = None
 
 
 def _resolve_or_error() -> tuple[Optional[ResolvedLLMConfig], Optional[LLMConfigError]]:

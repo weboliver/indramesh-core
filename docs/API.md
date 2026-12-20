@@ -528,7 +528,9 @@ Beyond standard CRUD, `Task` (`app/api/tasks.py`) exposes discovery and action e
 | `POST` | `/tasks/{task_id}/cancel` | `200` / `404` / `409` | Sets a cancellation flag the worker checks between processing steps (cooperative cancellation, not immediate kill). `409` if the task is not in a cancellable state. |
 
 Retry and cancel require `tasks:create`. Cancel returns `TaskResponse`, while retry returns
-`TaskActionResponse`. Plugin creation and retry additionally authorize the **current caller**
+`TaskActionResponse`. Retrying an `EXPORT` task additionally requires `exports:create`, the same
+gate as creating an export through `POST /tasks/` or `POST /exports/`; `tasks:create` alone is not
+enough. Plugin creation and retry additionally authorize the **current caller**
 against the task declaration: missing permission gives `403`, invalid type/parameters `422`,
 and unavailable runtime or admission rejection `409`. Creating a plugin task also enqueues it;
 enqueue failure is not silently swallowed.
@@ -684,6 +686,11 @@ Both entities are also referenced by `Schedule.template_type`/`template_id` (see
 [Schedules — Preview](#schedules--preview)) for cron/interval-driven recurring runs — a
 `Schedule` row is what turns a stored definition into a periodic `POST /tasks/`-style invocation.
 
+CSV exports neutralize spreadsheet formula injection: values and mapping header cells that begin
+with `=`, `+`, `-`, `@`, a tab or a carriage return are written with a leading apostrophe, so
+opening the export in a spreadsheet application does not evaluate user-controlled text as a
+formula.
+
 ## Plugin Discovery, Administration and Runtime
 
 `app/api/plugins.py` is the Core management router. Runtime access is deliberately separate
@@ -695,7 +702,7 @@ from administration: seeded Editor/Viewer roles can use `plugin-runtime:use` wit
 | `GET` | `/plugins/` | Installed-plugin administration list (`List[PluginResponse]`) | JWT + `plugins:read` |
 | `GET` | `/plugins/runtime` | Active-plugin discovery (`List[PluginRuntimeResponse]`) | JWT + `plugin-runtime:use` |
 | `GET` | `/plugins/{name}` | Plugin administration details | JWT + `plugins:read` |
-| `GET` | `/plugins/{name}/health` | Dispatch loaded plugin health check; result `{"healthy": true}` or unhealthy result | JWT + `plugins:read` |
+| `GET` | `/plugins/{name}/health` | Dispatch loaded plugin health check; result `{"healthy": true}` or `{"healthy": false, "error": "<bounded message naming plugin, method and exception type or timeout>"}` — never the raw exception text | JWT + `plugins:read` |
 | `GET` | `/plugins/{name}/config` | Defaults-applied, secret-masked config | JWT + `plugins:manage` |
 | `PUT` | `/plugins/{name}/config` | Validate and encrypt config; returns masked view | JWT + `plugins:manage` |
 | `PUT` | `/plugins/{name}/state` | Disable/reactivate plugin; returns `PluginResponse` | JWT + `plugins:manage` |
@@ -778,7 +785,10 @@ the strict Core boundary **`POST /schemas/from-tree`** (`schemas:create`), which
 same whole-tree materializer as the plugin SDK `create_schema_from_tree`. The whole tree is
 validated before any write — an invalid tree is `422` with an offending `{path, reason}`, a
 name/key conflict is `409` and a missing Source is `404`; nothing is written in any error case and
-generation never writes. Because the save is Core-owned, an already-accepted draft still saves while
+generation never writes. The REST body may also carry an optional `keygen` (the prefix of generated
+object keys, at most 100 characters); a blank or missing value derives it from the schema name, and a
+`keygen` another schema in the same Source already uses is a `409`. The plugin SDK
+`SchemaTreeCreate` has no such field, so plugin-created schemas keep the name-derived key generator. Because the save is Core-owned, an already-accepted draft still saves while
 the supplying plugin is disabled.
 
 ## Jira Bridging (Jira Plugin)
@@ -889,6 +899,11 @@ Beyond standard CRUD, `Schedule` (`app/api/schedules.py`) exposes two action end
 |---|---|---|---|---|
 | `POST` | `/schedules/preview` | `200` / `422` | `schedules:read` | Body: `SchedulePreviewRequest` (cron/interval definition, without persisting a `Schedule` row). Returns `SchedulePreviewResponse` (`{"human_readable": "<cron description + timezone>"}`) — a human-readable description of the cron expression, used by the UI to validate it before saving. `422` on an invalid schedule definition. |
 | `POST` | `/schedules/{schedule_id}/run` | `202` / `404` | `schedules:update` | Executes the schedule's task immediately, outside its normal cron timing. Fires `_execute_scheduled_job(schedule_id)` (`app/services/scheduler_manager.py`) via `asyncio.ensure_future` without awaiting it — the route returns `202 {"status": "enqueued", "schedule_id": "..."}` right away; the Task itself is created and tracked inside `_execute_scheduled_job`'s own DB session, not returned here. `404` if the schedule doesn't exist. |
+
+A schedule that uses an export template additionally requires the acting user to hold
+`exports:create` on create and update, and the unattended fire path re-resolves the schedule
+creator's current permissions and refuses fail-closed (writes no Export or Task) when the creator
+is missing, inactive or has lost `exports:create`.
 
 ## Settings
 
@@ -1386,8 +1401,9 @@ selectivity-cutoff fallback to pure Postgres for low-selectivity queries, then
 
 | Method | Path | Status | Description |
 |---|---|---|---|
-| `POST` | `/aql/objects` | `200` / `422` | Body: `AQLQuery` (`qlQuery`, `page` default `1`, `pageSize` default `100`, max `500`). Returns `AQLResponse` (`items: [ObjectResponse]`, `total`, `page`, `page_size`). Parse errors return `422` with `{"error": {"code": "PARSE_ERROR", "message", "line", "column"}}`; validation errors (limits exceeded, type mismatches) return `422` with `{"error": {"code": "VALIDATION_ERROR", "message"}}`. |
-| `POST` | `/aql/groups` | `200` / `422` | Body: `AQLGroupRequest` (`qlQuery`, `groupBy`, `dateUnit`, `metrics`, `metricAttributeId`, `bucketCap` default `100` and at most `100`). Returns the `ObjectGroupResponse` shape documented under [Object Groups — Counts and Value Buckets](#object-groups--counts-and-value-buckets). The two error envelopes above are unchanged. |
+| `POST` | `/aql/objects` | `200` / `422` | Body: `AQLQuery` (`qlQuery`, `page` default `1`, `pageSize` default `100`, max `500`). Returns `AQLResponse` (`items: [ObjectResponse]`, `total`, `page`, `page_size`). Parse errors return `422` with `{"error": {"code": "PARSE_ERROR", "message", "line", "column"}}`; validation errors (limits exceeded, type mismatches) return `422` with `{"error": {"code": "VALIDATION_ERROR", "message"}}`. A valid `AGGREGATE` statement answers `422` with `{"error": {"code": "WRONG_STATEMENT_FORM", "message"}}` naming `POST /aql/aggregate`. |
+| `POST` | `/aql/groups` | `200` / `422` | Body: `AQLGroupRequest` (`qlQuery`, `groupBy`, `dateUnit`, `metrics`, `metricAttributeId`, `bucketCap` default `100` and at most `100`). Returns the `ObjectGroupResponse` shape documented under [Object Groups — Counts and Value Buckets](#object-groups--counts-and-value-buckets). The two error envelopes above are unchanged; a valid `AGGREGATE` statement answers `422` with `{"error": {"code": "WRONG_STATEMENT_FORM", "message"}}` naming `POST /aql/aggregate`. |
+| `POST` | `/aql/aggregate` | `200` / `422` | Body: `AQLAggregateRequest` (`statement`, `bucketCap` default `100` and at most `100`). Returns the same `ObjectGroupResponse` shape documented under [Object Groups — Counts and Value Buckets](#object-groups--counts-and-value-buckets). A valid statement of the other form answers `422` with `{"error": {"code": "WRONG_STATEMENT_FORM", "message"}}` naming `POST /aql/objects`. |
 | `POST` | `/aql/suggest` | `200` | Body: `AQLSuggestRequest` (`qlQuery`, `cursorPos`). Returns classified next-token autocomplete suggestions (`AQLSuggestResponse`). Read-only and advisory-only — a structurally invalid prefix returns an empty `suggestions` list, never a `422`. No dedicated rate-limit override; sits behind the standard global limiter. |
 
 **Aggregation (`POST /aql/groups`).** The grammar keeps no `GROUP BY` (D-03): the query compiles
@@ -1401,6 +1417,28 @@ supported, because grouping runs through the same materialised PK set `/aql/obje
 group `total` therefore equals that route's `total` for the same query. A rejected `groupBy` or
 `metrics` token answers the `VALIDATION_ERROR` envelope whose `message` is the same text REST puts in
 `detail` (`group_by: unknown attribute '<token>'`). The public AQL endpoint is unchanged (D-04).
+
+**Aggregation by statement (`POST /aql/aggregate`).** Grouping now has a statement form of its own;
+the grammar still keeps no `GROUP BY`. The form is `AGGREGATE [projection] [BY key [PER
+day|week|month]] [WHERE filter]`: the projection comes first, at most one `BY` is allowed, `PER`
+appears only together with `BY`, and `ORDER BY is rejected` because the bucket order belongs to the
+aggregation contract. `count()` is optional and maps to no metric function, and a statement without
+`BY` answers the total row. An unknown, read-DENY'd, hidden, JSON or ambiguous key answers the same
+text `/aql/groups` answers. `bucketCap is transport` — the statement says *what* is aggregated, never
+*how much* comes back. The rule is that the metric attribute is the one named attribute: a second,
+different attribute is rejected, while repeated functions over that one attribute keep the service's
+duplicate-metric rejection. The public AQL endpoint refuses an `AGGREGATE` statement; it is not
+available there (D-04).
+
+**Aggregation bounds (both aggregation routes).** A statement that runs past the configured bound
+answers `422` with `{"error": {"code": "QUERY_TIMEOUT", "message", "source": "statement_timeout" | "wall_clock"}}`
+— `statement_timeout` when Postgres cancelled the statement, `wall_clock` when the Python time
+between statements hit the limit — and never a `504` or a `500`. A statement whose structural OR
+materialises more object PKs than the configured limit answers `422` with the `VALIDATION_ERROR`
+envelope naming the matched count and the limit; the OR-path bound is checked after the set is
+materialised, so it prevents the wide `IN (…)` statement rather than the collection, and it also
+applies to the same OR filter on `/aql/groups`. `/aql/objects carries no statement timeout` and no
+PK bound: the list route's cost profile is outside the aggregation bounds.
 
 **Public API endpoint** — `GET /public/api/v1/aql/objects` (`app/public_api/aql.py`),
 `require_public_hierarchy_read("objects")` — a Jira-IQL-compatible envelope, not the internal
@@ -1611,10 +1649,11 @@ Nginx's `client_max_body_size` is a twin limit at the edge, not the authoritativ
 middleware counts the bytes it receives on every non-exempt request, so a direct backend call is
 bounded too. For the two
 import uploads Nginx sets a bounded `64 MiB` ceiling (identical blocks in `nginx/nginx.conf` and
-`deploy/helm/indramesh/nginx.conf`, which the chart embeds verbatim), deliberately above the 50 MiB
-handler default and deliberately not unbounded; raising `IMPORT_MAX_FILE_SIZE` past 64 MiB means
-raising that ceiling in both files. The object-file upload keeps its own unbounded gateway
-exception because its service relays into storage without ever holding the file in memory.
+`deploy/helm/indramesh/nginx.conf`), deliberately above the 50 MiB handler default and deliberately
+not unbounded; raising `IMPORT_MAX_FILE_SIZE` past 64 MiB means raising that ceiling in both files.
+The object-file upload carries the same `64 MiB` gateway ceiling, deliberately above the 50 MB
+default and the 2048 MB administrator cap. The chunk counter in `object_file_service` stays the
+authoritative limit there; the edge bound is a twin, never the decision.
 
 ## Request/Response Formats and Error Codes
 

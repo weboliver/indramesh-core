@@ -1,4 +1,7 @@
-?start: query
+// Two named starts: the ordinary query and the aggregation statement. parser.py
+// builds ONE Lark with start=["query", "aggregate"], so every parse() call names
+// its start; a bare _parser.parse(text) raises ConfigurationError by design.
+?start: query | aggregate
 
 query: expression order_by?
 
@@ -89,6 +92,34 @@ order_key: order_field ORDER_DIRECTION?
 // *after* a field.
 order_field: NAME | STRING
 
+// --- AGGREGATE statement (second start) -----------------------------------
+// The statement form decides the response type; the WHERE clause reuses the
+// one `expression` rule so the filter language never forks. `AGGREGATE`, `BY`,
+// `PER` and `WHERE` are anonymous literals INSIDE their rules — never combined
+// terminals (the ORDER BY whitespace trap above applies identically).
+// `order_by` is deliberately allowed so the transformer can reject it with a
+// reason (D-04) instead of a generic parse error.
+aggregate: "AGGREGATE"i projection? aggregate_by? aggregate_where? order_by?
+
+// `count()` contributes no metric function (D-02); a metric is always
+// fn("attr"). `?metric_call` inlines the wrapper and keeps the two node names.
+projection: metric_call ("," metric_call)*
+
+?metric_call: "count"i "(" ")"          -> count_call
+            | METRIC_FN "(" STRING ")"  -> metric_call
+
+aggregate_by: "BY"i group_key ("PER"i date_unit)?
+
+group_key: NAME | STRING
+
+// DATE_UNIT is a NAMED terminal so the unit survives into the tree: an
+// alternation of anonymous string literals inside a rule is filtered out by
+// Lark ("date_unit" would have no children and the transformer could not read
+// the unit). Contextual lexing keeps `BY day` a NAME group key.
+date_unit: DATE_UNIT
+
+aggregate_where: "WHERE"i expression
+
 STRING: "\"" (/[^\"]+/)? "\""
 
 NUMBER: /-?\d+(\.\d+)?/
@@ -118,6 +149,11 @@ ORDER_DIRECTION: "ASC"i | "DESC"i
 
 NAME: /[a-zA-Z_][a-zA-Z0-9_]*/
 // NAME is used for the "name" keyword in ORDER BY name
+
+// The allowed metric functions (D-05) and the date units (D-03). DATE_UNIT is
+// only expected after PER, so `BY day` still lexes `day` as a NAME.
+METRIC_FN: "sum"i | "min"i | "max"i | "avg"i
+DATE_UNIT: "day"i | "week"i | "month"i
 
 %import common.WS
 %ignore WS

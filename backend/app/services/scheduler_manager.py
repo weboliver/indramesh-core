@@ -18,6 +18,7 @@ from app.db.redis import get_arq_pool
 from app.logging.worker import with_scheduler_log_context
 from app.models.schedule import Schedule
 from app.models.task import Task, TaskStatus, TaskType, TaskStep
+from app.models.user import User
 from app.models.export_definition import ExportDefinition
 from app.models.object_type import ObjectType
 from app.schemas.crud import TaskCreate
@@ -637,6 +638,36 @@ async def _execute_scheduled_job(schedule_id: str):
                         schedule_id,
                     )
                     return
+
+                # The schedule fires unattended, so the creator's CURRENT
+                # permissions are resolved again and the export capability is
+                # required at fire time too. A missing/inactive creator or a
+                # revoked permission refuses fail-closed before any row is
+                # written, the same refusal shape as the creatorless schedule.
+                creator_id = schedule.creator_id
+                creator = (
+                    await session.execute(select(User).where(User.id == creator_id))
+                ).scalar_one_or_none()
+                if creator is None or not creator.is_active:
+                    logger.warning(
+                        "Schedule %s creator %s is missing or inactive; refusing "
+                        "scheduled export",
+                        schedule_id,
+                        creator_id,
+                    )
+                    return
+                if not creator.is_superuser:
+                    from app.services.auth_service import resolve_user_permissions
+
+                    permissions = await resolve_user_permissions(str(creator_id))
+                    if "exports:create" not in permissions:
+                        logger.warning(
+                            "Schedule %s creator %s lacks exports:create; refusing "
+                            "scheduled export",
+                            schedule_id,
+                            creator_id,
+                        )
+                        return
 
                 # Create Export instance owned by the schedule creator, so the
                 # file is visible to that user only (exports ownership rule).

@@ -3,10 +3,12 @@ import logging
 import time
 
 import sqlalchemy.exc
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase
 import os
+
+from app.env_reader import read_positive_int_env
 
 # Phase 98 — DATABASE_URL construction from component env vars (CONFIG-01)
 # Separates secrets (credentials) from deployment artifacts (docker-compose.yml).
@@ -121,15 +123,19 @@ pool_size, max_overflow, pool_recycle, pool_pre_ping = get_pool_config()
 
 
 def get_pool_timeout() -> int:
-    """Seconds a request waits for a pooled connection before it is refused (D-01).
+    """Seconds a process waits for a pooled connection before it is refused (D-01).
 
-    Override via ``DB_POOL_TIMEOUT``. Request-side only: ``get_db`` holds one
-    connection per request, so an exhausted pool must answer promptly instead of
-    parking the request for SQLAlchemy's 30 s default. ``app.worker_entry`` pins
-    its own value for the worker process (``WORKER_DB_POOL_TIMEOUT``), because a
-    worker job that waits for a connection must keep waiting.
+    Override via ``DB_POOL_TIMEOUT``. It applies to every process that imports
+    ``app.db``: ``get_db`` holds one connection per request, so an exhausted pool
+    must answer promptly instead of parking the request for SQLAlchemy's 30 s
+    default. The worker (``app.worker_entry``) and the maintenance/cut-over
+    entrypoint (``app.maintenance.__main__``) pin their own value through
+    ``WORKER_DB_POOL_TIMEOUT`` and ``MAINTENANCE_DB_POOL_TIMEOUT`` before that
+    import, because a job or a cut-over step that waits for a connection must keep
+    waiting. Non-integer, empty, zero and negative values fall back to this default
+    with one warning that names the variable (``app.env_reader``).
     """
-    return int(os.getenv("DB_POOL_TIMEOUT", "5"))
+    return read_positive_int_env("DB_POOL_TIMEOUT", 5)
 
 
 #: The bounded request-side pool wait (331.4, PERF-POOL-01, D-01). Used in the
@@ -182,15 +188,27 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
     request's work, and commit or rollback ends it before the connection goes
     back to the pool. ``async_session_maker`` (the worker's maker) never sets it,
     so a worker job keeps waiting on a lock.
+
+    The bound is issued when a transaction of the request session begins, not
+    when the session is created (335, pool hold-and-wait). An eager ``SET LOCAL``
+    checked a connection out before FastAPI resolved the auth dependencies,
+    which open their own sessions: every request then held two connections at
+    once, and with more concurrent requests than half the pool all of them held
+    one and waited for the second until the pool timeout broke the deadlock.
+    Every transaction of the request carries it — the one after a mid-request
+    commit and the one after ``release_request_connection`` included — and each
+    ``SET LOCAL`` still ends with its own transaction (335 review WR-04).
     """
     async with async_session_maker() as session:
-        # No bind parameter: PostgreSQL's SET does not accept one. The value is
-        # an int constant defined in this module. SET LOCAL needs the autobegin
-        # transaction SQLAlchemy opens for this statement and ends with it.
-        await session.execute(
-            text(f"SET LOCAL lock_timeout = '{REQUEST_LOCK_TIMEOUT_MS}ms'")
-        )
+        event.listen(session.sync_session, "after_begin", _bound_request_lock_wait)
         yield session
+
+
+def _bound_request_lock_wait(_session, _transaction, connection) -> None:
+    # No bind parameter: PostgreSQL's SET does not accept one. The value is an
+    # int constant defined in this module. SET LOCAL ends with the transaction
+    # that has just begun on this connection.
+    connection.exec_driver_sql(f"SET LOCAL lock_timeout = '{REQUEST_LOCK_TIMEOUT_MS}ms'")
 
 
 def is_lock_timeout_error(exc: BaseException) -> bool:
@@ -204,6 +222,39 @@ def is_lock_timeout_error(exc: BaseException) -> bool:
     if type(original).__name__ == "LockNotAvailableError":
         return True
     return getattr(original, "sqlstate", None) == "55P03"
+
+
+def is_statement_timeout_error(exc: object) -> bool:
+    """True when ``exc`` is PostgreSQL's ``query_canceled`` (SQLSTATE 57014).
+
+    A ``statement_timeout`` cancel reaches the application as an OUTER
+    SQLAlchemy ``DBAPIError`` whose own ``sqlstate`` is ``None``; the ``57014``
+    marker and the asyncpg ``QueryCanceledError`` class live one level down
+    (``DBAPIError`` -> asyncpg error -> ``QueryCanceledError``), which is why
+    matching the outer object never fires. The check therefore reads ``orig``
+    first and then walks the ``__cause__``/``__context__`` chain with a cycle
+    guard — the same chain the GraphQL limit layer reads, kept here as a
+    sibling of ``is_lock_timeout_error`` so the two request bounds share one
+    module. Matched by class name and SQLSTATE, never an isinstance against
+    asyncpg, so this module keeps no import-time dependency on the driver.
+    """
+    original = getattr(exc, "orig", None)
+    if getattr(original, "sqlstate", None) == "57014":
+        return True
+    if type(original).__name__ == "QueryCanceledError":
+        return True
+    seen: set[int] = set()
+    current: object | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if getattr(current, "sqlstate", None) == "57014":
+            return True
+        if type(current).__name__ == "QueryCanceledError":
+            return True
+        current = getattr(current, "__cause__", None) or getattr(
+            current, "__context__", None
+        )
+    return False
 
 
 #: The one wording a bounded lock wait answers with (331.2-13). Names the
@@ -285,8 +336,9 @@ async def release_request_connection(session: AsyncSession) -> None:
     """Return this request's pooled connection before an external call (331.4, D-06).
 
     ``reset()`` ends the request's transaction, so the ``SET LOCAL
-    lock_timeout`` bound that ``get_db`` applied ends with it. Use this only on
-    a read-only path where no row-lock wait can follow — a write that still has
+    lock_timeout`` bound that ``get_db`` applied ends with it — and a caller's
+    uncommitted work is discarded with the transaction. Use this only on a
+    read-only path where no row-lock wait can follow — a write that still has
     a lock wait pending must keep its transaction and its bound. The session
     stays usable: its next statement checks a connection out again.
     """

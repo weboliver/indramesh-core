@@ -25,12 +25,14 @@
 #     once by the caller on the run that generated it (D-10).
 #
 # Prerequisites, all supplied by the sourcing environment (D-01a):
-#   die, step, env_file_value, _normalize_env_value
+#   die, step, env_file_value, env_file_find, _env_assignment_parse
 #     — from scripts/k8s/lib/common.sh, the base library both stack libraries
 #       source. This core reaches every value through the stack-neutral reader
-#       `env_file_value` ONLY, never through a stack-namespaced helper, so it is
-#       usable from either stack; it calls no `docker_*` and no k8s-specific
-#       helper.
+#       `env_file_value` / `env_file_find` ONLY, never through a stack-namespaced
+#       helper, so it is usable from either stack; it calls no `docker_*` and no
+#       k8s-specific helper. `env_file_find` is the ONE parser (Phase 336), so a
+#       spelling the installer accepts is read exactly like the backup redactor
+#       reads it.
 #   ROOT_DIR
 #     — only for the container-backed value helper (`ensure_backend_image`,
 #       `container_python_value`).
@@ -78,6 +80,13 @@ ENV_SECRET_KEYS=(
   GRAFANA_ADMIN_PASSWORD
 )
 SECRET_PLACEHOLDER="CHANGE_ME"
+
+# Custody marker for a backup set's env copy (Phase 336, D-09/D-24): the value
+# replaces FERNET_KEY and FERNET_KEY_OLD in the copy inside a set. It is
+# deliberately NOT a valid Fernet key and NOT the CHANGE_ME placeholder — the
+# installer must refuse it rather than generate a replacement key, because a
+# generated key cannot decrypt the data in that set.
+BACKUP_ENV_REDACTED_MARKER='__INDRAMESH_BACKUP_KEY_IN_CUSTODY__'
 
 generate_secret_value() {  # generate_secret_value [hex|admin|opensearch] — echo a fresh secret
   case "${1:-hex}" in
@@ -209,20 +218,21 @@ _is_env_secret_key() {  # _is_env_secret_key <key> — 0 when the installer owns
 }
 
 _env_placeholder_keys() {  # _env_placeholder_keys <env_file> — echo the secret keys still holding a placeholder or nothing
-  local env_file="$1" line key value
+  local env_file="$1" line key value parse_rc
   while IFS= read -r line || [ -n "$line" ]; do
-    case "$line" in
-      ''|'#'*) continue ;;
-    esac
-    key=""
-    if printf '%s' "$line" | grep -qE '^[[:space:]]*[A-Z_][A-Z0-9_]*='; then
-      key="$(printf '%s' "$line" | sed -E 's/^[[:space:]]*([A-Z_][A-Z0-9_]*)=.*/\1/')"
-    fi
-    [ -n "$key" ] || continue
+    parse_rc=0
+    _env_assignment_parse "$line" || parse_rc=$?
+    # An unparseable line is refused by fill_env_placeholders' main loop before
+    # any file is replaced. This pre-scan only decides whether the shared image
+    # must be built, so it ignores the line here rather than dying inside the
+    # command substitution that calls this function.
+    [ "$parse_rc" -eq 0 ] || continue
+    key="$ENV_ASSIGNMENT_KEY"
     _is_env_secret_key "$key" || continue
-    # Normalised before the comparison (the single definition in common.sh):
-    # the raw remainder would read a CRLF or quoted placeholder as a set value.
-    value="$(_normalize_env_value "${line#*=}")"
+    # The parser is the single definition of the value (comments, quotes and
+    # CR stripped once), so a CRLF or quoted placeholder reads exactly like a
+    # plain one here.
+    value="$ENV_ASSIGNMENT_VALUE"
     if [ -z "$value" ] || [ "$value" = "$SECRET_PLACEHOLDER" ]; then
       printf '%s\n' "$key"
     fi
@@ -233,7 +243,7 @@ fill_env_placeholders() {  # fill_env_placeholders <env_file>
   # Sets GENERATED_SECRET_COUNT and GENERATED_ADMIN_PASSWORD (the latter only
   # when THIS run generated the admin password — D-10).
   local env_file="${1:?env file required}"
-  local tmp line key value new_value
+  local tmp line key value new_value parse_rc rc
   GENERATED_SECRET_COUNT=0
   GENERATED_ADMIN_PASSWORD=""
   [ -f "$env_file" ] || die "secrets" "environment file missing: $env_file"
@@ -254,42 +264,68 @@ fill_env_placeholders() {  # fill_env_placeholders <env_file>
   fi
 
   while IFS= read -r line || [ -n "$line" ]; do
-    case "$line" in
-      ''|'#'*)
-        printf '%s\n' "$line" >> "$tmp"
-        continue
-        ;;
-    esac
     key=""
-    if printf '%s' "$line" | grep -qE '^[[:space:]]*[A-Z_][A-Z0-9_]*='; then
-      key="$(printf '%s' "$line" | sed -E 's/^[[:space:]]*([A-Z_][A-Z0-9_]*)=.*/\1/')"
+    value=""
+    parse_rc=0
+    _env_assignment_parse "$line" || parse_rc=$?
+    # An assignment whose value opens a quote that does not close on this line,
+    # or that continues with a backslash, cannot be read by any line-oriented
+    # consumer (Phase 336 CR-01). Refuse BEFORE the temp file is moved into
+    # place, naming the key and the reason, never the value: rewriting half a
+    # value would corrupt the .env and could leave a secret in a set.
+    if [ "$parse_rc" -eq 2 ]; then
+      rm -f "$tmp"
+      die "secrets" "${ENV_ASSIGNMENT_KEY:-an assignment} in $env_file is not a single-line assignment: $ENV_ASSIGNMENT_REASON — refusing to rewrite an env file whose value cannot be read reliably (a quoted value must close on the same line)"
     fi
-    if [ -n "$key" ] && _is_env_secret_key "$key"; then
-      # Same single definition as the pre-scan and the fail-closed check below:
-      # a CRLF (`CHANGE_ME` + CR) or quoted placeholder must be filled, not
-      # mistaken for an already-set value (D-07). A genuine value that merely
-      # carries a CR or quotes is NOT touched here — the raw line is copied
+    if [ "$parse_rc" -eq 0 ]; then
+      key="$ENV_ASSIGNMENT_KEY"
+      value="$ENV_ASSIGNMENT_VALUE"
+    fi
+    if [ -n "$key" ]; then
+      # The parser is the single definition the pre-scan and the fail-closed
+      # check below use: a CRLF (`CHANGE_ME` + CR), a quoted placeholder, an
+      # `export` prefix or whitespace before '=' all read as the same
+      # assignment, so a placeholder can never pass as an already-set value
+      # (D-07). A genuine value is NOT rewritten here — the raw line is copied
       # through below; only a generated value replaces a line, and it is
       # written back unquoted and without a CR.
-      value="$(_normalize_env_value "${line#*=}")"
-      if [ -z "$value" ] || [ "$value" = "$SECRET_PLACEHOLDER" ]; then
-        new_value="$(_gen_for_key "$key")"
-        [ -n "$new_value" ] || die "secrets" "secret generation produced no value for $key"
-        printf '%s=%s\n' "$key" "$new_value" >> "$tmp"
-        GENERATED_SECRET_COUNT=$((GENERATED_SECRET_COUNT + 1))
-        if [ "$key" = "ADMIN_PASSWORD" ]; then
-          GENERATED_ADMIN_PASSWORD="$new_value"
-        fi
-        continue
-      fi
-      # Present but carried over, so it is NOT regenerated (rotating
-      # JWT_SECRET_KEY ends every session and is the operator's decision): it
-      # must satisfy the same 32-character floor the backend enforces at startup,
-      # or the installer aborts by key name here instead of the backend dying
-      # later (SESS-04, T-321-13).
-      if [ "$key" = "JWT_SECRET_KEY" ] && ! jwt_secret_key_compliant "$value"; then
+      # A backup set's env copy carries BACKUP_ENV_REDACTED_MARKER in place of
+      # FERNET_KEY / FERNET_KEY_OLD (Phase 336 D-09/D-24). It is NOT an unset
+      # value: the fill must never treat it like the CHANGE_ME placeholder and
+      # mint a replacement, because a new key cannot decrypt the ciphertext in
+      # the restored database. FERNET_KEY_OLD is optional and therefore not in
+      # ENV_SECRET_KEYS, but a marker there is exactly as fatal — the backend
+      # refuses an invalid Fernet key at startup — so both names are refused,
+      # whatever spelling carried them (WR-03). Refuse by key name, name the
+      # file and the consequence, never echo the value, and drop the temporary
+      # file so no half-written env survives (the JWT-length refusal's idiom
+      # below). The branch sits strictly before the placeholder branch so the
+      # marker can never be mistaken for "fill me".
+      if { _is_env_secret_key "$key" || [ "$key" = "FERNET_KEY_OLD" ]; } \
+        && [ "$value" = "$BACKUP_ENV_REDACTED_MARKER" ]; then
         rm -f "$tmp"
-        die "secrets" "JWT_SECRET_KEY is shorter than the 32-character minimum — set a compliant value (python -c \"import secrets; print(secrets.token_urlsafe(32))\") instead of deleting the file"
+        die "secrets" "$key holds the backup-set custody marker in $env_file — the real value must be restored from key custody; refusing to generate a new key that would make the stored ciphertext unreadable"
+      fi
+      if _is_env_secret_key "$key"; then
+        if [ -z "$value" ] || [ "$value" = "$SECRET_PLACEHOLDER" ]; then
+          new_value="$(_gen_for_key "$key")"
+          [ -n "$new_value" ] || die "secrets" "secret generation produced no value for $key"
+          printf '%s=%s\n' "$key" "$new_value" >> "$tmp"
+          GENERATED_SECRET_COUNT=$((GENERATED_SECRET_COUNT + 1))
+          if [ "$key" = "ADMIN_PASSWORD" ]; then
+            GENERATED_ADMIN_PASSWORD="$new_value"
+          fi
+          continue
+        fi
+        # Present but carried over, so it is NOT regenerated (rotating
+        # JWT_SECRET_KEY ends every session and is the operator's decision): it
+        # must satisfy the same 32-character floor the backend enforces at startup,
+        # or the installer aborts by key name here instead of the backend dying
+        # later (SESS-04, T-321-13).
+        if [ "$key" = "JWT_SECRET_KEY" ] && ! jwt_secret_key_compliant "$value"; then
+          rm -f "$tmp"
+          die "secrets" "JWT_SECRET_KEY is shorter than the 32-character minimum — set a compliant value (python -c \"import secrets; print(secrets.token_urlsafe(32))\") instead of deleting the file"
+        fi
       fi
     fi
     printf '%s\n' "$line" >> "$tmp"
@@ -302,11 +338,20 @@ fill_env_placeholders() {  # fill_env_placeholders <env_file>
   # publicly known credential). An absent/empty key and a surviving placeholder
   # are different failures and are reported as such: an absent key means the
   # fill never reached it (a truncated or incomplete env file), not that the
-  # placeholder is still there. `env_file_value` applies the same
-  # _normalize_env_value as the fill, so "not filled" can never mean "still
-  # holds the placeholder, spelled with a CR or in quotes".
+  # placeholder is still there. `env_file_find` is the same parser the fill and
+  # the redactor use, so "not filled" can never mean "still holds the
+  # placeholder, spelled with a CR, in quotes, behind `export` or with blanks
+  # before '='", and an unparseable value is refused instead of read as empty.
   for key in "${ENV_SECRET_KEYS[@]}"; do
-    value="$(env_file_value "$env_file" "$key")"
+    rc=0
+    env_file_find "$env_file" "$key" || rc=$?
+    if [ "$rc" -eq 2 ]; then
+      die "secrets" "$key in $env_file is not a single-line assignment: $ENV_ASSIGNMENT_REASON — refusing to approve an env file whose value cannot be read reliably (a quoted value must close on the same line)"
+    fi
+    if [ "$rc" -ne 0 ]; then
+      die "secrets" "$key is missing or empty in $env_file after the fill — the fill did not reach every key (truncated or incomplete file); set it manually and rerun"
+    fi
+    value="$ENV_ASSIGNMENT_VALUE"
     if [ -z "$value" ]; then
       die "secrets" "$key is missing or empty in $env_file after the fill — the fill did not reach every key (truncated or incomplete file); set it manually and rerun"
     fi

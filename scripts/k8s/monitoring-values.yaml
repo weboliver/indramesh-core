@@ -22,6 +22,14 @@ defaultRules:
     kubeControllerManager: false
 prometheus:
   prometheusSpec:
+    # Raised from the chart default v3.14.0-distroless: v3.17.0-distroless is the
+    # newest 3.17 release and carries the Go/x-net security fixes (CVE-2026-111943,
+    # CVE-2026-78661, CVE-2026-97045) plus the UI open-redirect fix. Registry and
+    # repository stay the chart defaults (quay.io/prometheus/prometheus); the
+    # 3.15/3.16 deprecations (remote-write metrics, log.level) do not affect a
+    # scrape/query-only install.
+    image:
+      tag: v3.17.0-distroless
     replicas: 1
     retention: 7d
     resources:
@@ -41,6 +49,13 @@ prometheus:
 # drops the root mount and the --path.rootfs/--path.udev.data args. Irrelevant
 # for our dashboards (kubelet/kube-state-metrics sources only, D-04).
 prometheus-node-exporter:
+  # Raised from the chart's appVersion 1.12.1: the tag below names the 1.13.1
+  # release and the chart still appends `-distroless` from image.distroless, so
+  # the rendered ref is quay.io/prometheus/node-exporter:v1.13.1-distroless
+  # (1.13.0 adjusts the node_cpu_frequency_hertz metric behaviour; our dashboards
+  # use kubelet/kube-state-metrics sources only).
+  image:
+    tag: "v1.13.1"
   hostRootFsMount:
     enabled: false
 grafana:
@@ -53,7 +68,25 @@ grafana:
   # ever lives in this checked-in file (T-254-02 / T-323-02).
   admin:
     existingSecret: indramesh-grafana-admin
-  # Raised 2026-09-03 (live 502s, Phase 261 D-05 caps too tight in practice):
+  # 1.0.3 (MAINT-01, D-08): the pinned kube-prometheus-stack 88.6.2 vendors grafana
+  # 12.11.2 whose appVersion is 13.2.0. The image is raised through the subchart's own
+  # key — `grafana.image.tag` — because the chart pin stays (same pattern as
+  # loki.image.tag in loki-values.yaml). The registry and repository stay the chart
+  # defaults (docker.io/grafana/grafana), so Compose and k3s run the same upstream
+  # reference. 13.2.x on purpose: 13.3.2 does not fix CVE-2026-88943. Deliberately no
+  # `sha:` here: it would have to be the multi-arch index (the Pi is arm64) and would
+  # have to be re-measured on every patch.
+  image:
+    tag: "13.2.7"
+  # Raised from the subchart's k8s-sidecar 2.10.1: 2.15.0 is the newest 2.x
+  # release (published 2026-12-16), replacing 2.14.3, which moved the base to
+  # python:3.14.10-alpine3.24 and fixed CVE-2026-107891.
+  # The chart value is one shared image for both Grafana sidecars (dashboards
+  # and datasources).
+  sidecar:
+    image:
+      tag: "2.15.0"
+  # Raised 2026-09-03 (live 502s: the earlier memory request cap was too tight):
   # kubectl top showed the grafana container pinned at its 200m CPU limit
   # (throttled) with memory at 470Mi/512Mi (near its ceiling too), causing
   # intermittent readiness/liveness probe timeouts ("context deadline
@@ -95,3 +128,32 @@ grafana:
     plugins:
       preinstall_disabled: true
       preinstall_auto_update: false
+# kube-state-metrics: the subchart's appVersion is v2.20.0; v2.21.0 is the
+# newest 2.x release. The image repository stays the chart default
+# (registry.k8s.io/kube-state-metrics/kube-state-metrics); the tag override
+# moves the rendered ref to v2.21.0.
+kube-state-metrics:
+  image:
+    tag: "v2.21.0"
+# 1.0.3 (MAINT-01, D-08; review CR-01): the prometheus-operator injects the thanos sidecar
+# image as the runtime default `--thanos-default-base-image=` from
+# `prometheusOperator.thanosImage` — it is not an `image:` line, so only this chart key
+# moves it. The chart default is v0.42.4; v0.42.5 is the newest v0.42 patch (quay.io tags
+# listed 2026-11-30) and closes ten of the twenty-three fixable HIGH findings the audit
+# measured on v0.42.4. The sidecar itself stays off — `prometheus.prometheusSpec.thanos`
+# stays unset — exactly as before; this pins the injected default so the release audit
+# measures a current ref instead of a stale one. The thirteen findings v0.42.5 still
+# reports are accepted, with the measurement, in .planning/security/cve-accepted-1.0.3.tsv.
+# The admission webhook patch job runs kube-webhook-certgen; the chart default 1.8.8 and the
+# newest 1.8 patch 1.8.9 still carry a Go toolchain with ten fixable HIGH stdlib/x-net findings.
+# 1.11.3 (published 2026-12-18) is built with Go 1.27.5 and closes all of them except the two
+# x/net advisories no published build fixes yet (measured with Trivy 0.76.2 on 2026-12-18). The
+# 1.9-1.11 releases keep the create/patch CLI the chart calls: 1.10 patches through server-side
+# apply (same `patch` verb in the chart's RBAC) and 1.11's kubernetes.io/tls secrets are opt-in.
+prometheusOperator:
+  thanosImage:
+    tag: "v0.42.5"
+  admissionWebhooks:
+    patch:
+      image:
+        tag: "1.11.3"

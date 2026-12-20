@@ -97,6 +97,12 @@ class ImportRunAbortedError(Exception):
         self.original = original
 
 
+def _read_text_file(path: str, encoding: str) -> str:
+    """Read the uploaded CSV temp file in one worker-thread hop."""
+    with open(path, "r", encoding=encoding) as f:
+        return f.read()
+
+
 def _typed_column_for_datatype(dt: str) -> str:
     """Map data type string to ObjectValue typed column name.
 
@@ -369,7 +375,7 @@ async def _enqueue_index_bundles(
                 [str(object_id) for object_id, _ in chunk],
                 [str(outbox_id) for _, outbox_id in chunk],
                 # The first outbox id is fresh per committed block, so it anchors
-                # a bundle id that no other bundle (and no 24 h result key) shares.
+                # a bundle id that no other queued or executing bundle shares.
                 _job_id=f"index_bundle_{chunk[0][1]}",
             )
             jobs += 1
@@ -393,6 +399,10 @@ async def _enqueue_index_bundles(
 #: driver path — are a row's own value being out of its column's domain.
 #: ``DBAPIError``, ``InterfaceError`` and ``StatementError`` must never enter this
 #: tuple: each would swallow an infrastructure or integrity failure row by row.
+#: ``ValueError`` is broad — asyncpg's ``ClientConfigurationError`` (a
+#: connection-setup failure, ``InterfaceError`` → ``ValueError``) is a subclass
+#: too — so the two-class allow-list is enforced by an explicit exclusion in
+#: ``_is_row_data_error``, not by the breadth of the ``ValueError`` base.
 _DRIVER_DATA_ERRORS = (asyncpg.exceptions.DataError, ValueError)
 
 
@@ -403,10 +413,15 @@ def _is_row_data_error(exc: BaseException) -> bool:
     value bound into its typed column) and a ``ValueError`` (a value the service's
     own sanitizer refused). Everything else — a statement timeout, a deadlock, a
     lost connection, an admin shutdown, an integrity violation, a bug — aborts the
-    run once instead of being retried row by row.
+    run once instead of being retried row by row. ``ClientConfigurationError`` is
+    excluded before the tuple is applied: it is a ``ValueError`` subclass but a
+    connection-setup failure, so it is infrastructure, never a row's own value.
     """
     if isinstance(exc, DBAPIError):
-        return isinstance(getattr(exc.orig, "__cause__", None), _DRIVER_DATA_ERRORS)
+        cause = getattr(exc.orig, "__cause__", None)
+        if isinstance(cause, asyncpg.exceptions.ClientConfigurationError):
+            return False
+        return isinstance(cause, _DRIVER_DATA_ERRORS)
     return isinstance(exc, ValueError)
 
 
@@ -911,8 +926,9 @@ async def _execute_csv_import_body(
 
     # ── Step 3: Read CSV from temp file ────────────────────────────────
     try:
-        with open(temp_file_path, "r", encoding=definition.encoding or "utf-8") as f:
-            csv_content = f.read()
+        csv_content = await asyncio.to_thread(
+            _read_text_file, temp_file_path, definition.encoding or "utf-8"
+        )
     except (FileNotFoundError, IOError) as e:
         raise ValueError(f"Cannot read CSV temp file {temp_file_path}: {e}")
 

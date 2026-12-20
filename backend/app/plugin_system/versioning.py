@@ -74,7 +74,25 @@ import re
 #        Additive and optional; CORE_API_VERSION stays 1.0.0 and the pinned
 #        snapshot in backend/tests/test_plugin_manifest.py was updated with
 #        this line.
-CORE_API_VERSION = "1.0.0"
+#   1.0  v25 SSRF pin: the facade exports outbound_transport, one call that
+#        vets an outbound URL AND returns the httpx transport pinned to the
+#        guard's own answer set (OPS-05, D-19/D-20). assert_outbound_url stays
+#        for verdict-only callers. Additive and optional; CORE_API_VERSION
+#        stays 1.0.0 and the pinned snapshot in
+#        backend/tests/test_plugin_manifest.py was updated with this line.
+#   1.0.3  Schema-settings tabs: a schemaSettingsSections entry may declare
+#        presentation 'tab', so the host shows it beside the core tabs and
+#        mounts its component only when the user opens that tab. Additive and
+#        optional; the plugin interface is experimental (docs/STABILITY.md), so
+#        the additive change ships as a PATCH without a major bump, and
+#        is_compatible stays unchanged.
+#   1.0.3  Batched scope authorization: the SDK facade exports
+#        authorize_translation_scopes, the additive ordered batch form of
+#        authorize_translation_scope. One actor resolution and one session
+#        authorize the whole request list and return one result per request,
+#        with None for a refused or vanished request. Additive and optional;
+#        CORE_API_VERSION stays 1.0.3 and is_compatible is unchanged.
+CORE_API_VERSION = "1.0.3"
 
 _SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 

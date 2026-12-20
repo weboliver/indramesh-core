@@ -7,7 +7,7 @@
 # (D-10), and never touches a repository-root .env it did not create.
 #
 # Sequence:
-#   1. preflight: daemon reachable, Compose >= 2.20, memory (warn), the
+#   1. preflight: daemon reachable, Compose >= 2.39, memory (warn), the
 #      container-visible vm.max_map_count (warn), host ports free
 #   2. create .env from .env.example when it does not exist (never overwrite)
 #   3. pick or verify a free default-network subnet (COMPOSE_SUBNET and
@@ -194,7 +194,7 @@ step "install: starting the stack (docker compose up -d --build)"
 # `</dev/null`: the build inside `up` may otherwise inherit and consume the
 # caller's stdin (the same class as the truncation in lib/secrets.sh — see
 # .planning/WINDOWS.md). Nothing here reads stdin, so closing it is safe.
-( cd "$ROOT_DIR" && docker compose up -d --build </dev/null ) || die "install" "docker compose up -d --build failed"
+( cd "$ROOT_DIR" && APK_REFRESH="$(date -u +%Y%m%d)" docker compose up -d --build </dev/null ) || die "install" "docker compose up -d --build failed"
 
 step "install: waiting for readiness"
 wait_for_backend_healthy "$ROOT_DIR" "$HEALTH_TIMEOUT" || exit 1

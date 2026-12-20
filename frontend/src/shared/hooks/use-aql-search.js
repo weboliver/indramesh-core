@@ -78,6 +78,16 @@ export function useAqlSearch(initialQuery = '') {
     pageSizeRef.current = ps
   }, [])
 
+  // Clear a cached error, optionally only when its code matches. The search tab
+  // uses the code-scoped form so a stale WRONG_STATEMENT_FORM never outlives the
+  // query that produced it while other error messages keep their current life.
+  const clearError = useCallback((code) => {
+    setError((current) => {
+      if (code === undefined || current?.code === code) return null
+      return current
+    })
+  }, [])
+
   return {
     query,
     setQuery,
@@ -85,6 +95,7 @@ export function useAqlSearch(initialQuery = '') {
     total,
     isLoading,
     error,
+    clearError,
     execute,
     setPage,
     setPageSize,

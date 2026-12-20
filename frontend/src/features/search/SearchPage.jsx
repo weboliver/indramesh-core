@@ -16,6 +16,7 @@ import { usePaginationParams } from '../../shared/hooks/use-pagination-params'
 import { useAqlSearch } from '../../shared/hooks/use-aql-search'
 import useAqlSuggest from '../../shared/hooks/use-aql-suggest'
 import { applySuggestion } from '../../shared/lib/aql-token-boundary'
+import { isAggregateDraft, AGGREGATE_ENDPOINT } from '../../shared/lib/aql-aggregate'
 import AqlSuggestDropdown from '../../shared/components/AqlSuggestDropdown'
 import AqlSyntaxHelpModal from '../../shared/components/AqlSyntaxHelpModal'
 import HighlightedText from '../../shared/utils/highlight-text'
@@ -80,7 +81,7 @@ function flattenHierarchy(objectTypes) {
  * the Enter/Arrow/Tab/Escape/selection handlers stay attached to the textarea
  * so autocomplete behavior is retained.
  */
-function AqlBrowseSearchInput({ controller, textareaRef, onCursor, onKeyUp, onKeyDown, onBlur, placeholder, dropdown, testId = 'search-input' }) {
+function AqlBrowseSearchInput({ controller, textareaRef, onCursor, onKeyUp, onKeyDown, onBlur, onDraftChange, placeholder, dropdown, testId = 'search-input' }) {
   const { t } = useTranslation()
 
   return (
@@ -90,6 +91,7 @@ function AqlBrowseSearchInput({ controller, textareaRef, onCursor, onKeyUp, onKe
         value={controller.searchInput}
         onChange={(e) => {
           controller.handleChange(e.target.value)
+          onDraftChange?.(e.target.value)
           onCursor(e)
         }}
         onKeyDown={onKeyDown}
@@ -214,7 +216,14 @@ export default function SearchPage() {
 
   const { page, pageSize, setPage, setPageSize } = usePaginationParams()
   const aql = useAqlSearch(aqlQuery)
-  const { setPage: setAqlPage } = aql
+  const { setPage: setAqlPage, clearError: clearAqlError } = aql
+
+  // A stale WRONG_STATEMENT_FORM belongs to the query that produced it; drop it
+  // when the committed query changes so the pre-Enter notice and the after-Enter
+  // answer can never disagree.
+  useEffect(() => {
+    clearAqlError('WRONG_STATEMENT_FORM')
+  }, [aqlQuery, clearAqlError])
   const { setQuery: setEsQuery, results: esResults, total: esTotal, isLoading: esLoading, setFilters: updateSearchFilters } = useOpenSearchSearch(filters, plainQuery)
 
   // Sync filter state from URL params (deep link / back-forward / explicit
@@ -263,6 +272,7 @@ export default function SearchPage() {
 
   const setAqlQ = useCallback((value, { replace = false } = {}) => {
     setAqlQuery(value)
+    clearAqlError('WRONG_STATEMENT_FORM')
     setPage(1)
     setAqlPage(1)
     writeLastQuery(LAST_AQL_QUERY_KEY, value)
@@ -272,7 +282,7 @@ export default function SearchPage() {
       else next.delete('aql')
       return next
     }, { replace })
-  }, [setAqlPage, setPage, setSearchParams])
+  }, [clearAqlError, setAqlPage, setPage, setSearchParams])
 
   // Shared controller instances — the single baseline debounce/gate/clear/
   // URL-sync implementation feeding the plain-mode BrowseSearchControl and
@@ -287,6 +297,18 @@ export default function SearchPage() {
     setQ: setAqlQ,
     initialValue: urlAqlQuery || readLastQuery(LAST_AQL_QUERY_KEY),
   })
+
+  // Pre-Enter boundary notice (G-341-5): appears at the same moments the
+  // autocomplete enters its aggregate start (backend suggest.py::_start_for),
+  // driven by the LIVE draft — not the debounced aqlQuery — so it shows on the
+  // keystrokes that already open the aggregate suggestions.
+  const aggregateDraft = mode === 'aql' && isAggregateDraft(aqlCtrl.searchInput)
+  // One predicate for the after-Enter answer and the pre-Enter notice: the
+  // notice yields only while the WRONG_STATEMENT_FORM answer is on screen.
+  const aqlAnswerVisible =
+    mode === 'aql' && Boolean(currentQuery) && !aql.isLoading && Boolean(aql.error)
+  const aggregateAnswerShown =
+    aqlAnswerVisible && aql.error?.code === 'WRONG_STATEMENT_FORM'
 
   // Debounced/aborted/LRU-cached suggestion fetch (Plan 02). Called at top
   // level (Rules of Hooks); only meaningful in AQL mode — in plain mode the
@@ -515,6 +537,22 @@ export default function SearchPage() {
       </div>
 
       <div className="space-y-4">
+        {aggregateDraft && !aggregateAnswerShown && (
+          <div
+            className="space-y-1 rounded-md border border-border bg-muted/40 px-4 py-3"
+            data-testid="aql-aggregate-notice"
+          >
+            <p className="text-sm font-medium">
+              {t('search.aql.aggregate_title', 'Aggregation statements do not run in search')}
+            </p>
+            <p className="text-sm text-muted-foreground">
+              {t('search.aql.aggregate_body', 'Send this statement to the aggregation endpoint:')}
+            </p>
+            <p className="font-mono text-xs text-muted-foreground" data-testid="aql-aggregate-notice-endpoint">
+              {AGGREGATE_ENDPOINT}
+            </p>
+          </div>
+        )}
         <TableToolbar
           urlQ={mode === 'aql' ? urlAqlQuery : urlPlainQuery}
           setQ={mode === 'aql' ? setAqlQ : setPlainQ}
@@ -528,6 +566,7 @@ export default function SearchPage() {
               onKeyUp={handleAqlKeyUp}
               onKeyDown={handleAqlKeyDown}
               onBlur={() => setSuggestDismissed(true)}
+              onDraftChange={() => clearAqlError('WRONG_STATEMENT_FORM')}
               placeholder={t('search.query.placeholder', 'Search objects...')}
               dropdown={items.length > 0 ? (
                 <AqlSuggestDropdown
@@ -643,13 +682,24 @@ export default function SearchPage() {
         </div>
       )}
 
-      {mode === 'aql' && currentQuery && !aql.isLoading && aql.error && (
+      {aqlAnswerVisible && (
         <div data-testid="aql-error">
-          <EmptyState
-            variant="error"
-            title={aql.error.message || t('search.aql.parse_error', 'Parse error')}
-            description={aql.error.line !== null && aql.error.line !== undefined ? interpolateDefault(t('search.aql.parse_position', 'Line {{line}}, Column {{column}}'), { line: aql.error.line, column: aql.error.column }) : undefined}
-          />
+          {aggregateAnswerShown ? (
+            <>
+              <EmptyState
+                variant="error"
+                title={t('search.aql.aggregate_title', 'Aggregation statements do not run in search')}
+                description={t('search.aql.aggregate_body', 'Send this statement to the aggregation endpoint:')}
+              />
+              <p className="mt-2 text-center font-mono text-xs text-muted-foreground" data-testid="aql-aggregate-endpoint">{AGGREGATE_ENDPOINT}</p>
+            </>
+          ) : (
+            <EmptyState
+              variant="error"
+              title={aql.error.message || t('search.aql.parse_error', 'Parse error')}
+              description={aql.error.line !== null && aql.error.line !== undefined ? interpolateDefault(t('search.aql.parse_position', 'Line {{line}}, Column {{column}}'), { line: aql.error.line, column: aql.error.column }) : undefined}
+            />
+          )}
         </div>
       )}
 

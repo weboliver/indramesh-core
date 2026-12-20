@@ -3,7 +3,7 @@ import { useQueries } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 import { interpolateDefault } from '../lib/i18n-defaults'
 import { LucideIcon } from '../lib/lucide-icons'
-import { normalizeBadgeMap, splitItemBadges } from './contribution-utils'
+import { normalizeBadgeMap, splitItemBadges, isRevealAllowed } from './contribution-utils'
 import { usePluginItemBadgeResolvers, usePluginRuntime, usePluginText } from './PluginProvider'
 
 // S2/D-03: host-drawn neutral pill. Plugins return data, never colours/tones,
@@ -17,7 +17,13 @@ const BADGE_PILL_CLASS =
 // (FEEXT-01 batch resolution, T-291-04-02). Returns `Map<id, badge[]>` with the
 // per-id arrays kept as stable as React allows so memoized host rows do not
 // re-render when nothing resolved differently.
-export function usePluginItemBadges(kind, ids, context) {
+//
+// `openSectionKey` is the reveal gate (D-10/D-11), with three states: omitted
+// (`undefined`) means this call site carries no gate, so every entry renders
+// exactly as on 1.0.2 — a declared `revealWith` is never silently hidden;
+// `null` means the gate is wired and nothing is open; a string is the open
+// section's key. There is no default on purpose.
+export function usePluginItemBadges(kind, ids, context, openSectionKey) {
   const resolvers = usePluginItemBadgeResolvers(kind)
   const { reportFault } = usePluginRuntime()
 
@@ -43,7 +49,7 @@ export function usePluginItemBadges(kind, ids, context) {
       queryKey: ['plugin-item-badges', entry.pluginName, entry.id, kind, sortedIds, contextKey],
       queryFn: () =>
         Promise.resolve().then(() => entry.resolve({ kind, ids: sortedIds, context })),
-      enabled: sortedIds.length > 0,
+      enabled: sortedIds.length > 0 && isRevealAllowed(entry, openSectionKey),
       staleTime: 30_000,
       retry: false,
     })),
@@ -79,6 +85,10 @@ export function usePluginItemBadges(kind, ids, context) {
   return useMemo(() => {
     const map = new Map()
     resolvers.forEach((entry, index) => {
+      // D-11/Pitfall 1: a gate-closed resolver must render nothing even when the
+      // cache still holds a previous `success` result — `enabled: false` alone
+      // does not clear cached data.
+      if (!isRevealAllowed(entry, openSectionKey)) return
       const result = results[index]
       if (!result || result.status !== 'success') return
       const { ok, byId } = normalizeBadgeMap(result.data, sortedIds)
@@ -89,7 +99,7 @@ export function usePluginItemBadges(kind, ids, context) {
       })
     })
     return map
-  }, [resolvers, sortedIds, results])
+  }, [resolvers, sortedIds, results, openSectionKey])
 }
 
 function resolvePluginText(pluginText, badge, keyField, field) {

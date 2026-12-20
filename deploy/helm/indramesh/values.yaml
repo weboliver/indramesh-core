@@ -53,7 +53,7 @@ postgres:
 valkey:
   image:
     repository: indramesh-stateful-valkey
-    tag: 9.1.4-r1
+    tag: 9.2.2-r1
     pullPolicy: IfNotPresent
   persistence:
     storageClassName: local-path
@@ -237,6 +237,10 @@ apps:
       baseUrl: https://api.mistral.ai/v1
       model: mistral-small-latest
       mode: ""
+      # allowInternal is the LLM_ALLOW_INTERNAL opt-in for an internal LLM
+      # endpoint; the installer sets it from the .env, and the client refuses a
+      # private LLM_BASE_URL otherwise (OPS-05, D-21).
+      allowInternal: false
     # Phase 305 (LOGX-01): the Loki query base the log-explorer plugin reads at
     # call time — a bare http(s) base, distinct from the Alloy push `LOKI_URL`.
     # Empty by default (Phase 318, host-B clean-host finding): a lean k3s install
@@ -290,6 +294,9 @@ apps:
       baseUrl: https://api.mistral.ai/v1
       model: mistral-small-latest
       mode: ""
+      # Same LLM_ALLOW_INTERNAL opt-in as apps.backend.llm: plugin tasks build
+      # the LLM client in the worker process too (OPS-05, D-21).
+      allowInternal: false
   frontend:
     image:
       repository: indramesh-frontend-static
@@ -329,6 +336,11 @@ apps:
   # (scripts/k8s/rebuild.sh --cutover, docs/DEPLOYMENT.md).
   maintenance:
     cutover: false
+    # 335 D-09 (331.4 IN-02): MAINTENANCE_DB_POOL_TIMEOUT of the two pre-upgrade
+    # maintenance Jobs (clear-queue and purge-cache). 30 s keeps a clear-queue or
+    # a role deploy waiting for a connection during a busy cut-over; the request
+    # path keeps DB_POOL_TIMEOUT.
+    dbPoolTimeoutSeconds: 30
   # Phase 278 (SC-01 Kubernetes half): the storage-service StatefulSet defaults
   # (templates/storage-statefulset.yaml). Deliberately NO image: sub-key — the
   # storage service reuses apps.backend.image.repository/.tag/.pullPolicy
@@ -374,7 +386,7 @@ apps:
     enabled: false
     image:
       repository: indramesh-nginx
-      tag: 1.30.7-r2
+      tag: 1.30.7-r3
       pullPolicy: Never
     replicas: 1
     # Phase 259 (D-02/D-03): the certs volume sources the cert-manager-owned
@@ -386,10 +398,50 @@ apps:
     # When set, the backend also accepts https://<hostIp> as an origin; the
     # leaf certificate carries it as an IP SAN.
     hostIp: ""
+    # Phase 341.2 (WR-02): the source range nginx's realip module trusts for the
+    # PROXY v2 header on 8443 (`set_real_ip_from` in nginx.conf). This is the
+    # Traefik pod range — the cluster pod CIDR on k3s — and therefore shares the
+    # k3s default of apps.backend.nginxTrustedIp (the range the backend trusts
+    # nginx from). They are separate knobs because a cluster can front nginx
+    # differently than it fronts the backend; set both when the pod CIDR is not
+    # the k3s default, otherwise every client collapses into one rate-limit
+    # bucket. The render keeps this default when the key is absent.
+    trustedProxyCidrs: 10.42.0.0/16
     # Phase 259 (D-02): cert-reloader sidecar / nginx reload-loop poll interval
     # in seconds (decision 3). Renewal reaches the running nginx process
     # through the shared reload emptyDir marker bridge — no pod rollout.
     reloadPollSeconds: 10
+    # Phase 341.2 (D-07): HSTS opt-in. Off by default; enable only when the
+    # installation serves a real trusted certificate. The rendered value is the
+    # conservative `max-age=31536000` with no includeSubDomains and no preload.
+    hsts:
+      enabled: false
+    # Phase 341.2 (D-08): the four production rate-limit files, rendered into
+    # the nginx ConfigMap (no bind mounts on k3s). These values must equal the
+    # checked-in nginx/limits/prod/*.conf byte-for-byte — tests/bootstrap/
+    # test_nginx_in_cluster.sh proves it against the rendered ConfigMap and
+    # fails on a drift. Production numbers only; never an E2E value here.
+    limits:
+      zones: |
+        # The shipped Compose rate-limit zones — these are the production values (D-04).
+        # The four files under nginx/limits/prod/ are the single number source for the
+        # base Compose shape; nginx/nginx.conf only includes them. The E2E suite reads
+        # nginx/limits/e2e/ instead, selected solely by docker-compose.e2e.yml.
+        limit_req_zone $binary_remote_addr zone=api_limit:10m rate=200r/m;
+        limit_req_zone $binary_remote_addr zone=login_limit:10m rate=5r/m;
+        # D-11 — public realm perimeter zone: coarse IP-based guard only.
+        # Per-token limiting happens in the backend (plaintext tokens never
+        # enter nginx shared memory — D-09).
+        limit_req_zone $binary_remote_addr zone=public_limit:10m rate=1000r/m;
+      api: |
+        limit_req zone=api_limit burst=200 nodelay;
+        limit_req_status 429;
+      login: |
+        limit_req zone=login_limit burst=3 nodelay;
+        limit_req_status 429;
+      public: |
+        limit_req zone=public_limit burst=200 nodelay;
+        limit_req_status 429;
     # Host-fed manual/reinstall annotation path (D-02): the installer/rebuild
     # wrapper computes this from the tracked dev cert/key material
     # (nginx_tls_content_hash) and passes it as a private values override —

@@ -10,6 +10,7 @@ from app.llm.client import (
     LLMClient,
     classify_exception,
     get_llm_client,
+    get_llm_client_async,
     reset_llm_client,
 )
 from app.llm.errors import (
@@ -51,5 +52,6 @@ __all__ = [
     "resolve_llm_config",
     "classify_exception",
     "get_llm_client",
+    "get_llm_client_async",
     "reset_llm_client",
 ]

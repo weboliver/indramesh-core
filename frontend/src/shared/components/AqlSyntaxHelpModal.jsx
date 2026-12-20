@@ -1,6 +1,7 @@
 import { Button } from './Button'
 import { useTranslation } from 'react-i18next'
 import helpExamples from '../data/aql-help-examples.json'
+import { AGGREGATE_ENDPOINT } from '../lib/aql-aggregate'
 
 const TECHNICAL_OPERATORS = {
   equals: '=',
@@ -117,6 +118,15 @@ export default function AqlSyntaxHelpModal({ onClose }) {
             </p>
             <pre className="font-mono text-sm whitespace-pre-wrap bg-muted rounded-md p-2">{TECHNICAL_EXAMPLES.orderBy}</pre>
             <pre className="font-mono text-sm whitespace-pre-wrap bg-muted rounded-md p-2">{TECHNICAL_EXAMPLES.relativeDate}</pre>
+          </div>
+
+          <div className="space-y-1" data-testid="aql-help-aggregate">
+            <h3 className="text-base">{t('aql.aggregate_statement', 'Aggregation Statement')}</h3>
+            <p className="text-sm text-muted-foreground">
+              {t('aql.aggregate_description', 'Groups objects and computes metrics. This statement does not run in this search tab; send it to the aggregation endpoint:')}
+            </p>
+            <p className="font-mono text-xs text-muted-foreground" data-testid="aql-help-aggregate-endpoint">{AGGREGATE_ENDPOINT}</p>
+            <pre className="font-mono text-sm whitespace-pre-wrap bg-muted rounded-md p-2">{TECHNICAL_EXAMPLES.aggregate}</pre>
           </div>
         </div>
       </div>

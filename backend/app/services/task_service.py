@@ -435,8 +435,9 @@ async def enqueue_task_job(pool, tasktype: str, task_id: str, scope, export_defi
     elif tasktype == TaskType.DELETE.value:
         # 331.2-13 (PERF-FIX-08): the container delete runs in the worker. The
         # job id is task-scoped (never entity-scoped) because ARQ dedupes
-        # against its 24 h result cache — an entity-scoped id would silently
-        # drop a later delete of a re-created container.
+        # through the ``arq:job:`` hash of a queued or executing job — an
+        # entity-scoped id would silently drop a later delete of a re-created
+        # container while the first one is still pending.
         await pool.enqueue_job(
             "container_delete_job",
             task_id,
